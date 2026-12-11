@@ -3,9 +3,10 @@
  * Follows DSH theme tokens and --dsh-content-font-size seamlessly.
  */
 export const LATEX_WORKSHOP_CSS = `
-/* Hide floating chat composer when the full-canvas LaTeX conversation.view tab is active */
-[data-conversation-view="latex"] [data-conversation-composer],
-[data-dsh-latex-full="true"] ~ [data-conversation-composer] {
+/* Hide floating chat composer and width handles when the full-canvas LaTeX conversation.view tab is active */
+[data-conversation-scroll]:has([data-dsh-latex-full="true"]) [data-composer-seat],
+:has(> [data-conversation-scroll]:has([data-dsh-latex-full="true"])) > [class*="widthHandle"],
+:has([data-dsh-latex-full="true"]) [class*="widthHandle"] {
   display: none !important;
 }
 
