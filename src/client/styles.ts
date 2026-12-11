@@ -402,6 +402,10 @@ export const LATEX_WORKSHOP_CSS = `
   overflow: hidden;
 }
 
+.dsh-lw-panes[data-resizing="true"] iframe {
+  pointer-events: none;
+}
+
 .dsh-lw-pane {
   display: flex;
   flex-direction: column;
@@ -412,14 +416,34 @@ export const LATEX_WORKSHOP_CSS = `
 }
 
 .dsh-lw-resizer {
-  width: 5px;
+  position: relative;
+  width: 6px;
   cursor: col-resize;
   background: transparent;
-  border-left: 0.5px solid var(--lw-border);
   flex-shrink: 0;
+  z-index: 4;
   transition: background 0.15s ease;
 }
-.dsh-lw-resizer:hover { background: var(--lw-accent-soft); }
+.dsh-lw-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2.5px;
+  width: 1px;
+  background: var(--lw-border);
+  transition: background 0.15s ease, width 0.15s ease, left 0.15s ease;
+}
+.dsh-lw-resizer:hover,
+.dsh-lw-resizer.dragging {
+  background: var(--lw-accent-soft);
+}
+.dsh-lw-resizer:hover::after,
+.dsh-lw-resizer.dragging::after {
+  left: 2px;
+  width: 2px;
+  background: var(--lw-accent);
+}
 
 .dsh-lw-filetabs {
   display: flex;

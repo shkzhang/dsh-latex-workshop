@@ -6,7 +6,7 @@
  * - DSH-Files-consistent collapsible Directory Tree (strictly inside paperDir)
  * - Collapsible bottom chat composer toggle (hidden by default for full canvas height)
  */
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   AlertCircle,
   BookOpen,
@@ -34,7 +34,7 @@ import {
   Wand2,
 } from 'lucide-react'
 import type { OutlineNode, PreviewTheme, ProjectFileEntry } from '../../shared/types.js'
-import { getWorkspaceStore } from '../api.js'
+import { getWorkspaceStore, type PaneKey } from '../api.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
 import { HtmlPreviewPane } from '../preview/HtmlPreviewPane.js'
@@ -129,6 +129,7 @@ export function LatexWorkbench({
   const [selectedRecipe, setSelectedRecipe] = useState<string>('')
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
+  const [resizingIdx, setResizingIdx] = useState<number | null>(null)
   const panesRef = useRef<HTMLDivElement | null>(null)
 
   const store = workspace ? getWorkspaceStore(workspace) : null
@@ -156,18 +157,49 @@ export function LatexWorkbench({
     }
   }, [store, surface, onOpenExternalFile, state?.config])
 
-  const startResize = (ev: React.MouseEvent): void => {
+  const startPaneResize = (
+    ev: React.MouseEvent,
+    leftKey: PaneKey,
+    rightKey: PaneKey,
+    dividerIdx: number,
+    activePanes: PaneKey[],
+  ): void => {
     if (!store || !panesRef.current) return
     ev.preventDefault()
-    const rect = panesRef.current.getBoundingClientRect()
+    const containerRect = panesRef.current.getBoundingClientRect()
+    const totalPx = Math.max(1, containerRect.width)
+    const startX = ev.clientX
+    const startWeights = { ...store.getSnapshot().paneWeights }
+    const totalVisibleWeight = activePanes.reduce((sum, key) => sum + startWeights[key], 0)
+    const pairSum = startWeights[leftKey] + startWeights[rightKey]
+    const minWeight = Math.min(pairSum * 0.4, totalVisibleWeight * 0.14)
+
+    setResizingIdx(dividerIdx)
+    const prevCursor = document.body.style.cursor
+    const prevSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
     const onMove = (moveEv: MouseEvent): void => {
-      const ratio = (moveEv.clientX - rect.left) / Math.max(1, rect.width)
-      store.setSplitRatio(ratio)
+      const deltaPx = moveEv.clientX - startX
+      const deltaWeight = (deltaPx / totalPx) * totalVisibleWeight
+      const nextLeft = Math.max(minWeight, Math.min(pairSum - minWeight, startWeights[leftKey] + deltaWeight))
+      const nextRight = pairSum - nextLeft
+      store.setPaneWeights({
+        ...startWeights,
+        [leftKey]: nextLeft,
+        [rightKey]: nextRight,
+      })
     }
+
     const onUp = (): void => {
+      setResizingIdx(null)
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevSelect
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
+
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   }
@@ -196,7 +228,31 @@ export function LatexWorkbench({
   const rootProjects = snap?.rootProjects ?? []
 
   const { latex: showLatex, html: showHtml, pdf: showPdf } = state.visiblePanes
-  const paneCount = Number(showLatex) + Number(showHtml) + Number(showPdf)
+  const activePanes: PaneKey[] = []
+  if (showLatex) activePanes.push('latex')
+  if (showHtml) activePanes.push('html')
+  if (showPdf) activePanes.push('pdf')
+
+  const triggerBuild = async (explicitTarget?: 'pdf' | 'html' | 'both', recipeOverride?: string): Promise<void> => {
+    const chosenRecipe = recipeOverride ?? (selectedRecipe || undefined)
+    let target = explicitTarget
+    if (!target) {
+      if (chosenRecipe) {
+        target = state.config['htmlPdf.build.parallel.enabled'] ? 'both' : 'pdf'
+      } else if (showHtml && showPdf) {
+        target = 'both'
+      } else if (showHtml && !showPdf) {
+        target = 'html'
+      } else {
+        target = 'pdf'
+      }
+    }
+    const res = await store.build(target, chosenRecipe)
+    if (!res.success) {
+      setDrawerOpen(true)
+      setDrawerTab('log')
+    }
+  }
 
   const cycleTheme = (): void => {
     const order: PreviewTheme[] = ['normal', 'dark', 'sepia']
@@ -378,7 +434,7 @@ export function LatexWorkbench({
             type="button"
             className="dsh-lw-btn primary"
             disabled={isBuilding || !snap?.rootFile}
-            onClick={() => { void store.build(undefined, selectedRecipe || undefined) }}
+            onClick={() => { void triggerBuild() }}
           >
             <Play size={12} fill="currentColor" />
             <span>{isBuilding ? tText(lang, 'building') : tText(lang, 'build')}</span>
@@ -623,75 +679,63 @@ export function LatexWorkbench({
 
         {/* Center/Right Multi-Pane Viewports + Bottom Drawer */}
         <div className="dsh-lw-workspace-area">
-          <div ref={panesRef} className="dsh-lw-panes">
-            {showLatex ? (
-              <div
-                className="dsh-lw-pane"
-                style={
-                  paneCount === 1
-                    ? { flex: 1 }
-                    : paneCount === 2
-                      ? { width: `${state.splitRatio * 100}%`, flexShrink: 0 }
-                      : { flex: 1 }
-                }
-              >
-                {renderLatexPane()}
-              </div>
-            ) : null}
-
-            {showLatex && (showHtml || showPdf) && paneCount === 2 ? (
-              <div className="dsh-lw-resizer" onMouseDown={startResize} />
-            ) : null}
-
-            {showHtml ? (
-              <div
-                className="dsh-lw-pane"
-                style={
-                  paneCount === 2 && !showLatex
-                    ? { width: `${state.splitRatio * 100}%`, flexShrink: 0 }
-                    : { flex: 1, borderLeft: showLatex && paneCount === 3 ? '0.5px solid var(--lw-border)' : undefined }
-                }
-              >
-                <HtmlPreviewPane
-                  workspace={workspace}
-                  htmlPath={snap?.build.htmlPath}
-                  htmlExists={Boolean(snap?.build.htmlExists)}
-                  htmlRev={state.htmlRev}
-                  theme={state.previewTheme}
-                  translationEnabled={state.translationEnabled}
-                  outline={snap?.outline ?? []}
-                  scrollHeading={scrollHeading}
-                  lang={lang}
-                  onBuildHtml={() => { void store.build('html') }}
-                  onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
-                />
-              </div>
-            ) : null}
-
-            {showHtml && showPdf && paneCount === 2 ? (
-              <div className="dsh-lw-resizer" onMouseDown={startResize} />
-            ) : null}
-
-            {showPdf ? (
-              <div
-                className="dsh-lw-pane"
-                style={{ flex: 1, borderLeft: paneCount === 3 ? '0.5px solid var(--lw-border)' : undefined }}
-              >
-                <PdfPreviewPane
-                  workspace={workspace}
-                  pdfPath={snap?.build.pdfPath}
-                  pdfExists={Boolean(snap?.build.pdfExists)}
-                  pdfRev={state.pdfRev}
-                  theme={state.previewTheme}
-                  translationEnabled={state.translationEnabled}
-                  synctexKeybinding={state.config['view.pdf.synctex.keybinding']}
-                  syncForward={state.syncForward}
-                  lang={lang}
-                  onBuildPdf={() => { void store.build('pdf') }}
-                  onReverseSync={handleReverseSync}
-                />
-              </div>
-            ) : null}
+          <div
+            ref={panesRef}
+            className="dsh-lw-panes"
+            data-resizing={resizingIdx !== null ? 'true' : undefined}
+          >
+            {activePanes.map((paneKey, idx) => {
+              const weight = state.paneWeights[paneKey]
+              const nextKey = activePanes[idx + 1]
+              return (
+                <Fragment key={paneKey}>
+                  <div
+                    className="dsh-lw-pane"
+                    style={{ flex: `${weight} 1 0%` }}
+                  >
+                    {paneKey === 'latex' ? renderLatexPane() : null}
+                    {paneKey === 'html' ? (
+                      <HtmlPreviewPane
+                        workspace={workspace}
+                        htmlPath={snap?.build.htmlPath}
+                        htmlExists={Boolean(snap?.build.htmlExists)}
+                        htmlRev={state.htmlRev}
+                        theme={state.previewTheme}
+                        translationEnabled={state.translationEnabled}
+                        outline={snap?.outline ?? []}
+                        scrollHeading={scrollHeading}
+                        lang={lang}
+                        onBuildHtml={() => { void triggerBuild('html') }}
+                        onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
+                      />
+                    ) : null}
+                    {paneKey === 'pdf' ? (
+                      <PdfPreviewPane
+                        workspace={workspace}
+                        pdfPath={snap?.build.pdfPath}
+                        pdfExists={Boolean(snap?.build.pdfExists)}
+                        pdfRev={state.pdfRev}
+                        theme={state.previewTheme}
+                        translationEnabled={state.translationEnabled}
+                        synctexKeybinding={state.config['view.pdf.synctex.keybinding']}
+                        syncForward={state.syncForward}
+                        lang={lang}
+                        onBuildPdf={() => { void triggerBuild('pdf') }}
+                        onReverseSync={handleReverseSync}
+                      />
+                    ) : null}
+                  </div>
+                  {nextKey ? (
+                    <div
+                      className={`dsh-lw-resizer ${resizingIdx === idx ? 'dragging' : ''}`}
+                      onMouseDown={ev => startPaneResize(ev, paneKey, nextKey, idx, activePanes)}
+                      onDoubleClick={() => store.resetPaneWeights()}
+                      title={lang === 'zh' ? '拖拽调整视图宽度（双击均分）' : 'Drag to resize panes (double-click to reset)'}
+                    />
+                  ) : null}
+                </Fragment>
+              )
+            })}
           </div>
 
           {/* Collapsible Bottom Status & Diagnostics Drawer */}
@@ -726,7 +770,13 @@ export function LatexWorkbench({
                 {tText(lang, 'drawerTools')}
               </button>
               <div className="dsh-lw-spacer" />
-              <span className={`dsh-lw-badge ${snap?.build.lastStatus === 'success' ? 'ok' : snap?.build.lastStatus === 'error' ? 'error' : ''}`}>
+              <button
+                type="button"
+                className={`dsh-lw-badge ${snap?.build.lastStatus === 'success' ? 'ok' : snap?.build.lastStatus === 'error' ? 'error' : ''}`}
+                style={{ border: 'none', cursor: 'pointer', fontFamily: 'inherit' }}
+                onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('log') }}
+                title={lang === 'zh' ? '点击查看编译日志' : 'Click to inspect compiler log'}
+              >
                 {snap?.build.lastStatus === 'building'
                   ? tText(lang, 'building')
                   : snap?.build.lastStatus === 'success'
@@ -734,7 +784,7 @@ export function LatexWorkbench({
                     : snap?.build.lastStatus === 'error'
                       ? 'Failed'
                       : 'Ready'}
-              </span>
+              </button>
             </div>
 
             {drawerOpen ? (

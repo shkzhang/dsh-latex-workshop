@@ -47,7 +47,7 @@ export function PdfPreviewPane({
     : ''
 
   const viewerSrc = pdfPath && pdfExists
-    ? `${API_ROUTES.viewerHtml}?file=${encodeURIComponent(pdfStreamUrl)}&theme=${encodeURIComponent(theme)}&translate=${translationEnabled ? '1' : '0'}&synctex=${encodeURIComponent(synctexKeybinding)}&workspace=${encodeURIComponent(workspace)}&pdfPath=${encodeURIComponent(pdfPath)}`
+    ? `${API_ROUTES.viewerHtml}?pdfUrl=${encodeURIComponent(pdfStreamUrl)}&theme=${encodeURIComponent(theme)}&translate=${translationEnabled ? '1' : '0'}&synctex=${encodeURIComponent(synctexKeybinding)}&workspace=${encodeURIComponent(workspace)}&pdfPath=${encodeURIComponent(pdfPath)}`
     : ''
 
   // Keep iframe mounted for same pdfPath and send reload message so scroll & zoom survive!

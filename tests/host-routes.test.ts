@@ -140,4 +140,32 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     expect(msg.type).toBe('snapshot')
     expect(msg.snapshot.rootFile).toContain('main.tex')
   })
+
+  it('serves PDF.js viewer bridge with valid relative import and CSP for worker/wasm', async () => {
+    const htmlRes = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/viewer.html`)
+    expect(htmlRes.status).toBe(200)
+    const html = await htmlRes.text()
+    expect(html).toContain("worker-src 'self' blob:")
+    expect(html).toContain("'wasm-unsafe-eval'")
+
+    const bridgeRes = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/out/viewer/latexworkshop.js`)
+    expect(bridgeRes.status).toBe(200)
+    const bridge = await bridgeRes.text()
+    expect(bridge).toContain("import '../../viewer.mjs';")
+    expect(bridge).not.toContain("import './viewer.mjs';")
+    expect(bridge).toContain("PDFViewerApplicationOptions.set('workerSrc', './build/pdf.worker.mjs')")
+  })
+
+  it('resolves Desktop WebSocket URL via __DSH_TRANSPORT__.streamBaseUrl instead of dsh-app://app', async () => {
+    const { resolveHostWebSocketUrl } = await import('../src/client/api.js')
+    const g = globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }
+    const prev = g.__DSH_TRANSPORT__
+    try {
+      g.__DSH_TRANSPORT__ = { streamBaseUrl: 'http://127.0.0.1:64318' }
+      expect(resolveHostWebSocketUrl('/dsh-latex-workshop/ws')).toBe('ws://127.0.0.1:64318/dsh-latex-workshop/ws')
+    } finally {
+      if (prev === undefined) delete g.__DSH_TRANSPORT__
+      else g.__DSH_TRANSPORT__ = prev
+    }
+  })
 })

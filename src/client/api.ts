@@ -47,6 +47,27 @@ export interface SyncForwardEvent {
   seq: number
 }
 
+export type PaneKey = 'latex' | 'html' | 'pdf'
+export type PaneWeights = Record<PaneKey, number>
+
+const DEFAULT_PANE_WEIGHTS: PaneWeights = { latex: 1, html: 1, pdf: 1 }
+
+export function resolveHostWebSocketUrl(wsPath: string): string {
+  const transport = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__
+  const rawBase = (transport?.streamBaseUrl && transport.streamBaseUrl !== '')
+    ? transport.streamBaseUrl
+    : (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI !== '')
+      ? document.baseURI
+      : (typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1/')
+  const base = new URL(rawBase, 'http://127.0.0.1/')
+  base.search = ''
+  base.hash = ''
+  if (!base.pathname.endsWith('/')) base.pathname += '/'
+  const target = new URL(wsPath.replace(/^\/+/, ''), base)
+  target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
+  return target.toString()
+}
+
 export interface WorkspaceUiState {
   workspace: string
   snapshot: WorkspaceProjectSnapshot | null
@@ -55,6 +76,7 @@ export interface WorkspaceUiState {
   buffers: Record<string, OpenFileBuffer>
   activeFile: string | null
   visiblePanes: VisiblePanes
+  paneWeights: PaneWeights
   splitRatio: number
   previewTheme: PreviewTheme
   translationEnabled: boolean
@@ -250,6 +272,7 @@ class WorkspaceClientStore {
       buffers: {},
       activeFile: null,
       visiblePanes: initialPanes,
+      paneWeights: normalizePaneWeights(saved?.paneWeights),
       splitRatio: saved?.splitRatio ?? 0.5,
       previewTheme: saved?.previewTheme ?? (detectHostDarkTheme() ? 'dark' : 'normal'),
       translationEnabled: saved?.translationEnabled ?? false,
@@ -462,7 +485,10 @@ class WorkspaceClientStore {
     })
   }
 
-  async build(target?: 'pdf' | 'html' | 'both', recipeName?: string): Promise<void> {
+  async build(
+    target?: 'pdf' | 'html' | 'both',
+    recipeName?: string,
+  ): Promise<{ success: boolean; error?: string; durationMs?: number }> {
     if (this.state.config['dsh.editor.autoSaveOnBuild']) {
       for (const f of this.state.openFiles) {
         if (this.state.buffers[f]?.dirty) {
@@ -470,13 +496,64 @@ class WorkspaceClientStore {
         }
       }
     }
+    const wantPdf = target !== 'html'
+    const wantHtml = target === 'html' || target === 'both'
+      || (target === undefined && Boolean(this.state.config['htmlPdf.build.parallel.enabled']))
+
+    // Optimistic building state so UI reacts immediately even before WS events arrive
+    this.setState(s => ({
+      ...s,
+      snapshot: s.snapshot
+        ? {
+            ...s.snapshot,
+            build: {
+              ...s.snapshot.build,
+              pdfBuilding: wantPdf ? true : s.snapshot.build.pdfBuilding,
+              htmlBuilding: wantHtml ? true : s.snapshot.build.htmlBuilding,
+              lastStatus: 'building',
+              lastError: undefined,
+            },
+          }
+        : s.snapshot,
+    }))
+
     try {
       const res = await latexApi.build(this.state.workspace, { target, recipeName })
-      if (!res.success && res.error) {
-        this.showToast(res.error, 4000)
+      const refreshed = await latexApi.getProject(this.state.workspace).catch(() => null)
+      this.setState(s => ({
+        ...s,
+        snapshot: refreshed ?? s.snapshot,
+        logs: refreshed ? refreshed.recentLogs : s.logs,
+        pdfRev: wantPdf ? s.pdfRev + 1 : s.pdfRev,
+        htmlRev: wantHtml ? s.htmlRev + 1 : s.htmlRev,
+      }))
+      if (res.success) {
+        this.showToast(`编译完成 · ${res.durationMs}ms`, 2200)
+      } else {
+        this.showToast(res.error || '编译失败，请查看编译日志', 4500)
       }
+      return { success: res.success, error: res.error, durationMs: res.durationMs }
     } catch (err) {
-      this.showToast(err instanceof Error ? err.message : String(err), 4000)
+      const msg = err instanceof Error ? err.message : String(err)
+      const refreshed = await latexApi.getProject(this.state.workspace).catch(() => null)
+      this.setState(s => ({
+        ...s,
+        snapshot: refreshed ?? (s.snapshot
+          ? {
+              ...s.snapshot,
+              build: {
+                ...s.snapshot.build,
+                pdfBuilding: false,
+                htmlBuilding: false,
+                lastStatus: 'error',
+                lastError: msg,
+              },
+            }
+          : s.snapshot),
+        logs: refreshed ? refreshed.recentLogs : s.logs,
+      }))
+      this.showToast(msg, 4500)
+      return { success: false, error: msg }
     }
   }
 
@@ -555,6 +632,16 @@ class WorkspaceClientStore {
     this.persistLayout()
   }
 
+  setPaneWeights(paneWeights: PaneWeights): void {
+    this.setState(s => ({ ...s, paneWeights: normalizePaneWeights(paneWeights) }))
+    this.persistLayout()
+  }
+
+  resetPaneWeights(): void {
+    this.setState(s => ({ ...s, paneWeights: { ...DEFAULT_PANE_WEIGHTS } }))
+    this.persistLayout()
+  }
+
   setSplitRatio(splitRatio: number): void {
     const clamped = Math.max(0.2, Math.min(0.8, splitRatio))
     this.setState(s => ({ ...s, splitRatio: clamped }))
@@ -579,6 +666,7 @@ class WorkspaceClientStore {
     try {
       localStorage.setItem(layoutStorageKey(this.state.workspace), JSON.stringify({
         visiblePanes: this.state.visiblePanes,
+        paneWeights: this.state.paneWeights,
         splitRatio: this.state.splitRatio,
         previewTheme: this.state.previewTheme,
         translationEnabled: this.state.translationEnabled,
@@ -589,8 +677,7 @@ class WorkspaceClientStore {
   private connectWs(): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return
     try {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const url = `${proto}//${window.location.host}${WS_PATH}?workspace=${encodeURIComponent(this.state.workspace)}`
+      const url = `${resolveHostWebSocketUrl(WS_PATH)}?workspace=${encodeURIComponent(this.state.workspace)}`
       const ws = new WebSocket(url)
       this.ws = ws
 
@@ -599,6 +686,9 @@ class WorkspaceClientStore {
           const msg = JSON.parse(String(ev.data)) as WsServerEvent
           this.handleWsEvent(msg)
         } catch { /* ignore */ }
+      }
+      ws.onerror = () => {
+        try { ws.close() } catch { /* ignore */ }
       }
       ws.onclose = () => {
         if (this.ws === ws) this.ws = null
@@ -680,9 +770,22 @@ function layoutStorageKey(workspace: string): string {
   return `dsh-latex-workshop:layout:v2:${workspace}`
 }
 
+function normalizePaneWeights(raw?: Partial<PaneWeights>): PaneWeights {
+  const clamp = (v: unknown): number => {
+    const n = typeof v === 'number' && Number.isFinite(v) ? v : 1
+    return Math.max(0.2, Math.min(5, n))
+  }
+  return {
+    latex: clamp(raw?.latex),
+    html: clamp(raw?.html),
+    pdf: clamp(raw?.pdf),
+  }
+}
+
 function readPersistedLayout(workspace: string): Partial<{
   viewMode: ViewMode
   visiblePanes: VisiblePanes
+  paneWeights: PaneWeights
   splitRatio: number
   previewTheme: PreviewTheme
   translationEnabled: boolean

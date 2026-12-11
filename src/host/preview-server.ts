@@ -94,10 +94,10 @@ export class PreviewServer {
         return true
       }
       let html = fs.readFileSync(rawHtmlPath, 'utf-8')
-      // Relax CSP slightly for same-origin iframe / inline styles / API calls
+      // Allow same-origin PDF.js worker, wasm, inline styles, and API calls under both dsh-app:// and http(s)://
       html = html.replace(
         /<meta http-equiv="Content-Security-Policy"[^>]*>/i,
-        `<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; img-src 'self' data: blob:; connect-src 'self' ws: wss: http: https:;">`,
+        `<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob:; worker-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self' ws: wss: http: https: data: blob:;">`,
       )
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
       res.end(html)
@@ -266,15 +266,33 @@ function pipeFileStream(
  */
 function buildPdfViewerBridgeScript(): string {
   return `
-import './viewer.mjs';
+import '../../viewer.mjs';
 
 const params = new URLSearchParams(window.location.search);
-let currentPdfUrl = params.get('file') || '';
+let currentPdfUrl = params.get('pdfUrl') || params.get('file') || '';
 let currentTheme = params.get('theme') || 'normal';
 let translationMode = params.get('translate') === '1';
 let synctexKeybinding = params.get('synctex') || 'ctrl-click';
 const workspace = params.get('workspace') || '';
 const pdfFilePath = params.get('pdfPath') || '';
+
+if (window.PDFViewerApplicationOptions) {
+  window.PDFViewerApplicationOptions.set('defaultUrl', '');
+  window.PDFViewerApplicationOptions.set('workerSrc', './build/pdf.worker.mjs');
+}
+
+async function openPdfSource(app, url) {
+  if (!app || !url) return;
+  try {
+    const resp = await fetch(url, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const buf = await resp.arrayBuffer();
+    await app.open({ data: new Uint8Array(buf), originalUrl: url });
+  } catch (err) {
+    console.warn('[dsh-latex-workshop] PDF ArrayBuffer open failed, falling back to URL:', err);
+    await app.open({ url });
+  }
+}
 
 function applyTheme(theme) {
   currentTheme = theme || 'normal';
@@ -475,7 +493,6 @@ async function reloadPdfPreserveScroll(newUrl) {
   const prevLeft = container ? container.scrollLeft : 0;
   const prevScale = app.pdfViewer ? app.pdfViewer.currentScaleValue : 'page-width';
   currentPdfUrl = newUrl || currentPdfUrl;
-  await app.open({ url: currentPdfUrl });
   const restore = () => {
     if (app.pdfViewer && prevScale) app.pdfViewer.currentScaleValue = prevScale;
     if (container) {
@@ -485,9 +502,10 @@ async function reloadPdfPreserveScroll(newUrl) {
     applyTheme(currentTheme);
   };
   app.eventBus.on('pagesinit', restore, { once: true });
+  await openPdfSource(app, currentPdfUrl);
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+function bootViewerBridge() {
   injectOverlayStyles();
   const waitApp = setInterval(() => {
     const app = window.PDFViewerApplication;
@@ -496,7 +514,9 @@ window.addEventListener('DOMContentLoaded', () => {
     app.initializedPromise.then(() => {
       applyTheme(currentTheme);
       if (currentPdfUrl) {
-        app.open({ url: currentPdfUrl }).catch(() => {});
+        void openPdfSource(app, currentPdfUrl).catch(err => {
+          console.error('[dsh-latex-workshop] Failed to open PDF:', err);
+        });
       }
       const viewerEl = document.getElementById('viewer');
       if (viewerEl) {
@@ -522,7 +542,13 @@ window.addEventListener('DOMContentLoaded', () => {
       }
     });
   }, 50);
-});
+}
+
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', bootViewerBridge, { once: true });
+} else {
+  bootViewerBridge();
+}
 
 window.addEventListener('message', ev => {
   const msg = ev.data;
@@ -556,12 +582,17 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
     --dsh-tr-border: #3b82f6;
   }
   body.dsh-theme-dark {
+    color-scheme: dark;
     --dsh-bg: #18181b;
     --dsh-fg: #e4e4e7;
     --dsh-muted: #a1a1aa;
     --dsh-border: #27272a;
     --dsh-tr-bg: #27272a;
     --dsh-tr-border: #60a5fa;
+  }
+  html.dsh-theme-dark {
+    color-scheme: dark;
+    background: #18181b;
   }
   body.dsh-theme-sepia {
     --dsh-bg: #f8f2e4;
@@ -609,8 +640,11 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
   let translationActive = ${JSON.stringify(translationEnabled)};
 
   function applyTheme(t) {
+    const name = t || 'normal';
+    document.documentElement.classList.remove('dsh-theme-normal', 'dsh-theme-dark', 'dsh-theme-sepia');
+    document.documentElement.classList.add('dsh-theme-' + name);
     document.body.classList.remove('dsh-theme-normal', 'dsh-theme-dark', 'dsh-theme-sepia');
-    document.body.classList.add('dsh-theme-' + (t || 'normal'));
+    document.body.classList.add('dsh-theme-' + name);
   }
 
   async function runTranslation() {
