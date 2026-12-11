@@ -64,7 +64,7 @@ export class PreviewServer {
           'Content-Length': String(end - start + 1),
           'Cache-Control': 'no-store',
         })
-        fs.createReadStream(filePath, { start, end }).pipe(res)
+        pipeFileStream(res, filePath, { start, end })
         return
       }
     }
@@ -74,7 +74,7 @@ export class PreviewServer {
       'Content-Length': String(stat.size),
       'Cache-Control': 'no-store',
     })
-    fs.createReadStream(filePath).pipe(res)
+    pipeFileStream(res, filePath)
   }
 
   serveViewerAsset(reqPath: string, res: ServerResponse): boolean {
@@ -207,7 +207,7 @@ export class PreviewServer {
       'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
       'Cache-Control': 'no-cache',
     })
-    fs.createReadStream(found).pipe(res)
+    pipeFileStream(res, found)
   }
 
   private serveStaticFrom(baseDir: string, relPath: string, res: ServerResponse): boolean {
@@ -229,9 +229,30 @@ export class PreviewServer {
       'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
       'Cache-Control': 'public, max-age=300',
     })
-    fs.createReadStream(full).pipe(res)
+    pipeFileStream(res, full)
     return true
   }
+}
+
+function pipeFileStream(
+  res: ServerResponse,
+  filePath: string,
+  range?: { start: number; end: number },
+): void {
+  const stream = range ? fs.createReadStream(filePath, range) : fs.createReadStream(filePath)
+  const cleanup = (): void => {
+    if (!stream.destroyed) stream.destroy()
+  }
+  res.once('close', cleanup)
+  res.once('error', cleanup)
+  stream.once('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+    }
+    if (!res.writableEnded) res.end()
+    cleanup()
+  })
+  stream.pipe(res)
 }
 
 /**

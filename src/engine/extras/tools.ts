@@ -20,6 +20,7 @@ import type {
 } from '../../shared/types.js'
 import { resolveOutDir } from '../compile/recipe.js'
 import { collectIncludedTexFiles } from '../parse/outline.js'
+import { cleanChildEnv, NON_INTERACTIVE_STDIO } from '../proc-env.js'
 
 export function cleanAuxFiles(
   rootFile: string,
@@ -35,6 +36,8 @@ export function cleanAuxFiles(
       cwd: path.dirname(rootFile),
       encoding: 'utf-8',
       timeout: 15000,
+      env: cleanChildEnv(),
+      stdio: NON_INTERACTIVE_STDIO,
     })
     if (res.status === 0) {
       return { removed: ['(cleaned via latexmk -c)'], method: 'latexmk' }
@@ -66,15 +69,20 @@ export function cleanAuxFiles(
 
 export function runWordCount(rootFile: string, config: LatexWorkshopConfig): WordCountResult {
   const cmd = config['texcount.path'] || 'texcount'
+  const env = cleanChildEnv()
   const res = spawnSync(cmd, ['-inc', '-brief', '-sum=1,1,1,0,0,1,1', rootFile], {
     cwd: path.dirname(rootFile),
     encoding: 'utf-8',
     timeout: 15000,
+    env,
+    stdio: NON_INTERACTIVE_STDIO,
   })
   const fullRes = spawnSync(cmd, ['-inc', '-total', rootFile], {
     cwd: path.dirname(rootFile),
     encoding: 'utf-8',
     timeout: 15000,
+    env,
+    stdio: NON_INTERACTIVE_STDIO,
   })
   const rawOutput = (fullRes.stdout || res.stdout || fullRes.stderr || 'texcount unavailable').trim()
 
@@ -112,6 +120,8 @@ export function runLinters(
       cwd: path.dirname(targetFile),
       encoding: 'utf-8',
       timeout: 10000,
+      env: cleanChildEnv(),
+      stdio: NON_INTERACTIVE_STDIO,
     })
     for (const line of (res.stdout ?? '').split(/\r?\n/)) {
       const m = /^(.+?):(\d+):(\d+):(\d+):([^:]+):(\d+):(.+)$/.exec(line)
@@ -134,6 +144,8 @@ export function runLinters(
       cwd: path.dirname(targetFile),
       encoding: 'utf-8',
       timeout: 10000,
+      env: cleanChildEnv(),
+      stdio: NON_INTERACTIVE_STDIO,
     })
     for (const line of (res.stdout ?? '').split(/\r?\n/)) {
       const m = /^"([^"]+)",\s*line\s*(\d+):\s*(.+)$/.exec(line)
@@ -203,8 +215,14 @@ export function formatDocumentContent(
   const tmpFile = path.join(tmpDir, path.basename(filePath))
   try {
     fs.writeFileSync(tmpFile, content, 'utf-8')
+    const env = cleanChildEnv()
     if (formatter === 'tex-fmt') {
-      const res = spawnSync('tex-fmt', ['--stdout', tmpFile], { encoding: 'utf-8', timeout: 15000 })
+      const res = spawnSync('tex-fmt', ['--stdout', tmpFile], {
+        encoding: 'utf-8',
+        timeout: 15000,
+        env,
+        stdio: NON_INTERACTIVE_STDIO,
+      })
       if (res.status === 0 && res.stdout) {
         return { formatted: res.stdout, formatter: 'tex-fmt', changed: res.stdout !== content }
       }
@@ -214,6 +232,8 @@ export function formatDocumentContent(
         cwd: tmpDir,
         encoding: 'utf-8',
         timeout: 15000,
+        env,
+        stdio: NON_INTERACTIVE_STDIO,
       })
       if (res.status === 0 && res.stdout) {
         return { formatted: res.stdout, formatter: 'latexindent', changed: res.stdout !== content }
@@ -268,6 +288,8 @@ export function runCheckCites(rootFile: string, config: LatexWorkshopConfig, wor
     cwd: path.dirname(rootFile),
     encoding: 'utf-8',
     timeout: 15000,
+    env: cleanChildEnv(),
+    stdio: NON_INTERACTIVE_STDIO,
   })
   const rawOutput = (res.stdout || res.stderr || 'checkcites unavailable').trim()
   const unused: string[] = []
@@ -288,7 +310,12 @@ export function runCheckCites(rootFile: string, config: LatexWorkshopConfig, wor
 export function runTexdoc(pkgName: string): { ok: boolean; path?: string; message: string } {
   const clean = pkgName.replace(/[^a-zA-Z0-9._-]/g, '')
   if (!clean) return { ok: false, message: 'Invalid package name' }
-  const res = spawnSync('texdoc', ['-l', '-M', clean], { encoding: 'utf-8', timeout: 8000 })
+  const res = spawnSync('texdoc', ['-l', '-M', clean], {
+    encoding: 'utf-8',
+    timeout: 8000,
+    env: cleanChildEnv(),
+    stdio: NON_INTERACTIVE_STDIO,
+  })
   const firstLine = (res.stdout ?? '').split(/\r?\n/).find(l => l.trim().length > 0)
   if (!firstLine) {
     return { ok: false, message: `No documentation found for "${clean}"` }
@@ -319,15 +346,26 @@ export function checkEnvironmentToolchain(): ToolEnvCheck[] {
   ]
 
   const whichCmd = process.platform === 'win32' ? 'where' : 'which'
+  const env = cleanChildEnv()
   return probes.map(probe => {
-    const locate = spawnSync(whichCmd, [probe.command], { encoding: 'utf-8', timeout: 3000 })
+    const locate = spawnSync(whichCmd, [probe.command], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      env,
+      stdio: NON_INTERACTIVE_STDIO,
+    })
     const resolvedPath = locate.status === 0
       ? (locate.stdout ?? '').split(/\r?\n/).find(Boolean)?.trim()
       : undefined
     if (!resolvedPath) {
       return { name: probe.name, command: probe.command, available: false, category: probe.category }
     }
-    const ver = spawnSync(probe.command, [probe.versionArg], { encoding: 'utf-8', timeout: 3000 })
+    const ver = spawnSync(probe.command, [probe.versionArg], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      env,
+      stdio: NON_INTERACTIVE_STDIO,
+    })
     const firstLine = `${ver.stdout ?? ''}\n${ver.stderr ?? ''}`
       .split(/\r?\n/)
       .map(s => s.trim())

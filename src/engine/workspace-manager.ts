@@ -2,12 +2,11 @@
  * Per-workspace LaTeX project manager:
  * - Auto-discovers root .tex files (%! TeX root, \subfiles, \documentclass, inclusion graph)
  * - Tracks multi-file editing (activeFile vs rootFile + rootLocked)
- * - Watches workspace .tex/.bib/.cls/.sty files via chokidar with debounced auto-build
+ * - Watches active paperDir .tex/.bib/.cls/.sty files via zero-FD-blowup native fs.watch
  * - Coordinates LatexBuilder, Outline, Diagnostics, Linters, and event listeners
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import chokidar, { type FSWatcher } from 'chokidar'
 import type {
   LatexDiagnostic,
   LatexWorkshopConfig,
@@ -26,6 +25,8 @@ import { runLinters } from './extras/tools.js'
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
 const MAX_RECENT_LOGS = 400
 const MAX_SCANNED_FILES = 500
+const MAX_LINUX_WATCH_DIRS = 32
+const WATCH_DEBOUNCE_MS = 220
 
 export type WorkspaceEventListener = (event: WsServerEvent) => void
 
@@ -40,7 +41,10 @@ export class WorkspaceProject {
   private lintDiagnostics: LatexDiagnostic[] = []
   private outline: OutlineNode[] = []
   private recentLogs: string[] = []
-  private watcher: FSWatcher | null = null
+  private watchers: fs.FSWatcher[] = []
+  private watchedDir: string | null = null
+  private knownTexFiles = new Set<string>()
+  private pendingWatchTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private autoBuildTimer: ReturnType<typeof setTimeout> | null = null
   private lastAutoBuildAt = 0
 
@@ -52,14 +56,21 @@ export class WorkspaceProject {
     this.workspace = path.resolve(workspace)
     this.discoverInitialRoot()
     this.refreshDerivedState()
-    this.startWatcher()
+    this.syncWatcher()
   }
 
   dispose(): void {
     if (this.autoBuildTimer) clearTimeout(this.autoBuildTimer)
+    this.autoBuildTimer = null
+    for (const timer of this.pendingWatchTimers.values()) clearTimeout(timer)
+    this.pendingWatchTimers.clear()
     this.builder.stopAll()
-    void this.watcher?.close()
-    this.watcher = null
+    this.closeWatchers()
+  }
+
+  onConfigUpdated(): void {
+    this.refreshDerivedState()
+    this.syncWatcher()
   }
 
   getRootFile(): string | null {
@@ -80,6 +91,7 @@ export class WorkspaceProject {
       this.rootLocked = locked
     }
     this.refreshDerivedState()
+    this.syncWatcher()
     const snap = this.getSnapshot()
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: snap })
     return snap
@@ -95,6 +107,7 @@ export class WorkspaceProject {
       }
     }
     this.refreshDerivedState()
+    this.syncWatcher()
     const snap = this.getSnapshot()
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: snap })
     return snap
@@ -406,52 +419,145 @@ export class WorkspaceProject {
     })
   }
 
-  private startWatcher(): void {
+  private closeWatchers(): void {
+    for (const w of this.watchers) {
+      try { w.close() } catch { /* ignore already-closed watcher */ }
+    }
+    this.watchers = []
+    this.watchedDir = null
+  }
+
+  /**
+   * Watch ONLY the active paperDir using OS-native recursive FSEvents/ReadDirectoryChangesW
+   * on macOS/Windows (0 per-file FDs, prevents EMFILE / spawn EBADF in DSH Host).
+   * Falls back to strictly bounded subdirectory watching on Linux.
+   */
+  private syncWatcher(): void {
+    const config = this.getConfig(this.workspace)
+    const targetDir = this.resolvePaperDir(config)
+    if (this.watchedDir === targetDir && this.watchers.length > 0) {
+      return
+    }
+    this.closeWatchers()
+    if (!fs.existsSync(targetDir)) return
+
+    this.knownTexFiles = new Set(this.walkWorkspaceFiles(targetDir).map(f => path.resolve(f)))
+    this.watchedDir = targetDir
+
+    const onFsEvent = (baseDir: string, filename: string | Buffer | null): void => {
+      if (!filename) return
+      const relStr = Buffer.isBuffer(filename) ? filename.toString('utf-8') : filename
+      if (!relStr || isIgnoredRelativePath(relStr)) return
+      const abs = path.resolve(baseDir, relStr)
+      if (!isTexFamilyPath(abs)) return
+      this.scheduleWatchedFileEvent(abs)
+    }
+
     try {
-      this.watcher = chokidar.watch(this.workspace, {
-        ignored: [
-          /(^|[/\\])\.(?!dsh-latex\.json)/,
-          /node_modules/,
-          /\.output/,
-          /_lw_pdf_images/,
-        ],
-        ignoreInitial: true,
-        depth: 6,
-        awaitWriteFinish: { stabilityThreshold: 250, pollInterval: 80 },
-      })
-
-      this.watcher.on('change', changedPath => {
-        const abs = path.resolve(changedPath)
-        if (!isTexFamilyPath(abs)) return
-        let mtimeMs = Date.now()
-        try { mtimeMs = fs.statSync(abs).mtimeMs } catch { /* ignore */ }
-        this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs })
-        this.refreshOutline()
-        const config = this.getConfig(this.workspace)
-        if (config['latex.autoBuild.run'] === 'onFileChange') {
-          this.scheduleAutoBuild(config['latex.autoBuild.interval'] ?? 1000)
+      if (process.platform === 'darwin' || process.platform === 'win32') {
+        const watcher = fs.watch(targetDir, { recursive: true, persistent: false }, (_eventType, filename) => {
+          onFsEvent(targetDir, filename)
+        })
+        watcher.on('error', () => {
+          this.removeWatcher(watcher)
+        })
+        this.watchers.push(watcher)
+      } else {
+        // Bounded shallow directory watch on Linux to avoid inotify/FD exhaustion.
+        const dirs = this.collectWatchableDirs(targetDir, MAX_LINUX_WATCH_DIRS)
+        for (const dir of dirs) {
+          try {
+            const watcher = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+              onFsEvent(dir, filename)
+            })
+            watcher.on('error', () => {
+              this.removeWatcher(watcher)
+            })
+            this.watchers.push(watcher)
+          } catch {
+            // Skip unreadable or limit-hit subdirectory without crashing the host.
+          }
         }
-      })
-
-      this.watcher.on('add', addedPath => {
-        if (!isTexFamilyPath(addedPath)) return
-        if (!this.rootFile) this.discoverInitialRoot()
-        this.refreshDerivedState()
-        this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
-      })
-
-      this.watcher.on('unlink', removedPath => {
-        if (!isTexFamilyPath(removedPath)) return
-        if (this.rootFile && path.resolve(removedPath) === path.resolve(this.rootFile)) {
-          this.rootFile = null
-          this.rootLocked = false
-          this.discoverInitialRoot()
-        }
-        this.refreshDerivedState()
-        this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
-      })
+      }
     } catch {
-      // Watcher failure should never crash the plugin.
+      // Watcher failure should never crash the plugin or DSH host.
+    }
+  }
+
+  private removeWatcher(watcher: fs.FSWatcher): void {
+    try { watcher.close() } catch { /* ignore */ }
+    const idx = this.watchers.indexOf(watcher)
+    if (idx >= 0) this.watchers.splice(idx, 1)
+  }
+
+  private collectWatchableDirs(baseDir: string, maxDirs: number): string[] {
+    const dirs: string[] = [baseDir]
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: baseDir, depth: 0 }]
+    while (queue.length > 0 && dirs.length < maxDirs) {
+      const current = queue.shift()!
+      if (current.depth >= 4) continue
+      let entries: fs.Dirent[]
+      try { entries = fs.readdirSync(current.dir, { withFileTypes: true }) } catch { continue }
+      for (const entry of entries) {
+        if (dirs.length >= maxDirs) break
+        if (!entry.isDirectory()) continue
+        if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue
+        const full = path.join(current.dir, entry.name)
+        dirs.push(full)
+        queue.push({ dir: full, depth: current.depth + 1 })
+      }
+    }
+    return dirs
+  }
+
+  private scheduleWatchedFileEvent(abs: string): void {
+    const existing = this.pendingWatchTimers.get(abs)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.pendingWatchTimers.delete(abs)
+      this.handleWatchedFileEvent(abs)
+    }, WATCH_DEBOUNCE_MS)
+    this.pendingWatchTimers.set(abs, timer)
+  }
+
+  private handleWatchedFileEvent(abs: string): void {
+    const exists = fs.existsSync(abs)
+    const wasKnown = this.knownTexFiles.has(abs)
+
+    if (!exists) {
+      if (!wasKnown) return
+      this.knownTexFiles.delete(abs)
+      if (this.rootFile && path.resolve(abs) === path.resolve(this.rootFile)) {
+        this.rootFile = null
+        this.rootLocked = false
+        this.discoverInitialRoot()
+      }
+      this.refreshDerivedState()
+      this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+      return
+    }
+
+    let stat: fs.Stats
+    try {
+      stat = fs.statSync(abs)
+      if (!stat.isFile()) return
+    } catch {
+      return
+    }
+
+    if (!wasKnown) {
+      this.knownTexFiles.add(abs)
+      if (!this.rootFile) this.discoverInitialRoot()
+      this.refreshDerivedState()
+      this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+      return
+    }
+
+    this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
+    this.refreshOutline()
+    const config = this.getConfig(this.workspace)
+    if (config['latex.autoBuild.run'] === 'onFileChange') {
+      this.scheduleAutoBuild(config['latex.autoBuild.interval'] ?? 1000)
     }
   }
 
@@ -499,6 +605,26 @@ export class WorkspaceManager {
     }
     this.projects.clear()
   }
+
+  onConfigUpdated(workspace?: string): void {
+    if (workspace) {
+      const proj = this.projects.get(path.resolve(workspace))
+      proj?.onConfigUpdated()
+      return
+    }
+    for (const proj of this.projects.values()) {
+      proj.onConfigUpdated()
+    }
+  }
+}
+
+function isIgnoredRelativePath(relPath: string): boolean {
+  const segments = relPath.split(/[/\\]+/).filter(Boolean)
+  for (const seg of segments) {
+    if (IGNORED_DIRS.has(seg)) return true
+    if (seg.startsWith('.') && seg !== '.dsh-latex.json') return true
+  }
+  return false
 }
 
 function rootPriorityScore(filePath: string, workspace: string): number {

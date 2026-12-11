@@ -9,6 +9,7 @@ import * as path from 'node:path'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import type { LatexToolConfig, LatexWorkshopConfig } from '../../shared/types.js'
 import { API_ROUTES } from '../../shared/routes.js'
+import { cleanChildEnv, NON_INTERACTIVE_STDIO } from '../proc-env.js'
 import { preparePandocInput } from './pandoc.js'
 import { getHtmlOutDir, getHtmlPath, populateTool } from './recipe.js'
 
@@ -140,8 +141,19 @@ function runStep(
   callbacks?: HtmlBuildCallbacks,
 ): Promise<boolean> {
   return new Promise(resolve => {
-    const env = { ...process.env, ...(tool.env ?? {}) }
-    const child = spawn(tool.command, tool.args ?? [], { cwd, env })
+    const env = cleanChildEnv(tool.env)
+    let child: ChildProcess
+    try {
+      child = spawn(tool.command, tool.args ?? [], {
+        cwd,
+        env,
+        stdio: NON_INTERACTIVE_STDIO,
+      })
+    } catch (err) {
+      callbacks?.onLog?.(`[HTML] Spawn error (${tool.command}): ${err instanceof Error ? err.message : String(err)}`)
+      resolve(false)
+      return
+    }
     callbacks?.onProcess?.(child)
 
     const onAbort = (): void => {
@@ -299,13 +311,18 @@ function ensurePdfConvertedToPng(pdfPath: string, pngPath: string, log?: (line: 
     fs.mkdirSync(path.dirname(pngPath), { recursive: true })
     const outPrefix = pngPath.replace(/\.png$/i, '')
 
-    const ppm = spawnSync('pdftoppm', ['-png', '-r', '180', '-singlefile', pdfPath, outPrefix], { timeout: 20000 })
+    const env = cleanChildEnv()
+    const ppm = spawnSync('pdftoppm', ['-png', '-r', '180', '-singlefile', pdfPath, outPrefix], {
+      timeout: 20000,
+      env,
+      stdio: NON_INTERACTIVE_STDIO,
+    })
     if (ppm.status === 0 && fs.existsSync(pngPath)) return true
 
     const gs = spawnSync(
       'gs',
       ['-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=png16m', '-r180', '-dFirstPage=1', '-dLastPage=1', `-sOutputFile=${pngPath}`, pdfPath],
-      { timeout: 20000 },
+      { timeout: 20000, env, stdio: NON_INTERACTIVE_STDIO },
     )
     if (gs.status === 0 && fs.existsSync(pngPath)) return true
     log?.(`[HTML] Failed to rasterize PDF figure ${path.basename(pdfPath)} (install pdftoppm or gs).`)

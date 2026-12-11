@@ -458,6 +458,7 @@ async function handleHttp(
       const saved = body.scope === 'workspace' && body.workspace
         ? deps.configStore.saveWorkspaceConfig(body.workspace, body.patch)
         : deps.configStore.saveGlobalConfig(body.patch)
+      deps.workspaceManager.onConfigUpdated(body.workspace)
       const redacted = redactConfigForClient(saved)
       broadcast({ type: 'config-updated', workspace: body.workspace, config: redacted })
       return sendJson(res, 200, { config: redacted })

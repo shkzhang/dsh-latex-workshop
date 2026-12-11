@@ -6,6 +6,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import type { SyncTexBackwardResult, SyncTexForwardResult } from '../../shared/types.js'
+import { cleanChildEnv, NON_INTERACTIVE_STDIO } from '../proc-env.js'
 
 export function synctexForward(
   texFile: string,
@@ -20,6 +21,8 @@ export function synctexForward(
     encoding: 'utf-8',
     timeout: 8000,
     cwd: path.dirname(pdfFile),
+    env: cleanChildEnv(),
+    stdio: NON_INTERACTIVE_STDIO,
   })
   if (res.status !== 0 || !res.stdout) return null
   return parseSyncTexViewOutput(res.stdout, path.resolve(pdfFile))
@@ -38,6 +41,8 @@ export function synctexBackward(
     encoding: 'utf-8',
     timeout: 8000,
     cwd: path.dirname(pdfFile),
+    env: cleanChildEnv(),
+    stdio: NON_INTERACTIVE_STDIO,
   })
   if (res.status !== 0 || !res.stdout) return null
   return parseSyncTexEditOutput(res.stdout, path.dirname(pdfFile))

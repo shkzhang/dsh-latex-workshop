@@ -6,6 +6,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { BuildState, LatexDiagnostic, LatexToolConfig, LatexWorkshopConfig } from '../../shared/types.js'
+import { cleanChildEnv, NON_INTERACTIVE_STDIO } from '../proc-env.js'
 import { buildHtmlDocument } from './html.js'
 import { getHtmlPath, getPdfPath, resolveRecipeTools } from './recipe.js'
 import { collectBuildDiagnostics } from '../parse/log-parser.js'
@@ -311,13 +312,23 @@ export class LatexBuilder {
     onLine: (line: string) => void,
   ): Promise<{ ok: boolean; code: number | null }> {
     return new Promise(resolve => {
-      const env = {
-        ...process.env,
+      const env = cleanChildEnv({
         max_print_line: '10000',
         ...(tool.env ?? {}),
         ...extraEnv,
+      })
+      let child: ChildProcess
+      try {
+        child = spawn(tool.command, tool.args ?? [], {
+          cwd,
+          env,
+          stdio: NON_INTERACTIVE_STDIO,
+        })
+      } catch (err) {
+        onLine(`[Error] Failed to spawn "${tool.command}": ${err instanceof Error ? err.message : String(err)}`)
+        resolve({ ok: false, code: null })
+        return
       }
-      const child = spawn(tool.command, tool.args ?? [], { cwd, env })
       this.activeProcs.add(child)
 
       const onAbort = (): void => {

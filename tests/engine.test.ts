@@ -13,6 +13,7 @@ import { getLatexTextParts, reassembleLatex, renderLatexForDisplay } from '../sr
 import { LatexBuilder } from '../src/engine/compile/builder.js'
 import { synctexBackward, synctexForward } from '../src/engine/locate/synctex.js'
 import { checkEnvironmentToolchain, cleanAuxFiles, formatBibtex, runWordCount } from '../src/engine/extras/tools.js'
+import { cleanChildEnv } from '../src/engine/proc-env.js'
 import { WorkspaceProject } from '../src/engine/workspace-manager.js'
 
 describe('shared config & address helpers', () => {
@@ -196,6 +197,61 @@ describe('Multi-file workspace, outline & real TeX Live + Pandoc build', () => {
           const wc = runWordCount(mainTex, DEFAULT_CONFIG)
           expect(wc.words).toBeGreaterThan(0)
         }
+      } finally {
+        proj.dispose()
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('strips Electron/Node host IPC env vars in cleanChildEnv', () => {
+    const prevRunAsNode = process.env.ELECTRON_RUN_AS_NODE
+    const prevChannelFd = process.env.NODE_CHANNEL_FD
+    try {
+      process.env.ELECTRON_RUN_AS_NODE = '1'
+      process.env.NODE_CHANNEL_FD = '3'
+      const env = cleanChildEnv({ CUSTOM_FLAG: 'yes' })
+      expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined()
+      expect(env.NODE_CHANNEL_FD).toBeUndefined()
+      expect(env.CUSTOM_FLAG).toBe('yes')
+    } finally {
+      if (prevRunAsNode === undefined) delete process.env.ELECTRON_RUN_AS_NODE
+      else process.env.ELECTRON_RUN_AS_NODE = prevRunAsNode
+      if (prevChannelFd === undefined) delete process.env.NODE_CHANNEL_FD
+      else process.env.NODE_CHANNEL_FD = prevChannelFd
+    }
+  })
+
+  it('watches large workspace without per-file FD blowup (prevents EMFILE / spawn EBADF)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-fd-test-'))
+    try {
+      // Populate ignored directories and many nested files
+      const nmDir = path.join(tmp, 'node_modules', 'pkg')
+      const gitDir = path.join(tmp, '.git', 'objects', 'ab')
+      const paperDir = path.join(tmp, 'paper')
+      fs.mkdirSync(nmDir, { recursive: true })
+      fs.mkdirSync(gitDir, { recursive: true })
+      fs.mkdirSync(paperDir, { recursive: true })
+      for (let i = 0; i < 120; i++) {
+        fs.writeFileSync(path.join(nmDir, `file-${i}.js`), 'export {}', 'utf-8')
+      }
+      fs.writeFileSync(path.join(gitDir, '012345'), 'blob', 'utf-8')
+      fs.writeFileSync(path.join(paperDir, 'main.tex'), '\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n', 'utf-8')
+
+      const countFds = (): number => (fs.existsSync('/dev/fd') ? fs.readdirSync('/dev/fd').length : 0)
+      const before = countFds()
+      const proj = new WorkspaceProject(tmp, () => DEFAULT_CONFIG, () => {})
+      try {
+        await new Promise(r => setTimeout(r, 150))
+        const after = countFds()
+        if (before > 0) {
+          expect(after - before).toBeLessThanOrEqual(8)
+        }
+        // Snapshot should only scope to paperDir and still detect main.tex
+        const snap = proj.getSnapshot()
+        expect(snap.rootFile).toBe(path.join(paperDir, 'main.tex'))
+        expect(snap.paperDir).toBe(paperDir)
       } finally {
         proj.dispose()
       }

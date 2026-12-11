@@ -10,7 +10,6 @@ const CLIENT_EXTERNALS = [
 const HOST_EXTERNALS = [
   '@deepseek-ai/cordis',
   '@deepseek-ai/schemastery',
-  'chokidar',
   'ws',
 ]
 
