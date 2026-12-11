@@ -170,28 +170,20 @@ export function LatexWorkbench({
     page?: number
     body: string
   } | null>(null)
+  const [translateCard, setTranslateCard] = useState<{
+    loading: boolean
+    sourceLabel: string
+    engine?: string
+    fallback?: boolean
+    text?: string
+    error?: string
+  } | null>(null)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
   const [resizingIdx, setResizingIdx] = useState<number | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const panesRef = useRef<HTMLDivElement | null>(null)
   const buildMenuRef = useRef<HTMLDivElement | null>(null)
-
-  // Collapse the ~34px empty row 2 left by lifted view tabs on macOS while LaTeX tab is active
-  useEffect(() => {
-    if (surface !== 'tab') return
-    const rootEl = rootRef.current
-    if (!rootEl) return
-    const scope = rootEl.closest('[data-phase]') ?? document
-    const headerEl = scope.querySelector<HTMLElement>('[data-dsh-claude-part~="conversation-header"]')
-      ?? scope.querySelector<HTMLElement>('[data-dsh-view-tabs-row]')?.parentElement
-      ?? null
-    if (!headerEl) return
-    headerEl.setAttribute('data-dsh-latex-tight-header', '1')
-    return () => {
-      headerEl.removeAttribute('data-dsh-latex-tight-header')
-    }
-  }, [surface])
 
   const store = workspace ? getWorkspaceStore(workspace) : null
   const state = useSyncExternalStore(
@@ -379,6 +371,30 @@ export function LatexWorkbench({
     })
   }
 
+  const handleTranslateEditorSelection = (payload: { text: string; startLine: number; endLine: number }): void => {
+    const base = activeFile?.split('/').pop() ?? 'main.tex'
+    const lineTag = payload.endLine > payload.startLine ? `L${payload.startLine}-L${payload.endLine}` : `L${payload.startLine}`
+    const sourceLabel = `${base}:${lineTag}`
+    setTranslateCard({ loading: true, sourceLabel })
+    void latexApi.translateParts(workspace, [payload.text])
+      .then(res => {
+        setTranslateCard({
+          loading: false,
+          sourceLabel,
+          engine: res.engine,
+          fallback: res.fallback,
+          text: res.translatedParts[0] ?? '',
+        })
+      })
+      .catch(err => {
+        setTranslateCard({
+          loading: false,
+          sourceLabel,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+  }
+
   const openNoteFromPdf = (req: PdfAnnotateRequest): void => {
     const fallbackFile = activeFile ?? snap?.rootFile ?? ''
     if (req.page && req.x !== undefined && req.y !== undefined && snap?.build.pdfPath) {
@@ -522,6 +538,7 @@ export function LatexWorkbench({
             onSyncForward={(line, col) => { void store.synctexForward(activeFile, line, col) }}
             onQuoteSelection={payload => handleQuote(buildEditorQuotePayload(payload))}
             onAddAnnotation={openNoteFromEditor}
+            onTranslateSelection={handleTranslateEditorSelection}
           />
         ) : (
           <div className="dsh-lw-empty">{tText(lang, 'noRootFile')}</div>
@@ -1273,6 +1290,57 @@ export function LatexWorkbench({
       {/* Floating Non-Shifting Micro Toast (only for quote/copy hints) */}
       {state.toast ? (
         <div className="dsh-lw-floating-toast">{state.toast}</div>
+      ) : null}
+
+      {/* Floating LaTeX Selection Translation Card */}
+      {translateCard ? (
+        <div className="dsh-lw-translate-card">
+          <div className="dsh-lw-translate-card-hdr">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              <Languages size={13} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {isZh ? '选区翻译' : 'Translation'} · {translateCard.sourceLabel}
+                {translateCard.engine ? ` (${translateCard.engine}${translateCard.fallback ? ' 回退' : ''})` : ''}
+              </span>
+            </span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+              {translateCard.text ? (
+                <button
+                  type="button"
+                  className="dsh-lw-btn subtle"
+                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(translateCard.text ?? '').catch(() => {})
+                    store.showToast(isZh ? '已复制译文' : 'Copied translation', 1500)
+                  }}
+                >
+                  {isZh ? '复制' : 'Copy'}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="dsh-lw-btn icon-only"
+                style={{ width: 22, height: 22 }}
+                onClick={() => setTranslateCard(null)}
+                title={isZh ? '关闭' : 'Close'}
+              >
+                <X size={12} />
+              </button>
+            </span>
+          </div>
+          <div className="dsh-lw-translate-card-body">
+            {translateCard.loading ? (
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--lw-fg-secondary)' }}>
+                <Loader2 size={13} className="dsh-lw-spin" />
+                <span>{isZh ? '正在翻译选中内容…' : 'Translating selection…'}</span>
+              </span>
+            ) : translateCard.error ? (
+              <span style={{ color: 'var(--lw-danger)' }}>{translateCard.error}</span>
+            ) : (
+              translateCard.text || (isZh ? '（无译文结果）' : '(Empty translation)')
+            )}
+          </div>
+        </div>
       ) : null}
 
       {/* Floating AI Progress Orb (toggles DSH composer overlay & shows live AI running state) */}

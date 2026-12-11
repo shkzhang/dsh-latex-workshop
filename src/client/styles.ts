@@ -26,23 +26,8 @@ export const LATEX_WORKSHOP_CSS = `
   flex-direction: column !important;
 }
 
-/* Remove extra whitespace beneath the DSH conversation header when LaTeX tab is active,
-   including the ~34px empty row left behind on macOS when view-tabs are lifted onto row 1 */
-[data-phase]:has([data-dsh-latex-full="true"]) [data-dsh-claude-part~="conversation-header"],
-[data-dsh-latex-tight-header="1"] {
-  padding-top: 6px !important;
-  padding-bottom: 6px !important;
-  min-height: 0 !important;
-}
-[data-dsh-latex-tight-header="1"] [data-dsh-view-tabs-row] {
-  height: 0 !important;
-  min-height: 0 !important;
-  margin-top: 0 !important;
-  margin-bottom: 0 !important;
-  padding-top: 0 !important;
-  padding-bottom: 0 !important;
-  overflow: visible !important;
-}
+/* Keep the DSH conversation header height identical across all tabs (对话 | 轨迹 | 话题 | 画廊 | LaTeX)
+   so switching tabs never shifts header height or clips the tab pills. */
 
 /* Hide composer completely when collapsed */
 :is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-composer-seat],
@@ -1865,5 +1850,42 @@ export const LATEX_WORKSHOP_CSS = `
 }
 .dsh-lw-note-textarea:focus {
   border-color: var(--lw-accent);
+}
+
+/* Floating LaTeX Selection Translation Card */
+.dsh-lw-translate-card {
+  position: absolute;
+  left: 16px;
+  bottom: 42px;
+  z-index: 36;
+  width: min(460px, calc(100% - 32px));
+  max-height: 45%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer1);
+  color: var(--lw-fg);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+  overflow: hidden;
+  backdrop-filter: blur(12px);
+}
+.dsh-lw-translate-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 0.5px solid var(--lw-border);
+  font-size: 12px;
+  font-weight: 600;
+}
+.dsh-lw-translate-card-body {
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 `

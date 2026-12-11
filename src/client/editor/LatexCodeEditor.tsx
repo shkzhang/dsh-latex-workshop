@@ -8,7 +8,7 @@
  * - Open Review Annotation line markers
  */
 import { useEffect, useRef, useState } from 'react'
-import { MessageSquarePlus, MessageSquareQuote, Sparkles } from 'lucide-react'
+import { Languages, MessageSquarePlus, MessageSquareQuote, Sparkles } from 'lucide-react'
 import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
 import {
   Decoration,
@@ -60,6 +60,7 @@ export interface LatexCodeEditorProps {
   onSyncForward?: (line: number, column: number) => void
   onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
   onAddAnnotation?: (payload: { startLine: number; endLine: number; anchorText: string }) => void
+  onTranslateSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
 }
 
 const setAttentionEffect = StateEffect.define<{
@@ -196,6 +197,7 @@ export function LatexCodeEditor({
   onSyncForward,
   onQuoteSelection,
   onAddAnnotation,
+  onTranslateSelection,
 }: LatexCodeEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
@@ -204,6 +206,7 @@ export function LatexCodeEditor({
   const onSyncRef = useRef(onSyncForward)
   const onQuoteRef = useRef(onQuoteSelection)
   const onAnnotateRef = useRef(onAddAnnotation)
+  const onTranslateRef = useRef(onTranslateSelection)
   const onDismissAttentionRef = useRef(onDismissAttention)
   const attentionRef = useRef(attentionHighlight)
   const flashingRef = useRef(false)
@@ -227,6 +230,7 @@ export function LatexCodeEditor({
   onSyncRef.current = onSyncForward
   onQuoteRef.current = onQuoteSelection
   onAnnotateRef.current = onAddAnnotation
+  onTranslateRef.current = onTranslateSelection
   onDismissAttentionRef.current = onDismissAttention
   attentionRef.current = attentionHighlight
   diagnosticsRef.current = diagnostics
@@ -421,7 +425,7 @@ export function LatexCodeEditor({
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
             const sel = update.state.selection.main
-            if (sel.empty || (!onQuoteRef.current && !onAnnotateRef.current)) {
+            if (sel.empty || (!onQuoteRef.current && !onAnnotateRef.current && !onTranslateRef.current)) {
               setSelectionPopup(null)
               return
             }
@@ -439,7 +443,7 @@ export function LatexCodeEditor({
             const startLine = update.state.doc.lineAt(sel.from).number
             const endLine = update.state.doc.lineAt(sel.to).number
             const top = Math.max(8, Math.min(wrapRect.height - 40, coords.bottom - wrapRect.top + 6))
-            const left = Math.max(8, Math.min(wrapRect.width - 210, coords.left - wrapRect.left))
+            const left = Math.max(8, Math.min(wrapRect.width - 270, coords.left - wrapRect.left))
             setSelectionPopup({ top, left, text, startLine, endLine })
           }
         }),
@@ -564,7 +568,7 @@ export function LatexCodeEditor({
         </button>
       ) : null}
 
-      {selectionPopup && (onQuoteSelection || onAddAnnotation) ? (
+      {selectionPopup && (onQuoteSelection || onAddAnnotation || onTranslateSelection) ? (
         <div
           className="dsh-lw-quote-bar"
           style={{ top: selectionPopup.top, left: selectionPopup.left }}
@@ -604,6 +608,25 @@ export function LatexCodeEditor({
             >
               <MessageSquarePlus size={13} />
               <span>添加备注</span>
+            </button>
+          ) : null}
+          {(onQuoteSelection || onAddAnnotation) && onTranslateSelection ? <span className="dsh-lw-quote-bar-sep" /> : null}
+          {onTranslateSelection ? (
+            <button
+              type="button"
+              className="dsh-lw-quote-bar-btn"
+              onMouseDown={ev => {
+                ev.preventDefault()
+                onTranslateSelection({
+                  text: selectionPopup.text,
+                  startLine: selectionPopup.startLine,
+                  endLine: selectionPopup.endLine,
+                })
+                setSelectionPopup(null)
+              }}
+            >
+              <Languages size={13} />
+              <span>翻译</span>
             </button>
           ) : null}
         </div>

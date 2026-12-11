@@ -406,17 +406,22 @@ async function handleHttp(
     let sourceFile = rootFile ?? ''
     let startLine = 1
     let endLine = 1
-    let sourceLatex = body.selectedText?.trim() ?? ''
+    const explicitSelection = body.selectedText?.trim() ?? ''
+    let sourceLatex = explicitSelection
 
     if (pdfFile && fs.existsSync(pdfFile)) {
       const loc = synctexBackward(pdfFile, body.page, body.x, body.y, cfg['synctex.path'])
       if (loc && fs.existsSync(loc.file)) {
         sourceFile = loc.file
-        const block = extractLatexBlockFromFile(loc.file, loc.line)
-        if (block) {
-          sourceLatex = block.source
-          startLine = block.startLine
-          endLine = block.endLine
+        startLine = loc.line
+        endLine = loc.line
+        if (!explicitSelection) {
+          const block = extractLatexBlockFromFile(loc.file, loc.line)
+          if (block) {
+            sourceLatex = block.source
+            startLine = block.startLine
+            endLine = block.endLine
+          }
         }
       }
     }

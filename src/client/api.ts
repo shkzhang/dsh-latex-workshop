@@ -267,6 +267,12 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ engine, isFallback, configOverride, workspace }),
     }),
+  translateParts: (workspace: string, parts: string[]) =>
+    fetchJson<{ engine: TranslationEngineName; targetLanguage: string; translatedParts: string[]; cached: boolean; fallback?: boolean }>(API_ROUTES.translate, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, parts }),
+    }),
   envCheck: () => fetchJson<{ tools: ToolEnvCheck[] }>(API_ROUTES.envCheck),
   historyList: (workspace: string, file?: string) => {
     const qs = new URLSearchParams({ workspace })

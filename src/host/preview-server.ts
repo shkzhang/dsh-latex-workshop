@@ -99,6 +99,11 @@ export class PreviewServer {
         /<meta http-equiv="Content-Security-Policy"[^>]*>/i,
         `<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob:; worker-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self' ws: wss: http: https: data: blob:;">`,
       )
+      // LaTeX-Workshop's patched viewer.mjs reads global `viewerTrim` inside #setScale() for page-fit/page-width/auto!
+      html = html.replace(
+        /<script src="build\/pdf\.mjs"/i,
+        `<script>window.viewerTrim = 0;</script>\n<script src="build/pdf.mjs"`,
+      )
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
       res.end(html)
       return true
@@ -268,6 +273,8 @@ function buildPdfViewerBridgeScript(): string {
   return `
 import '../../viewer.mjs';
 
+if (typeof window.viewerTrim !== 'number') window.viewerTrim = 0;
+
 const params = new URLSearchParams(window.location.search);
 let currentPdfUrl = params.get('pdfUrl') || params.get('file') || '';
 let currentTheme = params.get('theme') || 'normal';
@@ -285,14 +292,21 @@ if (window.PDFViewerApplicationOptions) {
 
 function applyFitAndPaint(app, mode, forceRender) {
   if (!app || !app.pdfViewer) return false;
+  if (typeof window.viewerTrim !== 'number') window.viewerTrim = 0;
   const container = document.getElementById('viewerContainer');
   if (!container || container.clientWidth < 20 || container.clientHeight < 20) return false;
   if (mode === 'page-fit' || mode === 'page-width') {
     settingScaleProgrammatically = true;
     try {
       app.pdfViewer.currentScaleValue = mode;
-    } catch { /* ignore */ }
-    setTimeout(() => { settingScaleProgrammatically = false; }, 140);
+      const scaleSelect = document.getElementById('scaleSelect');
+      if (scaleSelect && scaleSelect.value !== mode) {
+        scaleSelect.value = mode;
+      }
+    } catch (err) {
+      console.warn('[dsh-latex-workshop] Failed to apply PDF fit mode:', mode, err);
+    }
+    setTimeout(() => { settingScaleProgrammatically = false; }, 160);
   }
   try { app.pdfViewer.update(); } catch { /* ignore */ }
   if (forceRender && typeof app.forceRendering === 'function') {
@@ -338,9 +352,13 @@ function applyTheme(theme) {
   if (currentTheme === 'dark') {
     viewer.style.filter = 'invert(0.88) hue-rotate(180deg) contrast(0.95)';
     outer.style.background = '#18181b';
+    document.documentElement.dataset.dshPdfTheme = 'dark';
   } else if (currentTheme === 'sepia') {
     viewer.style.filter = 'sepia(0.28) contrast(0.96)';
     outer.style.background = '#f4ecd8';
+    document.documentElement.dataset.dshPdfTheme = 'sepia';
+  } else {
+    document.documentElement.dataset.dshPdfTheme = 'normal';
   }
 }
 
@@ -414,6 +432,25 @@ function injectOverlayStyles() {
       color: #2563eb;
       font-weight: 500;
     }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card {
+      background: #1f2128;
+      color: #f4f4f5;
+      border-color: rgba(148, 163, 184, 0.28);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+    }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card .hdr {
+      color: #cbd5e1;
+      border-bottom-color: rgba(148, 163, 184, 0.2);
+    }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card button {
+      background: #2b2e38;
+      color: #e2e8f0;
+      border-color: rgba(148, 163, 184, 0.28);
+    }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card .dsh-pdf-tr-math {
+      background: #2b2e38;
+      color: #fcd34d;
+    }
     /* Ultra-thin borderless theme-aware scrollbars inside PDF.js viewer */
     ::-webkit-scrollbar { width: 5px; height: 5px; }
     ::-webkit-scrollbar-track { background: transparent; border: none; }
@@ -463,12 +500,17 @@ function injectOverlayStyles() {
   const quoteBtn = document.createElement('button');
   quoteBtn.type = 'button';
   quoteBtn.textContent = '引用到对话';
-  const sep = document.createElement('span');
-  sep.className = 'sep';
+  const sep1 = document.createElement('span');
+  sep1.className = 'sep';
   const noteBtn = document.createElement('button');
   noteBtn.type = 'button';
   noteBtn.textContent = '添加备注';
-  actionBar.append(quoteBtn, sep, noteBtn);
+  const sep2 = document.createElement('span');
+  sep2.className = 'sep';
+  const trBtn = document.createElement('button');
+  trBtn.type = 'button';
+  trBtn.textContent = '翻译';
+  actionBar.append(quoteBtn, sep1, noteBtn, sep2, trBtn);
   document.body.appendChild(actionBar);
   let lastQuote = { text: '', page: 0, x: 0, y: 0 };
   const hideActions = () => { actionBar.style.display = 'none'; };
@@ -496,7 +538,7 @@ function injectOverlayStyles() {
         }
       }
       lastQuote = { text, page, x: pdfX, y: pdfY };
-      actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 190, rect.left + rect.width / 2 - 86)) + 'px';
+      actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 246, rect.left + rect.width / 2 - 114)) + 'px';
       actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
       actionBar.style.display = 'inline-flex';
     }, 10);
@@ -515,6 +557,13 @@ function injectOverlayStyles() {
     ev.preventDefault();
     if (lastQuote.text) {
       window.parent.postMessage({ type: 'dsh-lw-annotate', source: 'pdf', text: lastQuote.text, page: lastQuote.page, x: lastQuote.x, y: lastQuote.y }, '*');
+    }
+    hideActions();
+  });
+  trBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    if (lastQuote.text) {
+      void triggerPdfTranslate({ page: lastQuote.page || 1, x: lastQuote.x, y: lastQuote.y }, lastQuote.text);
     }
     hideActions();
   });

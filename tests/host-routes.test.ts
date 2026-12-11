@@ -256,11 +256,17 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     expect(navData.ok).toBe(true)
     expect(navData.payload.line).toBe(2)
 
+    const viewerHtmlRes = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/viewer.html`)
+    const viewerHtml = await viewerHtmlRes.text()
+    expect(viewerHtml).toContain('window.viewerTrim = 0;')
+
     const bridgeRes = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/out/viewer/latexworkshop.js`)
     const bridge = await bridgeRes.text()
     expect(bridge).toContain("params.get('fit') || 'page-fit'")
+    expect(bridge).toContain('window.viewerTrim')
     expect(bridge).toContain('ResizeObserver')
     expect(bridge).toContain('dsh-lw-pdf-fit')
     expect(bridge).toContain('dsh-lw-annotate')
+    expect(bridge).toContain("trBtn.textContent = '翻译'")
   })
 })
