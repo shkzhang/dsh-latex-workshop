@@ -13,6 +13,7 @@ import type {
   LatexWorkshopConfig,
   OutlineNode,
   ProjectFileEntry,
+  RootProjectOption,
   WorkspaceProjectSnapshot,
   WsServerEvent,
 } from '../shared/types.js'
@@ -199,18 +200,54 @@ export class WorkspaceProject {
   getSnapshot(): WorkspaceProjectSnapshot {
     const config = this.getConfig(this.workspace)
     const build = this.builder.refreshArtifacts(this.rootFile, config, this.workspace)
-    const files = this.scanProjectFiles()
+    const paperDir = this.resolvePaperDir(config)
+    const paperDirRelative = path.relative(this.workspace, paperDir).split(path.sep).join('/') || '.'
+    const rootProjects = this.listRootProjects()
+    const files = this.scanProjectFiles(paperDir)
     return {
       workspace: this.workspace,
+      paperDir,
+      paperDirRelative,
       rootFile: this.rootFile,
       rootLocked: this.rootLocked,
       activeFile: this.activeFile,
+      rootProjects,
       files,
       build,
       diagnostics: this.getAllDiagnostics(),
       outline: this.outline,
       recentLogs: [...this.recentLogs],
     }
+  }
+
+  private resolvePaperDir(config: LatexWorkshopConfig): string {
+    const configured = (config['dsh.paperDir'] ?? '').trim()
+    if (configured) {
+      try {
+        const candidate = this.assertInsideWorkspace(configured)
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+          return candidate
+        }
+      } catch {
+        // Ignore invalid configured paperDir outside workspace.
+      }
+    }
+    if (this.rootFile && fs.existsSync(this.rootFile)) {
+      return path.dirname(path.resolve(this.rootFile))
+    }
+    return this.workspace
+  }
+
+  private listRootProjects(): RootProjectOption[] {
+    return this.findRootCandidates().map(abs => {
+      const dir = path.dirname(abs)
+      return {
+        path: abs,
+        relativePath: path.relative(this.workspace, abs).split(path.sep).join('/'),
+        paperDir: dir,
+        paperDirRelative: path.relative(this.workspace, dir).split(path.sep).join('/') || '.',
+      }
+    })
   }
 
   assertInsideWorkspace(filePath: string): string {
@@ -293,8 +330,8 @@ export class WorkspaceProject {
     return roots
   }
 
-  private scanProjectFiles(): ProjectFileEntry[] {
-    const allFiles = this.walkWorkspaceFiles()
+  private scanProjectFiles(scopeDir: string = this.workspace): ProjectFileEntry[] {
+    const allFiles = this.walkWorkspaceFiles(scopeDir)
     const includedSet = this.rootFile ? collectIncludedTexFiles(this.rootFile) : new Set<string>()
     const diags = this.getAllDiagnostics()
     const diagCounts = new Map<string, { errors: number; warnings: number }>()
@@ -316,7 +353,7 @@ export class WorkspaceProject {
       try { mtimeMs = fs.statSync(abs).mtimeMs } catch { /* ignore */ }
       return {
         path: abs,
-        relativePath: path.relative(this.workspace, abs).split(path.sep).join('/'),
+        relativePath: path.relative(scopeDir, abs).split(path.sep).join('/'),
         name: path.basename(abs),
         ext: path.extname(abs).toLowerCase(),
         isRootCandidate,
@@ -329,7 +366,7 @@ export class WorkspaceProject {
     })
   }
 
-  private walkWorkspaceFiles(): string[] {
+  private walkWorkspaceFiles(baseDir: string = this.workspace): string[] {
     const results: string[] = []
     const walk = (dir: string, depth: number): void => {
       if (depth > 6 || results.length >= MAX_SCANNED_FILES) return
@@ -347,7 +384,7 @@ export class WorkspaceProject {
         }
       }
     }
-    walk(this.workspace, 0)
+    walk(baseDir, 0)
     results.sort((a, b) => a.localeCompare(b))
     return results
   }

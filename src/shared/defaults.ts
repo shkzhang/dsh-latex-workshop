@@ -252,6 +252,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'bibtex-format.sortby': ['key'],
   'texcount.path': 'texcount',
 
+  'dsh.paperDir': '',
   'dsh.sidebar.openMode': 'native-tabs',
   'dsh.sidebar.defaultView': 'latex-pdf',
   'dsh.tab.defaultView': 'latex-pdf',

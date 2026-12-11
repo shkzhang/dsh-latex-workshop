@@ -1,9 +1,24 @@
 /**
- * 7-tab Visual Settings Center for `dsh-latex-workshop`.
- * Registered in both `settings.section` (top-level Settings rail, compatible with dsh-settings-plus)
- * and `plugins.bundle.config` (one-click from Plugins manager).
+ * Redesigned Visual Settings Center modeled directly on `plugins/dsh-claude-style`:
+ * - Full-width pill tab strip with Lucide icons
+ * - Flat horizontal setting rows separated by 0.5px hairlines (no heavy cards)
+ * - Native iOS toggle switches, segmented pill controls, dark-adapted inputs,
+ *   and instant auto-save with subtle status feedback
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  Check,
+  Code2,
+  Eye,
+  FileJson,
+  Hammer,
+  Languages,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+} from 'lucide-react'
 import { DEFAULT_CONFIG, PRESET_PROFILES } from '../../shared/defaults.js'
 import type {
   AutoBuildMode,
@@ -13,12 +28,11 @@ import type {
   SidebarOpenMode,
   ToolEnvCheck,
   TranslationEngineName,
-  ViewMode,
 } from '../../shared/types.js'
 import { latexApi } from '../api.js'
-import { tText, type PluginLang } from '../i18n.js'
+import type { PluginLang } from '../i18n.js'
 
-type SettingsTab = 'presets' | 'compile' | 'preview' | 'translate' | 'editor' | 'lint' | 'import'
+type SettingsTab = 'general' | 'compile' | 'preview' | 'translate' | 'editor' | 'lint' | 'import'
 
 export interface CredentialsRemoteLike {
   set?(ref: string, value: string): Promise<unknown>
@@ -29,16 +43,95 @@ export interface SettingsPageProps {
   credentials?: CredentialsRemoteLike
 }
 
+function ToggleSwitch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean
+  onChange: (next: boolean) => void
+  label: string
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      className="dsh-lw-switch"
+      onClick={() => onChange(!checked)}
+    >
+      <span className="dsh-lw-switch-thumb" />
+    </button>
+  )
+}
+
+function SegmentedPills<T extends string>({
+  value,
+  options,
+  onChange,
+}: {
+  value: T
+  options: Array<{ value: T; label: string }>
+  onChange: (next: T) => void
+}) {
+  return (
+    <div className="dsh-lw-seg-pills" role="radiogroup">
+      {options.map(opt => (
+        <button
+          key={opt.value}
+          type="button"
+          role="radio"
+          aria-checked={value === opt.value}
+          className={`dsh-lw-seg-pill ${value === opt.value ? 'active' : ''}`}
+          onClick={() => onChange(opt.value)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function SettingRow({
+  label,
+  desc,
+  badge,
+  stacked,
+  children,
+}: {
+  label: string
+  desc?: string
+  badge?: string
+  stacked?: boolean
+  children: ReactNode
+}) {
+  return (
+    <div className={`dsh-lw-srow ${stacked ? 'stacked' : ''}`}>
+      <div className="dsh-lw-srow-meta">
+        <div className="dsh-lw-srow-label">
+          <span>{label}</span>
+          {badge ? <span className="dsh-lw-badge root">{badge}</span> : null}
+        </div>
+        {desc ? <div className="dsh-lw-srow-desc">{desc}</div> : null}
+      </div>
+      <div className={stacked ? undefined : 'dsh-lw-srow-control'}>
+        {children}
+      </div>
+    </div>
+  )
+}
+
 export function SettingsPage({ lang, credentials }: SettingsPageProps) {
-  const [tab, setTab] = useState<SettingsTab>('presets')
+  const isZh = lang === 'zh'
+  const [tab, setTab] = useState<SettingsTab>('general')
   const [config, setConfig] = useState<LatexWorkshopConfig>(() => structuredClone(DEFAULT_CONFIG))
   const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [toast, setToast] = useState<string | null>(null)
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
+  const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [envTools, setEnvTools] = useState<ToolEnvCheck[]>([])
   const [envLoading, setEnvLoading] = useState(false)
 
-  // Translation test state
   const [testingPrimary, setTestingPrimary] = useState(false)
   const [primaryTestRes, setPrimaryTestRes] = useState<string | null>(null)
   const [testingFallback, setTestingFallback] = useState(false)
@@ -46,16 +139,11 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
   const [primaryKeyInput, setPrimaryKeyInput] = useState('')
   const [fallbackKeyInput, setFallbackKeyInput] = useState('')
 
-  // VS Code Import/Export & All-keys search
   const [importText, setImportText] = useState('')
   const [keySearch, setKeySearch] = useState('')
   const [newRecipeName, setNewRecipeName] = useState('')
   const [newRecipeTools, setNewRecipeTools] = useState('xelatex, bibtex, xelatex, xelatex')
-
-  const notify = (msg: string): void => {
-    setToast(msg)
-    setTimeout(() => setToast(prev => (prev === msg ? null : prev)), 3200)
-  }
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     void latexApi.getConfig()
@@ -73,58 +161,51 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
     finally { setEnvLoading(false) }
   }
 
-  const updateField = <K extends keyof LatexWorkshopConfig>(key: K, value: LatexWorkshopConfig[K]): void => {
-    setConfig(prev => ({ ...prev, [key]: value }))
-  }
-
-  const saveAll = async (overrideConfig?: LatexWorkshopConfig): Promise<void> => {
-    setSaving(true)
+  const persistConfig = async (next: LatexWorkshopConfig): Promise<void> => {
+    setSaveState('saving')
     try {
-      const target = overrideConfig ?? config
-      // Store typed API keys securely through DSH credentials service if available
-      if (primaryKeyInput.trim()) {
-        const eng = target['html.translation.engine']
-        const ref = eng === 'microsoft'
-          ? 'dsh-latex-workshop.microsoft.apiKey'
-          : 'dsh-latex-workshop.ai.apiKey'
-        if (credentials?.set) {
-          await credentials.set(ref, primaryKeyInput.trim())
-        } else if (eng === 'microsoft') {
-          target['html.translation.microsoft'].apiKey = primaryKeyInput.trim()
-        } else if (eng === 'ai') {
-          target['html.translation.ai'].apiKey = primaryKeyInput.trim()
-        }
-        setPrimaryKeyInput('')
-      }
-      if (fallbackKeyInput.trim()) {
-        const eng = target['html.translation.fallback.engine']
-        const ref = eng === 'microsoft'
-          ? 'dsh-latex-workshop.fallback.microsoft.apiKey'
-          : 'dsh-latex-workshop.fallback.ai.apiKey'
-        if (credentials?.set) {
-          await credentials.set(ref, fallbackKeyInput.trim())
-        } else if (eng === 'microsoft') {
-          target['html.translation.fallback.microsoft'].apiKey = fallbackKeyInput.trim()
-        } else if (eng === 'ai') {
-          target['html.translation.fallback.ai'].apiKey = fallbackKeyInput.trim()
-        }
-        setFallbackKeyInput('')
-      }
-      const res = await latexApi.saveConfig(target, 'global')
+      const res = await latexApi.saveConfig(next, 'global')
       setConfig(res.config)
-      notify(tText(lang, 'savedToast'))
+      setSaveState('saved')
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = setTimeout(() => setSaveState('idle'), 2000)
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSaving(false)
+      setSaveState('error')
+      setStatusMsg(err instanceof Error ? err.message : String(err))
     }
   }
 
-  const applyPreset = async (patch: Partial<LatexWorkshopConfig>, name: string): Promise<void> => {
-    const merged = { ...config, ...patch }
-    setConfig(merged)
-    await saveAll(merged)
-    notify(`${name} ✓`)
+  // Immediate save for switches / pills / selects
+  const setAndSave = <K extends keyof LatexWorkshopConfig>(key: K, value: LatexWorkshopConfig[K]): void => {
+    const next = { ...config, [key]: value }
+    setConfig(next)
+    void persistConfig(next)
+  }
+
+  // Local state update for text inputs (persisted on blur)
+  const setLocal = <K extends keyof LatexWorkshopConfig>(key: K, value: LatexWorkshopConfig[K]): void => {
+    setConfig(prev => ({ ...prev, [key]: value }))
+  }
+
+  const saveSecretKey = async (isFallback: boolean): Promise<void> => {
+    const val = (isFallback ? fallbackKeyInput : primaryKeyInput).trim()
+    if (!val) return
+    const eng = isFallback ? config['html.translation.fallback.engine'] : config['html.translation.engine']
+    const ref = isFallback
+      ? (eng === 'microsoft' ? 'dsh-latex-workshop.fallback.microsoft.apiKey' : 'dsh-latex-workshop.fallback.ai.apiKey')
+      : (eng === 'microsoft' ? 'dsh-latex-workshop.microsoft.apiKey' : 'dsh-latex-workshop.ai.apiKey')
+    if (credentials?.set) {
+      await credentials.set(ref, val)
+    } else {
+      const targetKey = isFallback
+        ? (eng === 'microsoft' ? 'html.translation.fallback.microsoft' : 'html.translation.fallback.ai')
+        : (eng === 'microsoft' ? 'html.translation.microsoft' : 'html.translation.ai')
+      const next = { ...config, [targetKey]: { ...config[targetKey], apiKey: val } }
+      await persistConfig(next)
+    }
+    if (isFallback) setFallbackKeyInput('')
+    else setPrimaryKeyInput('')
+    setSaveState('saved')
   }
 
   const runTranslateTest = async (isFallback: boolean): Promise<void> => {
@@ -153,9 +234,9 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
       const parsed = JSON.parse(importText) as Record<string, unknown>
       const res = await latexApi.importVsCodeConfig(parsed)
       setConfig(res.config)
-      notify(`Imported ${res.importedKeys.length} LaTeX-Workshop key(s)`)
+      setStatusMsg(isZh ? `已导入 ${res.importedKeys.length} 项配置` : `Imported ${res.importedKeys.length} keys`)
     } catch (err) {
-      notify(`Invalid JSON: ${err instanceof Error ? err.message : String(err)}`)
+      setStatusMsg(`JSON 格式错误: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -163,99 +244,116 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
     try {
       const exported = await latexApi.exportVsCodeConfig()
       setImportText(JSON.stringify(exported, null, 2))
-      notify('Exported VS Code JSON below')
+      setStatusMsg(isZh ? '已生成 VS Code 兼容 JSON' : 'Exported VS Code JSON')
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err))
+      setStatusMsg(err instanceof Error ? err.message : String(err))
     }
   }
 
-  const tabs: Array<{ id: SettingsTab; label: string }> = [
-    { id: 'presets', label: tText(lang, 'secPresets') },
-    { id: 'compile', label: tText(lang, 'secCompile') },
-    { id: 'preview', label: tText(lang, 'secPreview') },
-    { id: 'translate', label: tText(lang, 'secTranslate') },
-    { id: 'editor', label: tText(lang, 'secEditor') },
-    { id: 'lint', label: tText(lang, 'secLint') },
-    { id: 'import', label: tText(lang, 'secImport') },
+  const tabs: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
+    { id: 'general', label: isZh ? '通用' : 'General', icon: <SlidersHorizontal size={14} /> },
+    { id: 'compile', label: isZh ? '编译' : 'Compile', icon: <Hammer size={14} /> },
+    { id: 'preview', label: isZh ? '预览' : 'Preview', icon: <Eye size={14} /> },
+    { id: 'translate', label: isZh ? '翻译' : 'Translate', icon: <Languages size={14} /> },
+    { id: 'editor', label: isZh ? '编辑' : 'Editor', icon: <Code2 size={14} /> },
+    { id: 'lint', label: isZh ? '检查' : 'Lint', icon: <ShieldCheck size={14} /> },
+    { id: 'import', label: isZh ? '导入' : 'Import', icon: <FileJson size={14} /> },
   ]
 
   if (loading) {
-    return <div className="dsh-lw-settings">Loading LaTeX Workshop settings…</div>
+    return <div className="dsh-lw-settings">{isZh ? '正在加载 LaTeX 工作坊设置…' : 'Loading settings…'}</div>
   }
+
+  const activePresetId = PRESET_PROFILES.find(p =>
+    p.patch['latex.recipe.default'] === config['latex.recipe.default']
+    && Boolean(p.patch['htmlPdf.build.parallel.enabled']) === Boolean(config['htmlPdf.build.parallel.enabled']),
+  )?.id
 
   return (
     <div className="dsh-lw-settings">
+      {/* Header matching dsh-claude-style */}
       <div className="dsh-lw-settings-header">
-        <div>
-          <h2 style={{ margin: 0, fontSize: 18 }}>{tText(lang, 'settingsTitle')}</h2>
-          <p style={{ margin: '4px 0 0', opacity: 0.72, fontSize: 12.5 }}>{tText(lang, 'settingsSubtitle')}</p>
-        </div>
-        <button type="button" className="dsh-lw-btn primary" disabled={saving} onClick={() => { void saveAll() }}>
-          {saving ? tText(lang, 'saving') : tText(lang, 'saveSettings')}
-        </button>
+        <h2 className="dsh-lw-settings-title">{isZh ? 'LaTeX 工作坊' : 'LaTeX Workshop'}</h2>
+        <span className="dsh-lw-settings-saved">
+          {saveState === 'saving' ? (isZh ? '保存中…' : 'Saving…')
+            : saveState === 'saved' ? <><Check size={13} /> {isZh ? '已自动保存' : 'Saved'}</>
+            : statusMsg ?? ''}
+        </span>
       </div>
 
-      {toast ? (
-        <div style={{ padding: '8px 12px', borderRadius: 8, background: 'rgba(37, 99, 235, 0.12)', color: '#2563eb', fontSize: 12.5 }}>
-          {toast}
-        </div>
-      ) : null}
-
-      <div className="dsh-lw-settings-tabs">
+      {/* Full-width equal-share pill tab bar */}
+      <div className="dsh-lw-settings-tabstrip" role="tablist">
         {tabs.map(item => (
           <button
             key={item.id}
             type="button"
-            className={`dsh-lw-btn ${tab === item.id ? 'active' : ''}`}
+            role="tab"
+            aria-selected={tab === item.id}
+            className={`dsh-lw-settings-tab ${tab === item.id ? 'active' : ''}`}
             onClick={() => setTab(item.id)}
           >
-            {item.label}
+            {item.icon}
+            <span>{item.label}</span>
           </button>
         ))}
       </div>
 
-      {/* TAB 1: Presets & Toolchain Health */}
-      {tab === 'presets' ? (
-        <>
-          <div className="dsh-lw-settings-card">
-            <strong>{lang === 'zh' ? '一键场景预设' : 'One-Click Presets'}</strong>
+      {/* TAB 1: General (Presets + Paper Dir + Toolchain) */}
+      {tab === 'general' ? (
+        <div className="dsh-lw-settings-rows">
+          <SettingRow
+            label={isZh ? '工作流预设' : 'Workflow Presets'}
+            desc={isZh ? '一键切换常用学术编译引擎与预览模式，点击即刻生效。' : 'One-click presets for common academic LaTeX workflows.'}
+            stacked
+          >
             <div className="dsh-lw-preset-grid">
               {PRESET_PROFILES.map(p => (
                 <button
                   key={p.id}
                   type="button"
-                  className="dsh-lw-preset-card"
-                  onClick={() => { void applyPreset(p.patch, lang === 'zh' ? p.nameZh : p.nameEn) }}
+                  className={`dsh-lw-preset-card ${activePresetId === p.id ? 'active' : ''}`}
+                  onClick={() => {
+                    const next = { ...config, ...p.patch }
+                    setConfig(next)
+                    void persistConfig(next)
+                  }}
                 >
-                  <strong style={{ fontSize: 13 }}>{lang === 'zh' ? p.nameZh : p.nameEn}</strong>
-                  <span style={{ fontSize: 11.5, opacity: 0.75 }}>{lang === 'zh' ? p.descriptionZh : p.descriptionEn}</span>
+                  <strong style={{ fontSize: 13 }}>{isZh ? p.nameZh : p.nameEn}</strong>
+                  <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.45 }}>
+                    {isZh ? p.descriptionZh : p.descriptionEn}
+                  </span>
                 </button>
               ))}
             </div>
-          </div>
+          </SettingRow>
 
-          <div className="dsh-lw-settings-card">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <strong>{lang === 'zh' ? '本机 TeX / Pandoc / SyncTeX 工具链健康自检' : 'Local Toolchain Health Check'}</strong>
-              <button type="button" className="dsh-lw-btn" disabled={envLoading} onClick={() => { void refreshEnv() }}>
-                {tText(lang, 'envRefresh')}
+          <SettingRow
+            label={isZh ? '默认论文子目录' : 'Default Paper Directory'}
+            desc={isZh ? '限定内置文件树仅显示该目录内的论文文件；留空则自动跟随当前主 .tex 文件所在目录。' : 'Restrict built-in tree to this folder; leave empty to auto-follow root .tex directory.'}
+          >
+            <input
+              className="dsh-lw-input compact"
+              placeholder={isZh ? '自动跟随主文件目录' : 'Auto from root .tex'}
+              value={config['dsh.paperDir']}
+              onChange={e => setLocal('dsh.paperDir', e.target.value)}
+              onBlur={() => { void persistConfig(config) }}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? '本机工具链检测' : 'Local Toolchain Status'}
+            desc={isZh ? '自动探测 TeX Live、Pandoc、SyncTeX 与辅助工具在 PATH 中的可用状态。' : 'Detected TeX Live, Pandoc, SyncTeX, and helper binaries in PATH.'}
+            stacked
+          >
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+              <button type="button" className="dsh-lw-btn subtle" disabled={envLoading} onClick={() => { void refreshEnv() }}>
+                <RefreshCw size={12} />
+                <span>{isZh ? '重新检测' : 'Re-check'}</span>
               </button>
             </div>
             <div className="dsh-lw-env-grid">
               {envTools.map(tool => (
-                <div
-                  key={tool.name}
-                  style={{
-                    padding: '6px 9px',
-                    borderRadius: 6,
-                    border: '1px solid var(--border-color, rgba(148,163,184,0.28))',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 6,
-                  }}
-                  title={tool.resolvedPath || 'Not found in PATH'}
-                >
+                <div key={tool.name} className="dsh-lw-env-chip" title={tool.resolvedPath || 'Not found'}>
                   <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{tool.name}</span>
                   <span className={`dsh-lw-badge ${tool.available ? 'ok' : 'error'}`}>
                     {tool.available ? '✓' : '✗'}
@@ -263,429 +361,565 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 </div>
               ))}
             </div>
-          </div>
-        </>
+          </SettingRow>
+        </div>
       ) : null}
 
-      {/* TAB 2: Compile & Visual Recipe Builder */}
+      {/* TAB 2: Compile & Recipes */}
       {tab === 'compile' ? (
-        <>
-          <div className="dsh-lw-settings-card">
-            <strong>{lang === 'zh' ? '基础编译选项' : 'Core Compilation'}</strong>
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '输出目录 (latex.outDir)' : 'Output Directory (latex.outDir)'}</label>
-              <input className="dsh-lw-input" value={config['latex.outDir']} onChange={e => updateField('latex.outDir', e.target.value)} />
-            </div>
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '默认编译配方' : 'Default Recipe'}</label>
-              <select className="dsh-lw-input" value={config['latex.recipe.default']} onChange={e => updateField('latex.recipe.default', e.target.value)}>
-                <option value="first">first</option>
-                <option value="lastUsed">lastUsed</option>
-                {config['latex.recipes'].map(r => <option key={r.name} value={r.name}>{r.name}</option>)}
-              </select>
-            </div>
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '自动编译触发时机' : 'Auto-Build Trigger'}</label>
-              <select className="dsh-lw-input" value={config['latex.autoBuild.run']} onChange={e => updateField('latex.autoBuild.run', e.target.value as AutoBuildMode)}>
-                <option value="onFileChange">onFileChange（文件变更即编，兼容 Agent 改稿）</option>
-                <option value="onSave">onSave（仅手动保存时编）</option>
-                <option value="never">never（仅手动点击编译）</option>
-              </select>
-            </div>
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '并行编译 HTML + PDF' : 'Parallel HTML + PDF Build'}</label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <input type="checkbox" checked={config['htmlPdf.build.parallel.enabled']} onChange={e => updateField('htmlPdf.build.parallel.enabled', e.target.checked)} />
-                <span>{lang === 'zh' ? '点击「编译」时同时生成 PDF 与 Pandoc/make4ht HTML' : 'Build PDF and HTML simultaneously'}</span>
-              </label>
-            </div>
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? 'HTML 编译配方 / 输出目录' : 'HTML Recipe / OutDir'}</label>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <select className="dsh-lw-input" value={config['html.recipe']} onChange={e => updateField('html.recipe', e.target.value)}>
-                  <option value="pandoc">pandoc</option>
-                  <option value="make4ht">make4ht</option>
-                </select>
-                <input className="dsh-lw-input" value={config['html.outDir']} onChange={e => updateField('html.outDir', e.target.value)} placeholder=".output" />
-              </div>
-            </div>
-            <div className="dsh-lw-form-row">
-              <label>Docker 编译模式</label>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <input type="checkbox" checked={config['docker.enabled']} onChange={e => updateField('docker.enabled', e.target.checked)} />
-                <input className="dsh-lw-input" value={config['docker.image.latex']} onChange={e => updateField('docker.image.latex', e.target.value)} placeholder="texlive/texlive:latest" />
-              </div>
-            </div>
-          </div>
+        <div className="dsh-lw-settings-rows">
+          <SettingRow
+            label={isZh ? '输出目录 (latex.outDir)' : 'Output Directory'}
+            desc={isZh ? 'PDF、SyncTeX 与辅助构建产物存放目录，默认 .output 保持源码整洁。' : 'Directory for PDF and auxiliary files (default: .output).'}
+          >
+            <input
+              className="dsh-lw-input compact"
+              value={config['latex.outDir']}
+              onChange={e => setLocal('latex.outDir', e.target.value)}
+              onBlur={() => { void persistConfig(config) }}
+            />
+          </SettingRow>
 
-          <div className="dsh-lw-settings-card">
-            <strong>{lang === 'zh' ? '可视化 Recipe 编排' : 'Visual Recipe List'}</strong>
-            {config['latex.recipes'].map((recipe, idx) => (
-              <div key={recipe.name + idx} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 6, border: '1px solid var(--border-color, rgba(148,163,184,0.25))' }}>
-                <span style={{ fontWeight: 600, minWidth: 160 }}>{recipe.name}</span>
-                <span style={{ flex: 1, fontFamily: 'monospace', fontSize: 12, opacity: 0.8 }}>{recipe.tools.join(' → ')}</span>
-                <button
-                  type="button"
-                  className="dsh-lw-btn"
-                  disabled={idx === 0}
-                  onClick={() => {
-                    const next = [...config['latex.recipes']]
-                    ;[next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!]
-                    updateField('latex.recipes', next)
-                  }}
-                >↑</button>
-                <button
-                  type="button"
-                  className="dsh-lw-btn danger"
-                  onClick={() => {
-                    updateField('latex.recipes', config['latex.recipes'].filter((_, i) => i !== idx))
-                  }}
-                >×</button>
-              </div>
-            ))}
-            <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-              <input className="dsh-lw-input" placeholder="新配方名称 (如 xelatex+biber)" value={newRecipeName} onChange={e => setNewRecipeName(e.target.value)} />
-              <input className="dsh-lw-input" placeholder="工具链 (逗号分隔，如 xelatex, biber, xelatex)" value={newRecipeTools} onChange={e => setNewRecipeTools(e.target.value)} />
-              <button
-                type="button"
-                className="dsh-lw-btn"
-                onClick={() => {
-                  if (!newRecipeName.trim()) return
-                  const tools = newRecipeTools.split(',').map(s => s.trim()).filter(Boolean)
-                  if (tools.length === 0) return
-                  const next: LatexRecipeConfig[] = [...config['latex.recipes'], { name: newRecipeName.trim(), tools }]
-                  updateField('latex.recipes', next)
-                  setNewRecipeName('')
-                }}
-              >+ 添加</button>
+          <SettingRow
+            label={isZh ? '默认编译配方' : 'Default Recipe'}
+            desc={isZh ? '点击「编译」或自动构建时优先使用的工具链配方。' : 'Recipe executed by default on build.'}
+          >
+            <select
+              className="dsh-lw-sselect compact"
+              value={config['latex.recipe.default']}
+              onChange={e => setAndSave('latex.recipe.default', e.target.value)}
+            >
+              <option value="first">{isZh ? '列表第一项 (first)' : 'First recipe'}</option>
+              <option value="lastUsed">{isZh ? '上次使用 (lastUsed)' : 'Last used'}</option>
+              {config['latex.recipes'].map(r => <option key={r.name} value={r.name}>{r.name}</option>)}
+            </select>
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? '自动编译时机' : 'Auto-Build Trigger'}
+            desc={isZh ? '「文件变更」可自动感知 Agent 改稿并实时重编刷新预览。' : 'When automatic compilation runs.'}
+          >
+            <SegmentedPills<AutoBuildMode>
+              value={config['latex.autoBuild.run']}
+              options={[
+                { value: 'onFileChange', label: isZh ? '文件变更' : 'On Change' },
+                { value: 'onSave', label: isZh ? '仅保存' : 'On Save' },
+                { value: 'never', label: isZh ? '手动' : 'Manual' },
+              ]}
+              onChange={v => setAndSave('latex.autoBuild.run', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'HTML + PDF 并行编译' : 'Parallel HTML + PDF Build'}
+            desc={isZh ? '开启后每次编译同时生成 PDF 与 Pandoc/make4ht HTML5 预览。' : 'Build PDF and HTML simultaneously.'}
+          >
+            <ToggleSwitch
+              checked={config['htmlPdf.build.parallel.enabled']}
+              onChange={v => setAndSave('htmlPdf.build.parallel.enabled', v)}
+              label="Parallel HTML + PDF"
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'HTML 编译引擎' : 'HTML Engine'}
+            desc={isZh ? 'Pandoc 速度极快且自带会议模板宏清洗；make4ht 兼容复杂宏包。' : 'Tool used for HTML5 compilation.'}
+          >
+            <SegmentedPills
+              value={config['html.recipe'] === 'make4ht' ? 'make4ht' : 'pandoc'}
+              options={[
+                { value: 'pandoc', label: 'Pandoc' },
+                { value: 'make4ht', label: 'make4ht' },
+              ]}
+              onChange={v => setAndSave('html.recipe', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'Docker 容器编译' : 'Docker Build'}
+            desc={isZh ? '启用后通过指定 TeX 镜像在容器内执行编译命令。' : 'Run LaTeX tools inside a Docker image.'}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {config['docker.enabled'] ? (
+                <input
+                  className="dsh-lw-input compact"
+                  placeholder="texlive/texlive:latest"
+                  value={config['docker.image.latex']}
+                  onChange={e => setLocal('docker.image.latex', e.target.value)}
+                  onBlur={() => { void persistConfig(config) }}
+                />
+              ) : null}
+              <ToggleSwitch
+                checked={config['docker.enabled']}
+                onChange={v => setAndSave('docker.enabled', v)}
+                label="Docker"
+              />
             </div>
-          </div>
-        </>
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? '配方队列管理' : 'Recipe Pipeline'}
+            desc={isZh ? '调整顺序或添加自定义多步工具链（如 xelatex → biber → xelatex）。' : 'Reorder or add multi-step build recipes.'}
+            stacked
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {config['latex.recipes'].map((recipe, idx) => (
+                <div key={recipe.name + idx} className="dsh-lw-recipe-item">
+                  <span style={{ fontWeight: 500, minWidth: 150 }}>{recipe.name}</span>
+                  <span style={{ flex: 1, fontFamily: 'monospace', fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)' }}>
+                    {recipe.tools.join(' → ')}
+                  </span>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn icon-only"
+                    disabled={idx === 0}
+                    onClick={() => {
+                      const next = [...config['latex.recipes']]
+                      ;[next[idx - 1], next[idx]] = [next[idx]!, next[idx - 1]!]
+                      setAndSave('latex.recipes', next)
+                    }}
+                  >↑</button>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn icon-only danger"
+                    onClick={() => setAndSave('latex.recipes', config['latex.recipes'].filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))}
+              <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                <input className="dsh-lw-input" style={{ flex: 1 }} placeholder={isZh ? '配方名称' : 'Recipe name'} value={newRecipeName} onChange={e => setNewRecipeName(e.target.value)} />
+                <input className="dsh-lw-input" style={{ flex: 2 }} placeholder="xelatex, bibtex, xelatex, xelatex" value={newRecipeTools} onChange={e => setNewRecipeTools(e.target.value)} />
+                <button
+                  type="button"
+                  className="dsh-lw-btn primary"
+                  onClick={() => {
+                    if (!newRecipeName.trim()) return
+                    const tools = newRecipeTools.split(',').map(s => s.trim()).filter(Boolean)
+                    if (tools.length === 0) return
+                    const next: LatexRecipeConfig[] = [...config['latex.recipes'], { name: newRecipeName.trim(), tools }]
+                    setAndSave('latex.recipes', next)
+                    setNewRecipeName('')
+                  }}
+                >
+                  <Plus size={13} />
+                  <span>{isZh ? '添加' : 'Add'}</span>
+                </button>
+              </div>
+            </div>
+          </SettingRow>
+        </div>
       ) : null}
 
-      {/* TAB 3: View, Sidebar Multi-File Mode & SyncTeX */}
+      {/* TAB 3: Preview & Files Linkage */}
       {tab === 'preview' ? (
-        <div className="dsh-lw-settings-card">
-          <strong>{lang === 'zh' ? 'DSH 双表面与多文件联动设置' : 'DSH Dual-Surface & Multi-File Layout'}</strong>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '右侧「文件」树点击 .tex 打开方式' : 'Sidebar Files Click Behavior'}</label>
-            <select className="dsh-lw-input" value={config['dsh.sidebar.openMode']} onChange={e => updateField('dsh.sidebar.openMode', e.target.value as SidebarOpenMode)}>
-              <option value="native-tabs">模式 A：DSH 原生多 Tab + 分屏预览（推荐）</option>
-              <option value="workbench-tabs">模式 B：统一聚合进 LaTeX 工作台标签栏</option>
-            </select>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '侧边栏默认视图' : 'Sidebar Default View'}</label>
-            <select className="dsh-lw-input" value={config['dsh.sidebar.defaultView']} onChange={e => updateField('dsh.sidebar.defaultView', e.target.value as ViewMode)}>
-              <option value="pdf">PDF</option>
-              <option value="html">HTML</option>
-              <option value="latex">LaTeX</option>
-              <option value="latex-pdf">LaTeX + PDF</option>
-              <option value="html-pdf">HTML + PDF</option>
-            </select>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '会话顶栏 Tab 默认视图' : 'Full Tab Default View'}</label>
-            <select className="dsh-lw-input" value={config['dsh.tab.defaultView']} onChange={e => updateField('dsh.tab.defaultView', e.target.value as ViewMode)}>
-              <option value="latex-pdf">LaTeX + PDF</option>
-              <option value="html-pdf">HTML + PDF</option>
-              <option value="latex-html">LaTeX + HTML</option>
-              <option value="triple">三栏（LaTeX + HTML + PDF）</option>
-              <option value="pdf">仅 PDF</option>
-              <option value="html">仅 HTML</option>
-              <option value="latex">仅 LaTeX</option>
-            </select>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? 'PDF / HTML 预览主题' : 'Preview Theme'}</label>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <select className="dsh-lw-input" value={config['view.pdf.theme']} onChange={e => updateField('view.pdf.theme', e.target.value as PreviewTheme)}>
-                <option value="normal">PDF: 浅色</option>
-                <option value="dark">PDF: 深色</option>
-                <option value="sepia">PDF: 护眼</option>
-              </select>
-              <select className="dsh-lw-input" value={config['html.theme']} onChange={e => updateField('html.theme', e.target.value as PreviewTheme)}>
-                <option value="normal">HTML: 浅色</option>
-                <option value="dark">HTML: 深色</option>
-                <option value="sepia">HTML: 护眼</option>
-              </select>
-            </div>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? 'PDF 反向 SyncTeX 触发方式' : 'Reverse SyncTeX Trigger'}</label>
-            <select className="dsh-lw-input" value={config['view.pdf.synctex.keybinding']} onChange={e => updateField('view.pdf.synctex.keybinding', e.target.value as 'ctrl-click' | 'double-click')}>
-              <option value="ctrl-click">Ctrl / Cmd + 单击</option>
-              <option value="double-click">双击 PDF</option>
-            </select>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>SyncTeX 可执行路径</label>
-            <input className="dsh-lw-input" value={config['synctex.path']} onChange={e => updateField('synctex.path', e.target.value)} />
-          </div>
+        <div className="dsh-lw-settings-rows">
+          <SettingRow
+            label={isZh ? '右侧「文件」树点击 .tex 打开方式' : 'Sidebar Files Click Mode'}
+            desc={isZh ? '原生多 Tab 支持 DockKit 自由分屏；聚合工作台将多文件统一收在单个标签页内。' : 'How .tex files opened from DSH Files tree are hosted.'}
+          >
+            <SegmentedPills<SidebarOpenMode>
+              value={config['dsh.sidebar.openMode']}
+              options={[
+                { value: 'native-tabs', label: isZh ? '原生多 Tab' : 'Native Tabs' },
+                { value: 'workbench-tabs', label: isZh ? '聚合工作台' : 'Unified' },
+              ]}
+              onChange={v => setAndSave('dsh.sidebar.openMode', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'PDF 默认预览主题' : 'Default PDF Theme'}
+            desc={isZh ? '控制 PDF.js 预览页面的默认滤镜色调。' : 'Color filter for PDF.js viewport.'}
+          >
+            <SegmentedPills<PreviewTheme>
+              value={config['view.pdf.theme']}
+              options={[
+                { value: 'normal', label: isZh ? '浅色' : 'Light' },
+                { value: 'dark', label: isZh ? '深色' : 'Dark' },
+                { value: 'sepia', label: isZh ? '护眼' : 'Sepia' },
+              ]}
+              onChange={v => setAndSave('view.pdf.theme', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'HTML 默认预览主题' : 'Default HTML Theme'}
+            desc={isZh ? '控制 Pandoc / make4ht HTML 预览界面的默认配色。' : 'Color scheme for HTML5 preview.'}
+          >
+            <SegmentedPills<PreviewTheme>
+              value={config['html.theme']}
+              options={[
+                { value: 'normal', label: isZh ? '浅色' : 'Light' },
+                { value: 'dark', label: isZh ? '深色' : 'Dark' },
+                { value: 'sepia', label: isZh ? '护眼' : 'Sepia' },
+              ]}
+              onChange={v => setAndSave('html.theme', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'PDF 反向 SyncTeX 触发手势' : 'Reverse SyncTeX Gesture'}
+            desc={isZh ? '在 PDF 中定位并跳回对应子 .tex 文件行号的点击方式。' : 'Gesture to jump from PDF back to LaTeX source.'}
+          >
+            <SegmentedPills<'ctrl-click' | 'double-click'>
+              value={config['view.pdf.synctex.keybinding']}
+              options={[
+                { value: 'ctrl-click', label: 'Ctrl/Cmd + 单击' },
+                { value: 'double-click', label: isZh ? '双击' : 'Double-Click' },
+              ]}
+              onChange={v => setAndSave('view.pdf.synctex.keybinding', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'SyncTeX 可执行路径' : 'SyncTeX Executable'}
+            desc={isZh ? '通常留作 synctex 即可从 TeX Live PATH 自动定位。' : 'Path to synctex binary.'}
+          >
+            <input
+              className="dsh-lw-input compact"
+              value={config['synctex.path']}
+              onChange={e => setLocal('synctex.path', e.target.value)}
+              onBlur={() => { void persistConfig(config) }}
+            />
+          </SettingRow>
         </div>
       ) : null}
 
       {/* TAB 4: Translation & Fallback */}
       {tab === 'translate' ? (
-        <>
-          <div className="dsh-lw-settings-card">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <strong>{lang === 'zh' ? '主翻译引擎（HTML 双语对照 + PDF 翻译浮层）' : 'Primary Translation Engine'}</strong>
-              <button type="button" className="dsh-lw-btn" disabled={testingPrimary} onClick={() => { void runTranslateTest(false) }}>
-                {testingPrimary ? tText(lang, 'testing') : tText(lang, 'testConn')}
+        <div className="dsh-lw-settings-rows">
+          <SettingRow
+            label={isZh ? '默认开启 HTML 双语翻译' : 'HTML Bilingual Translation'}
+            desc={isZh ? '在 HTML 预览的段落与标题下方自动插入译文对照。' : 'Show inline translations below HTML paragraphs.'}
+          >
+            <ToggleSwitch
+              checked={config['html.translation.enabled']}
+              onChange={v => setAndSave('html.translation.enabled', v)}
+              label="HTML translation"
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? '启用 PDF 翻译浮层' : 'PDF Translation Overlay'}
+            desc={isZh ? '在 PDF 预览中按 Alt+单击或开启翻译按钮即可保护公式并翻译当前段落。' : 'Translate clicked PDF paragraphs via SyncTeX.'}
+          >
+            <ToggleSwitch
+              checked={config['view.pdf.translation.enabled']}
+              onChange={v => setAndSave('view.pdf.translation.enabled', v)}
+              label="PDF translation overlay"
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? '主翻译引擎' : 'Primary Engine'}
+            desc={primaryTestRes ?? (isZh ? '支持免费 Google、Microsoft、OpenAI 兼容接口或直接复用 DSH 模型。' : 'Select primary translation backend.')}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <SegmentedPills<TranslationEngineName>
+                value={config['html.translation.engine']}
+                options={[
+                  { value: 'google', label: 'Google' },
+                  { value: 'microsoft', label: 'Microsoft' },
+                  { value: 'ai', label: 'AI API' },
+                  { value: 'dsh', label: 'DSH' },
+                ]}
+                onChange={v => setAndSave('html.translation.engine', v)}
+              />
+              <button type="button" className="dsh-lw-btn subtle" disabled={testingPrimary} onClick={() => { void runTranslateTest(false) }}>
+                {testingPrimary ? '…' : (isZh ? '测试' : 'Test')}
               </button>
             </div>
-            {primaryTestRes ? <div style={{ fontSize: 12, color: primaryTestRes.startsWith('OK') ? '#16a34a' : '#dc2626' }}>{primaryTestRes}</div> : null}
+          </SettingRow>
 
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '默认启用 HTML / PDF 翻译' : 'Enable HTML / PDF Translation'}</label>
-              <div style={{ display: 'flex', gap: 16 }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input type="checkbox" checked={config['html.translation.enabled']} onChange={e => updateField('html.translation.enabled', e.target.checked)} />
-                  <span>HTML 翻译</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input type="checkbox" checked={config['view.pdf.translation.enabled']} onChange={e => updateField('view.pdf.translation.enabled', e.target.checked)} />
-                  <span>PDF 翻译浮层</span>
-                </label>
-              </div>
+          <SettingRow
+            label={isZh ? '源语言 / 目标语言' : 'Source / Target Language'}
+            desc={isZh ? '例如 auto → zh-CN 或 en → zh-CN。' : 'Language codes such as auto and zh-CN.'}
+          >
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                className="dsh-lw-input"
+                style={{ width: 92 }}
+                value={config['html.translation.sourceLanguage']}
+                onChange={e => setLocal('html.translation.sourceLanguage', e.target.value)}
+                onBlur={() => { void persistConfig(config) }}
+              />
+              <input
+                className="dsh-lw-input"
+                style={{ width: 92 }}
+                value={config['html.translation.targetLanguage']}
+                onChange={e => setLocal('html.translation.targetLanguage', e.target.value)}
+                onBlur={() => { void persistConfig(config) }}
+              />
             </div>
+          </SettingRow>
 
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '主引擎' : 'Primary Engine'}</label>
-              <select className="dsh-lw-input" value={config['html.translation.engine']} onChange={e => updateField('html.translation.engine', e.target.value as TranslationEngineName)}>
-                <option value="google">Google Translate（免费免 Key）</option>
-                <option value="microsoft">Microsoft Translator</option>
-                <option value="ai">AI（OpenAI 兼容接口）</option>
-                <option value="dsh">DSH 内置模型（直接复用当前配置）</option>
-              </select>
-            </div>
+          {config['html.translation.engine'] === 'ai' ? (
+            <>
+              <SettingRow label="AI Base URL" desc={isZh ? 'OpenAI 兼容 Chat Completions 地址。' : 'OpenAI-compatible endpoint URL.'}>
+                <input
+                  className="dsh-lw-input compact"
+                  value={config['html.translation.ai'].baseUrl}
+                  onChange={e => setLocal('html.translation.ai', { ...config['html.translation.ai'], baseUrl: e.target.value })}
+                  onBlur={() => { void persistConfig(config) }}
+                />
+              </SettingRow>
+              <SettingRow label="AI Model & API Key" desc={isZh ? 'API Key 通过 DSH 凭据服务安全保存，不落明文。' : 'Model name and secret API key.'}>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="dsh-lw-input"
+                    style={{ width: 130 }}
+                    placeholder="gpt-4o-mini"
+                    value={config['html.translation.ai'].model ?? ''}
+                    onChange={e => setLocal('html.translation.ai', { ...config['html.translation.ai'], model: e.target.value })}
+                    onBlur={() => { void persistConfig(config) }}
+                  />
+                  <input
+                    type="password"
+                    className="dsh-lw-input"
+                    style={{ width: 140 }}
+                    placeholder={isZh ? '输入新 Key 后失焦保存' : 'New API key'}
+                    value={primaryKeyInput}
+                    onChange={e => setPrimaryKeyInput(e.target.value)}
+                    onBlur={() => { void saveSecretKey(false) }}
+                  />
+                </div>
+              </SettingRow>
+            </>
+          ) : null}
 
-            <div className="dsh-lw-form-row">
-              <label>{lang === 'zh' ? '源语言 → 目标语言' : 'Source → Target Language'}</label>
+          {config['html.translation.engine'] === 'microsoft' ? (
+            <SettingRow label="Microsoft Region & Key" desc={isZh ? 'Azure Cognitive Services 区域与订阅密钥。' : 'Azure region and subscription key.'}>
               <div style={{ display: 'flex', gap: 8 }}>
-                <input className="dsh-lw-input" value={config['html.translation.sourceLanguage']} onChange={e => updateField('html.translation.sourceLanguage', e.target.value)} placeholder="auto" />
-                <input className="dsh-lw-input" value={config['html.translation.targetLanguage']} onChange={e => updateField('html.translation.targetLanguage', e.target.value)} placeholder="zh-CN" />
+                <input
+                  className="dsh-lw-input"
+                  style={{ width: 110 }}
+                  placeholder="eastasia"
+                  value={config['html.translation.microsoft'].region ?? ''}
+                  onChange={e => setLocal('html.translation.microsoft', { ...config['html.translation.microsoft'], region: e.target.value })}
+                  onBlur={() => { void persistConfig(config) }}
+                />
+                <input
+                  type="password"
+                  className="dsh-lw-input"
+                  style={{ width: 150 }}
+                  placeholder={isZh ? '输入新 Key' : 'New API key'}
+                  value={primaryKeyInput}
+                  onChange={e => setPrimaryKeyInput(e.target.value)}
+                  onBlur={() => { void saveSecretKey(false) }}
+                />
               </div>
+            </SettingRow>
+          ) : null}
+
+          <SettingRow
+            label={isZh ? '失败自动回退引擎' : 'Automatic Fallback Engine'}
+            desc={fallbackTestRes ?? (isZh ? '主引擎网络异常或限流时自动切换至备用引擎。' : 'Switch to a backup engine if primary fails.')}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              {config['html.translation.fallback.enabled'] ? (
+                <>
+                  <SegmentedPills<TranslationEngineName>
+                    value={config['html.translation.fallback.engine']}
+                    options={[
+                      { value: 'google', label: 'Google' },
+                      { value: 'microsoft', label: 'MS' },
+                      { value: 'ai', label: 'AI' },
+                      { value: 'dsh', label: 'DSH' },
+                    ]}
+                    onChange={v => setAndSave('html.translation.fallback.engine', v)}
+                  />
+                  <button type="button" className="dsh-lw-btn subtle" disabled={testingFallback} onClick={() => { void runTranslateTest(true) }}>
+                    {testingFallback ? '…' : (isZh ? '测试' : 'Test')}
+                  </button>
+                </>
+              ) : null}
+              <ToggleSwitch
+                checked={config['html.translation.fallback.enabled']}
+                onChange={v => setAndSave('html.translation.fallback.enabled', v)}
+                label="Fallback engine"
+              />
             </div>
+          </SettingRow>
 
-            {config['html.translation.engine'] === 'ai' ? (
-              <>
-                <div className="dsh-lw-form-row">
-                  <label>AI Base URL</label>
-                  <input className="dsh-lw-input" value={config['html.translation.ai'].baseUrl} onChange={e => updateField('html.translation.ai', { ...config['html.translation.ai'], baseUrl: e.target.value })} />
-                </div>
-                <div className="dsh-lw-form-row">
-                  <label>AI Model</label>
-                  <input className="dsh-lw-input" value={config['html.translation.ai'].model ?? ''} onChange={e => updateField('html.translation.ai', { ...config['html.translation.ai'], model: e.target.value })} />
-                </div>
-                <div className="dsh-lw-form-row">
-                  <label>AI API Key（安全凭据）</label>
-                  <input type="password" className="dsh-lw-input" placeholder="留空保留已保存 Key" value={primaryKeyInput} onChange={e => setPrimaryKeyInput(e.target.value)} />
-                </div>
-              </>
-            ) : null}
-
-            {config['html.translation.engine'] === 'microsoft' ? (
-              <>
-                <div className="dsh-lw-form-row">
-                  <label>Microsoft Region</label>
-                  <input className="dsh-lw-input" value={config['html.translation.microsoft'].region ?? ''} onChange={e => updateField('html.translation.microsoft', { ...config['html.translation.microsoft'], region: e.target.value })} />
-                </div>
-                <div className="dsh-lw-form-row">
-                  <label>Microsoft API Key</label>
-                  <input type="password" className="dsh-lw-input" placeholder="留空保留已保存 Key" value={primaryKeyInput} onChange={e => setPrimaryKeyInput(e.target.value)} />
-                </div>
-              </>
-            ) : null}
-          </div>
-
-          <div className="dsh-lw-settings-card">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
-                <input type="checkbox" checked={config['html.translation.fallback.enabled']} onChange={e => updateField('html.translation.fallback.enabled', e.target.checked)} />
-                <span>{lang === 'zh' ? '启用失败自动回退引擎' : 'Enable Fallback Engine'}</span>
-              </label>
-              <button type="button" className="dsh-lw-btn" disabled={testingFallback || !config['html.translation.fallback.enabled']} onClick={() => { void runTranslateTest(true) }}>
-                {testingFallback ? tText(lang, 'testing') : tText(lang, 'testConn')}
-              </button>
-            </div>
-            {fallbackTestRes ? <div style={{ fontSize: 12, color: fallbackTestRes.startsWith('OK') ? '#16a34a' : '#dc2626' }}>{fallbackTestRes}</div> : null}
-
-            {config['html.translation.fallback.enabled'] ? (
-              <>
-                <div className="dsh-lw-form-row">
-                  <label>{lang === 'zh' ? '回退引擎' : 'Fallback Engine'}</label>
-                  <select className="dsh-lw-input" value={config['html.translation.fallback.engine']} onChange={e => updateField('html.translation.fallback.engine', e.target.value as TranslationEngineName)}>
-                    <option value="google">Google Translate</option>
-                    <option value="microsoft">Microsoft Translator</option>
-                    <option value="ai">AI（OpenAI 兼容接口）</option>
-                    <option value="dsh">DSH 内置模型</option>
-                  </select>
-                </div>
-                {config['html.translation.fallback.engine'] === 'ai' ? (
-                  <>
-                    <div className="dsh-lw-form-row">
-                      <label>Fallback AI Base URL / Model</label>
-                      <div style={{ display: 'flex', gap: 8 }}>
-                        <input className="dsh-lw-input" value={config['html.translation.fallback.ai'].baseUrl} onChange={e => updateField('html.translation.fallback.ai', { ...config['html.translation.fallback.ai'], baseUrl: e.target.value })} />
-                        <input className="dsh-lw-input" value={config['html.translation.fallback.ai'].model ?? ''} onChange={e => updateField('html.translation.fallback.ai', { ...config['html.translation.fallback.ai'], model: e.target.value })} />
-                      </div>
-                    </div>
-                    <div className="dsh-lw-form-row">
-                      <label>Fallback AI Key</label>
-                      <input type="password" className="dsh-lw-input" placeholder="留空保留已保存 Key" value={fallbackKeyInput} onChange={e => setFallbackKeyInput(e.target.value)} />
-                    </div>
-                  </>
-                ) : null}
-              </>
-            ) : null}
-          </div>
-        </>
+          {config['html.translation.fallback.enabled'] && config['html.translation.fallback.engine'] === 'ai' ? (
+            <SettingRow label="Fallback AI Key" desc={isZh ? '回退 AI 接口密钥。' : 'Secret key for fallback AI engine.'}>
+              <input
+                type="password"
+                className="dsh-lw-input compact"
+                placeholder={isZh ? '输入新 Key 后失焦保存' : 'New fallback API key'}
+                value={fallbackKeyInput}
+                onChange={e => setFallbackKeyInput(e.target.value)}
+                onBlur={() => { void saveSecretKey(true) }}
+              />
+            </SettingRow>
+          ) : null}
+        </div>
       ) : null}
 
-      {/* TAB 5: Editor & Intellisense */}
+      {/* TAB 5: Editor & Agent */}
       {tab === 'editor' ? (
-        <div className="dsh-lw-settings-card">
-          <strong>{lang === 'zh' ? '编辑器、补全与 Agent 协同' : 'Editor, Intellisense & Agent Tools'}</strong>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '编辑器字号 (px)' : 'Editor Font Size (px)'}</label>
-            <input type="number" min={10} max={24} className="dsh-lw-input" value={config['dsh.editor.fontSize']} onChange={e => updateField('dsh.editor.fontSize', Number(e.target.value) || 13)} />
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '自动换行 / 编译前自动保存' : 'Word Wrap / Auto-save on Build'}</label>
-            <div style={{ display: 'flex', gap: 16 }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['dsh.editor.wordWrap']} onChange={e => updateField('dsh.editor.wordWrap', e.target.checked)} />
-                <span>自动换行</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['dsh.editor.autoSaveOnBuild']} onChange={e => updateField('dsh.editor.autoSaveOnBuild', e.target.checked)} />
-                <span>编译前保存全部修改</span>
-              </label>
-            </div>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '智能补全 & 大纲联动' : 'Intellisense & Outline'}</label>
-            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['intellisense.enabled']} onChange={e => updateField('intellisense.enabled', e.target.checked)} />
-                <span>启用补全</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['view.outline.floats.enabled']} onChange={e => updateField('view.outline.floats.enabled', e.target.checked)} />
-                <span>大纲包含图表</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['view.outline.sync.viewer']} onChange={e => updateField('view.outline.sync.viewer', e.target.checked)} />
-                <span>大纲点击同步预览</span>
-              </label>
-            </div>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '注册原生 DSH Agent 工具' : 'Expose Native Agent Tools'}</label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <input type="checkbox" checked={config['dsh.agentTools.enabled']} onChange={e => updateField('dsh.agentTools.enabled', e.target.checked)} />
-              <span>允许 AI Agent 调用 latex_build / latex_diagnostics / latex_outline 等工具</span>
-            </label>
-          </div>
+        <div className="dsh-lw-settings-rows">
+          <SettingRow
+            label={isZh ? '源码编辑器字号' : 'Editor Font Size'}
+            desc={isZh ? '调整 CodeMirror 6 LaTeX 编辑器的代码字号。' : 'Font size for CodeMirror 6 editor.'}
+          >
+            <SegmentedPills
+              value={String(config['dsh.editor.fontSize'])}
+              options={[
+                { value: '12', label: '12px' },
+                { value: '13', label: '13px' },
+                { value: '14', label: '14px' },
+                { value: '15', label: '15px' },
+                { value: '16', label: '16px' },
+              ]}
+              onChange={v => setAndSave('dsh.editor.fontSize', Number(v))}
+            />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '自动折行' : 'Word Wrap'} desc={isZh ? '长段落自动在视口内折行显示，减少横向滚动。' : 'Wrap long LaTeX lines.'}>
+            <ToggleSwitch checked={config['dsh.editor.wordWrap']} onChange={v => setAndSave('dsh.editor.wordWrap', v)} label="Word wrap" />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '编译前自动保存修改' : 'Auto-Save Before Build'} desc={isZh ? '点击编译时自动保存所有未存盘的 .tex / .bib 标签页。' : 'Save dirty buffers before compiling.'}>
+            <ToggleSwitch checked={config['dsh.editor.autoSaveOnBuild']} onChange={v => setAndSave('dsh.editor.autoSaveOnBuild', v)} label="Auto save" />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '智能补全（命令 / 环境 / 引用 / 文献）' : 'LaTeX Intellisense'} desc={isZh ? '基于 LaTeX-Workshop 词库与项目级 \\label / .bib 索引提供实时补全。' : 'Enable command, env, ref, and citation completion.'}>
+            <ToggleSwitch checked={config['intellisense.enabled']} onChange={v => setAndSave('intellisense.enabled', v)} label="Intellisense" />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '大纲包含图表并联动预览' : 'Outline Floats & Sync'} desc={isZh ? '在大纲中展示 Figure / Table，点击章节时同步滚动 PDF 与 HTML。' : 'Include figures/tables and sync preview on outline click.'}>
+            <ToggleSwitch
+              checked={config['view.outline.sync.viewer']}
+              onChange={v => {
+                const next = { ...config, 'view.outline.sync.viewer': v, 'view.outline.floats.enabled': v }
+                setConfig(next)
+                void persistConfig(next)
+              }}
+              label="Outline sync"
+            />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '向 AI Agent 暴露原生 LaTeX 工具' : 'Expose Agent LaTeX Tools'} desc={isZh ? '允许 Agent 直接调用 latex_build、latex_diagnostics、latex_outline 与 latex_wordcount。' : 'Allow DSH Agent to compile and inspect LaTeX projects.'}>
+            <ToggleSwitch checked={config['dsh.agentTools.enabled']} onChange={v => setAndSave('dsh.agentTools.enabled', v)} label="Agent tools" />
+          </SettingRow>
         </div>
       ) : null}
 
       {/* TAB 6: Lint, Format & Clean */}
       {tab === 'lint' ? (
-        <div className="dsh-lw-settings-card">
-          <strong>{lang === 'zh' ? '语法检查、格式化与辅助文件清理' : 'Linting, Formatting & Cleaner'}</strong>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '启用检查器' : 'Linters'}</label>
-            <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['linting.chktex.enabled']} onChange={e => updateField('linting.chktex.enabled', e.target.checked)} />
-                <span>ChkTeX</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['linting.lacheck.enabled']} onChange={e => updateField('linting.lacheck.enabled', e.target.checked)} />
-                <span>LaCheck</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <input type="checkbox" checked={config['linting.duplicateLabel.enabled']} onChange={e => updateField('linting.duplicateLabel.enabled', e.target.checked)} />
-                <span>重复 Label 检查</span>
-              </label>
-            </div>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? 'LaTeX 格式化工具' : 'LaTeX Formatter'}</label>
-            <select className="dsh-lw-input" value={config['formatting.latex']} onChange={e => updateField('formatting.latex', e.target.value as 'latexindent' | 'tex-fmt' | 'none')}>
-              <option value="latexindent">latexindent</option>
-              <option value="tex-fmt">tex-fmt</option>
-              <option value="none">关闭</option>
-            </select>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? 'BibTeX 自动按键排序' : 'Sort BibTeX Entries'}</label>
-            <input type="checkbox" checked={config['bibtex-format.sort.enabled']} onChange={e => updateField('bibtex-format.sort.enabled', e.target.checked)} />
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '清理方式' : 'Clean Method'}</label>
-            <select className="dsh-lw-input" value={config['latex.clean.method']} onChange={e => updateField('latex.clean.method', e.target.value as 'glob' | 'latexmk')}>
-              <option value="glob">glob（按下方后缀清单清理）</option>
-              <option value="latexmk">latexmk -c</option>
-            </select>
-          </div>
-          <div className="dsh-lw-form-row">
-            <label>{lang === 'zh' ? '清理后缀清单' : 'Clean File Globs'}</label>
+        <div className="dsh-lw-settings-rows">
+          <SettingRow label="ChkTeX" desc={isZh ? '启用 ChkTeX 静态语法与排版建议检查。' : 'Run ChkTeX linter.'}>
+            <ToggleSwitch checked={config['linting.chktex.enabled']} onChange={v => setAndSave('linting.chktex.enabled', v)} label="ChkTeX" />
+          </SettingRow>
+
+          <SettingRow label="LaCheck" desc={isZh ? '启用 LaCheck 括号与环境匹配检查。' : 'Run LaCheck linter.'}>
+            <ToggleSwitch checked={config['linting.lacheck.enabled']} onChange={v => setAndSave('linting.lacheck.enabled', v)} label="LaCheck" />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '跨文件重复 Label 检查' : 'Duplicate Label Detection'} desc={isZh ? '扫描整个论文 \\input 依赖图，及时标出冲突的 \\label。' : 'Detect duplicate \\label definitions across included files.'}>
+            <ToggleSwitch checked={config['linting.duplicateLabel.enabled']} onChange={v => setAndSave('linting.duplicateLabel.enabled', v)} label="Duplicate label" />
+          </SettingRow>
+
+          <SettingRow label={isZh ? 'LaTeX 代码格式化工具' : 'LaTeX Formatter'} desc={isZh ? '点击工具栏「格式化」时调用的外部格式化器。' : 'External LaTeX formatter.'}>
+            <SegmentedPills<'latexindent' | 'tex-fmt' | 'none'>
+              value={config['formatting.latex']}
+              options={[
+                { value: 'latexindent', label: 'latexindent' },
+                { value: 'tex-fmt', label: 'tex-fmt' },
+                { value: 'none', label: isZh ? '关闭' : 'Off' },
+              ]}
+              onChange={v => setAndSave('formatting.latex', v)}
+            />
+          </SettingRow>
+
+          <SettingRow label={isZh ? 'BibTeX 自动按键排序' : 'Sort BibTeX Entries'} desc={isZh ? '格式化 .bib 文件时按引用键字母顺序排列条目。' : 'Sort .bib entries alphabetically when formatting.'}>
+            <ToggleSwitch checked={config['bibtex-format.sort.enabled']} onChange={v => setAndSave('bibtex-format.sort.enabled', v)} label="Sort BibTeX" />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '辅助文件清理方式' : 'Aux File Clean Method'} desc={isZh ? '选择按后缀通配符清理或调用 latexmk -c。' : 'How auxiliary files are removed.'}>
+            <SegmentedPills<'glob' | 'latexmk'>
+              value={config['latex.clean.method']}
+              options={[
+                { value: 'glob', label: 'Glob 清单' },
+                { value: 'latexmk', label: 'latexmk -c' },
+              ]}
+              onChange={v => setAndSave('latex.clean.method', v)}
+            />
+          </SettingRow>
+
+          <SettingRow label={isZh ? '清理后缀清单' : 'Clean Globs'} desc={isZh ? '逗号分隔的通配符列表（如 *.aux, *.log, *.bbl）。' : 'Comma-separated glob patterns.'} stacked>
             <input
               className="dsh-lw-input"
               value={config['latex.clean.fileTypes'].join(', ')}
-              onChange={e => updateField('latex.clean.fileTypes', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
+              onChange={e => setLocal('latex.clean.fileTypes', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
+              onBlur={() => { void persistConfig(config) }}
             />
-          </div>
+          </SettingRow>
         </div>
       ) : null}
 
-      {/* TAB 7: VS Code Import/Export & Searchable All Keys */}
+      {/* TAB 7: VS Code Import / Export & All Keys */}
       {tab === 'import' ? (
-        <>
-          <div className="dsh-lw-settings-card">
-            <strong>{lang === 'zh' ? '一键导入 / 导出 VS Code settings.json' : 'Import / Export VS Code settings.json'}</strong>
+        <div className="dsh-lw-settings-rows">
+          <SettingRow
+            label={isZh ? '导入 / 导出 VS Code settings.json' : 'Import / Export VS Code settings.json'}
+            desc={isZh ? '直接粘贴 VS Code 中以 latex-workshop.* 开头的配置片段，一键迁移全部 213 项设置。' : 'Paste latex-workshop.* keys from VS Code settings.json.'}
+            stacked
+          >
             <textarea
               className="dsh-lw-textarea"
-              placeholder='粘贴包含 "latex-workshop.*": ... 的 JSON 片段'
+              placeholder='{\n  "latex-workshop.latex.outDir": ".output"\n}'
               value={importText}
               onChange={e => setImportText(e.target.value)}
             />
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="button" className="dsh-lw-btn primary" onClick={() => { void handleImportVsCode() }}>
-                {tText(lang, 'importVsCode')}
+                {isZh ? '导入 JSON' : 'Import JSON'}
               </button>
-              <button type="button" className="dsh-lw-btn" onClick={() => { void handleExportVsCode() }}>
-                {tText(lang, 'exportVsCode')}
+              <button type="button" className="dsh-lw-btn subtle" onClick={() => { void handleExportVsCode() }}>
+                {isZh ? '导出当前配置' : 'Export JSON'}
               </button>
             </div>
-          </div>
+          </SettingRow>
 
-          <div className="dsh-lw-settings-card">
-            <strong>{lang === 'zh' ? '高级配置全文检索' : 'Search All Configuration Keys'}</strong>
+          <SettingRow
+            label={isZh ? '高级配置全文检索' : 'Inspect All Settings Keys'}
+            desc={isZh ? '快速核对当前生效的所有 latex-workshop.* 配置值。' : 'Search all active configuration keys.'}
+            stacked
+          >
             <input
               className="dsh-lw-input"
-              placeholder="输入键名筛选（如 synctex / html / translation / bibtex）…"
+              placeholder={isZh ? '输入关键字筛选（如 synctex / html / translation）…' : 'Filter keys…'}
               value={keySearch}
               onChange={e => setKeySearch(e.target.value)}
             />
-            <div style={{ maxHeight: 260, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ maxHeight: 260, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
               {Object.entries(config)
                 .filter(([k]) => k !== 'extra' && (!keySearch.trim() || k.toLowerCase().includes(keySearch.trim().toLowerCase())))
                 .map(([k, v]) => (
-                  <div key={k} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 12, padding: '4px 6px', borderBottom: '1px solid var(--border-color, rgba(148,163,184,0.16))' }}>
-                    <code style={{ fontWeight: 600 }}>latex-workshop.{k}</code>
-                    <code style={{ opacity: 0.78, maxWidth: '55%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <div
+                    key={k}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 12,
+                      fontSize: 12,
+                      padding: '6px 4px',
+                      borderBottom: '0.5px solid var(--dsw-alias-border-l3, rgba(148,163,184,0.16))',
+                    }}
+                  >
+                    <code style={{ color: 'var(--dsw-alias-label-primary)' }}>latex-workshop.{k}</code>
+                    <code style={{ color: 'var(--dsw-alias-label-secondary)', maxWidth: '52%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                       {typeof v === 'object' ? JSON.stringify(v) : String(v)}
                     </code>
                   </div>
                 ))}
             </div>
-          </div>
-        </>
+          </SettingRow>
+        </div>
       ) : null}
     </div>
   )

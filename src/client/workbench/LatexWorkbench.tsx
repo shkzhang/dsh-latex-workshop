@@ -1,12 +1,39 @@
 /**
- * Adaptive Dual-Surface LaTeX Workbench:
- * - surface="tab": Full-canvas Conversation View tab (with collapsible left rail, multi-file tabs,
- *   flexible 1/2/3-pane views across LaTeX/HTML/PDF, and bottom diagnostics/log/tools drawer)
- * - surface="sidebar": Compact right-sidebar panel docked beside DSH chat, sharing live state
- *   with every opened .tex tab and the full-canvas Conversation tab
+ * Redesigned DSH-Native Dual-Surface LaTeX Workbench:
+ * - Clean single-row toolbar with Lucide icons
+ * - Three independent pane toggles: [LaTeX] [HTML] [PDF]
+ * - Paper-directory scoped Root Project selector (only real \documentclass roots)
+ * - DSH-Files-consistent collapsible Directory Tree (strictly inside paperDir)
+ * - Collapsible bottom chat composer toggle (hidden by default for full canvas height)
  */
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { OutlineNode, PreviewTheme, ViewMode } from '../../shared/types.js'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  AlertCircle,
+  BookOpen,
+  Calculator,
+  ChevronDown,
+  ChevronRight,
+  Columns2,
+  Crosshair,
+  FileCode2,
+  FileText,
+  Folder,
+  FolderOpen,
+  Languages,
+  Lock,
+  Maximize2,
+  MessageSquare,
+  Moon,
+  PanelLeft,
+  Play,
+  Save,
+  Square,
+  Sun,
+  Trash2,
+  Unlock,
+  Wand2,
+} from 'lucide-react'
+import type { OutlineNode, PreviewTheme, ProjectFileEntry } from '../../shared/types.js'
 import { getWorkspaceStore } from '../api.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
@@ -25,6 +52,66 @@ export interface LatexWorkbenchProps {
 type RailTab = 'files' | 'outline' | 'recipes' | 'snippets' | 'problems'
 type DrawerTab = 'log' | 'diagnostics' | 'tools'
 
+interface DirTreeNode {
+  name: string
+  path: string
+  type: 'dir' | 'file'
+  file?: ProjectFileEntry
+  children: DirTreeNode[]
+}
+
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
+function buildScopedFileTree(files: ProjectFileEntry[]): DirTreeNode[] {
+  const rootChildren: DirTreeNode[] = []
+  const dirMap = new Map<string, DirTreeNode>()
+
+  const getOrCreateDir = (relDir: string): DirTreeNode => {
+    const existing = dirMap.get(relDir)
+    if (existing) return existing
+    const parts = relDir.split('/')
+    const name = parts[parts.length - 1]!
+    const node: DirTreeNode = { name, path: relDir, type: 'dir', children: [] }
+    dirMap.set(relDir, node)
+    if (parts.length === 1) {
+      rootChildren.push(node)
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1).join('/'))
+      parent.children.push(node)
+    }
+    return node
+  }
+
+  for (const f of files) {
+    const parts = f.relativePath.split('/').filter(Boolean)
+    const fileNode: DirTreeNode = {
+      name: f.name,
+      path: f.path,
+      type: 'file',
+      file: f,
+      children: [],
+    }
+    if (parts.length <= 1) {
+      rootChildren.push(fileNode)
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1).join('/'))
+      parent.children.push(fileNode)
+    }
+  }
+
+  const sortNodes = (list: DirTreeNode[]): void => {
+    list.sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+      return byName.compare(a.name, b.name)
+    })
+    for (const item of list) {
+      if (item.children.length > 0) sortNodes(item.children)
+    }
+  }
+  sortNodes(rootChildren)
+  return rootChildren
+}
+
 export function LatexWorkbench({
   workspace,
   surface,
@@ -33,8 +120,10 @@ export function LatexWorkbench({
   onOpenExternalFile,
   onOpenFullTab,
 }: LatexWorkbenchProps) {
-  const [railOpen, setRailOpen] = useState(surface === 'tab')
+  // Default rail closed so DSH's right-sidebar 「文件」 stays the primary explorer
+  const [railOpen, setRailOpen] = useState(false)
   const [railTab, setRailTab] = useState<RailTab>('files')
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('diagnostics')
   const [selectedRecipe, setSelectedRecipe] = useState<string>('')
@@ -53,6 +142,11 @@ export function LatexWorkbench({
       void store.openFile(initialFile)
     }
   }, [store, initialFile])
+
+  const fileTree = useMemo(
+    () => buildScopedFileTree(state?.snapshot?.files ?? []),
+    [state?.snapshot?.files],
+  )
 
   const handleReverseSync = useCallback((file: string, line: number, column: number) => {
     if (!store) return
@@ -80,7 +174,11 @@ export function LatexWorkbench({
 
   if (!workspace || !store || !state) {
     return (
-      <div className="dsh-lw-root" data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}>
+      <div
+        className="dsh-lw-root"
+        data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}
+        data-dsh-latex-composer="hidden"
+      >
         <div className="dsh-lw-empty">{tText(lang, 'noWorkspace')}</div>
       </div>
     )
@@ -95,25 +193,10 @@ export function LatexWorkbench({
   const warnCount = allDiags.filter(d => d.severity === 'warning').length
   const activeDiags = activeFile ? allDiags.filter(d => d.file === activeFile) : []
   const recipes = state.config['latex.recipes'] ?? []
-  const rootCandidates = (snap?.files ?? []).filter(f => f.isRootCandidate || f.ext === '.tex')
+  const rootProjects = snap?.rootProjects ?? []
 
-  const viewOptions: Array<{ id: ViewMode; label: string }> = surface === 'tab'
-    ? [
-        { id: 'latex', label: tText(lang, 'viewLatex') },
-        { id: 'html', label: tText(lang, 'viewHtml') },
-        { id: 'pdf', label: tText(lang, 'viewPdf') },
-        { id: 'latex-pdf', label: tText(lang, 'viewLatexPdf') },
-        { id: 'latex-html', label: tText(lang, 'viewLatexHtml') },
-        { id: 'html-pdf', label: tText(lang, 'viewHtmlPdf') },
-        { id: 'triple', label: tText(lang, 'viewTriple') },
-      ]
-    : [
-        { id: 'latex', label: tText(lang, 'viewLatex') },
-        { id: 'html', label: tText(lang, 'viewHtml') },
-        { id: 'pdf', label: tText(lang, 'viewPdf') },
-        { id: 'latex-pdf', label: tText(lang, 'viewLatexPdf') },
-        { id: 'html-pdf', label: tText(lang, 'viewHtmlPdf') },
-      ]
+  const { latex: showLatex, html: showHtml, pdf: showPdf } = state.visiblePanes
+  const paneCount = Number(showLatex) + Number(showHtml) + Number(showPdf)
 
   const cycleTheme = (): void => {
     const order: PreviewTheme[] = ['normal', 'dark', 'sepia']
@@ -121,14 +204,12 @@ export function LatexWorkbench({
     store.setPreviewTheme(next)
   }
 
-  const showLatex = state.viewMode === 'latex' || state.viewMode === 'latex-pdf' || state.viewMode === 'latex-html' || state.viewMode === 'triple'
-  const showHtml = state.viewMode === 'html' || state.viewMode === 'latex-html' || state.viewMode === 'html-pdf' || state.viewMode === 'triple'
-  const showPdf = state.viewMode === 'pdf' || state.viewMode === 'latex-pdf' || state.viewMode === 'html-pdf' || state.viewMode === 'triple'
-  const paneCount = Number(showLatex) + Number(showHtml) + Number(showPdf)
+  const toggleDir = (dirPath: string): void => {
+    setExpandedDirs(prev => ({ ...prev, [dirPath]: !prev[dirPath] }))
+  }
 
   const renderLatexPane = () => (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0 }}>
-      {/* Multi-file tab bar */}
       <div className="dsh-lw-filetabs">
         {state.openFiles.map(fp => {
           const buf = state.buffers[fp]
@@ -141,6 +222,7 @@ export function LatexWorkbench({
               onClick={() => { void store.openFile(fp) }}
               title={fp}
             >
+              <FileText size={13} style={{ opacity: 0.65 }} />
               <span>{name}{buf?.dirty ? ' •' : ''}</span>
               {isRoot ? <span className="dsh-lw-badge root">Root</span> : null}
               {state.openFiles.length > 1 ? (
@@ -155,37 +237,40 @@ export function LatexWorkbench({
         })}
         <div className="dsh-lw-spacer" />
         {activeFile && activeBuf ? (
-          <div className="dsh-lw-toolbar-group" style={{ paddingBottom: 3 }}>
+          <div className="dsh-lw-toolbar-group">
             <button
               type="button"
               className="dsh-lw-btn"
               disabled={!activeBuf.dirty}
               onClick={() => { void store.saveFile(activeFile, true) }}
+              title={tText(lang, 'save')}
             >
-              {activeBuf.dirty ? tText(lang, 'save') : tText(lang, 'saved')}
+              <Save size={13} />
+              <span>{activeBuf.dirty ? tText(lang, 'save') : tText(lang, 'saved')}</span>
             </button>
             <button
               type="button"
-              className="dsh-lw-btn"
+              className="dsh-lw-btn icon-only"
               onClick={() => { void store.formatFile(activeFile) }}
+              title={tText(lang, 'format')}
             >
-              {tText(lang, 'format')}
+              <Wand2 size={13} />
             </button>
             <button
               type="button"
-              className="dsh-lw-btn"
+              className="dsh-lw-btn icon-only"
               onClick={() => {
                 const line = state.jumpTarget?.file === activeFile ? state.jumpTarget.line : 1
                 void store.synctexForward(activeFile, line, 0)
               }}
+              title={tText(lang, 'synctex')}
             >
-              {tText(lang, 'synctex')}
+              <Crosshair size={13} />
             </button>
           </div>
         ) : null}
       </div>
 
-      {/* External change conflict banner (when Agent edits the same file) */}
       {activeFile && activeBuf?.externalChanged ? (
         <div className="dsh-lw-conflict-banner">
           <span>{tText(lang, 'externalChangedBanner')}</span>
@@ -193,7 +278,7 @@ export function LatexWorkbench({
             <button type="button" className="dsh-lw-btn primary" onClick={() => { void store.reloadFileFromDisk(activeFile) }}>
               {tText(lang, 'reloadFromDisk')}
             </button>
-            <button type="button" className="dsh-lw-btn" onClick={() => store.dismissExternalChange(activeFile)}>
+            <button type="button" className="dsh-lw-btn subtle" onClick={() => store.dismissExternalChange(activeFile)}>
               {tText(lang, 'keepMine')}
             </button>
           </div>
@@ -221,19 +306,23 @@ export function LatexWorkbench({
   )
 
   return (
-    <div className="dsh-lw-root" data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}>
-      {/* Top Action Toolbar */}
+    <div
+      className="dsh-lw-root"
+      data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}
+      data-dsh-latex-composer={surface === 'tab' ? (state.composerVisible ? 'visible' : 'hidden') : undefined}
+    >
+      {/* Sleek Single-Row Toolbar */}
       <div className="dsh-lw-toolbar">
         <button
           type="button"
-          className={`dsh-lw-btn ${railOpen ? 'active' : ''}`}
+          className={`dsh-lw-btn icon-only ${railOpen ? 'active' : ''}`}
           onClick={() => setRailOpen(v => !v)}
-          title="Toggle Navigation Rail"
+          title={lang === 'zh' ? '展开/收起论文侧栏（目录树 / 大纲 / 配方 / 符号）' : 'Toggle Paper Sidebar'}
         >
-          ☰
+          <PanelLeft size={15} />
         </button>
 
-        {/* Root file selector & lock */}
+        {/* Clean Root Project Selector — ONLY shows real \documentclass projects! */}
         <select
           className="dsh-lw-select"
           value={snap?.rootFile ?? ''}
@@ -241,37 +330,46 @@ export function LatexWorkbench({
             const val = ev.target.value
             void store.setRootFile(val || null, Boolean(val))
           }}
-          title="Root TeX File"
+          title={lang === 'zh' ? '选择论文主文件（仅列出含 \\documentclass 的入口文件）' : 'Select Paper Root File'}
         >
-          {rootCandidates.length === 0 ? <option value="">No .tex</option> : null}
-          {rootCandidates.map(f => (
-            <option key={f.path} value={f.path}>
-              {f.relativePath}{f.isCurrentRoot ? ' (Root)' : ''}
-            </option>
-          ))}
+          {rootProjects.length === 0 ? (
+            <option value="">{lang === 'zh' ? '未检测到论文主文件' : 'No Root .tex'}</option>
+          ) : (
+            rootProjects.map(proj => (
+              <option key={proj.path} value={proj.path}>
+                {proj.relativePath}
+              </option>
+            ))
+          )}
         </select>
 
         <button
           type="button"
-          className={`dsh-lw-btn ${snap?.rootLocked ? 'active' : ''}`}
+          className={`dsh-lw-btn icon-only ${snap?.rootLocked ? 'active' : ''}`}
           onClick={() => {
             if (snap?.rootLocked) void store.setRootFile(null, false)
             else if (snap?.rootFile) void store.setRootFile(snap.rootFile, true)
           }}
           title={snap?.rootLocked ? tText(lang, 'lockRoot') : tText(lang, 'autoRoot')}
         >
-          {snap?.rootLocked ? '🔒' : '🔓'}
+          {snap?.rootLocked ? <Lock size={13} /> : <Unlock size={13} />}
         </button>
 
-        {/* Build Controls */}
+        <span className="dsh-lw-divider-v" />
+
+        {/* Compile Group */}
         <div className="dsh-lw-toolbar-group">
           {surface === 'tab' && recipes.length > 0 ? (
             <select
               className="dsh-lw-select"
+              style={{ maxWidth: 160 }}
               value={selectedRecipe}
               onChange={ev => setSelectedRecipe(ev.target.value)}
+              title={lang === 'zh' ? '选择编译配方' : 'Build Recipe'}
             >
-              <option value="">{state.config['latex.recipe.default'] === 'first' ? recipes[0]?.name : state.config['latex.recipe.default']}</option>
+              <option value="">
+                {state.config['latex.recipe.default'] === 'first' ? recipes[0]?.name : state.config['latex.recipe.default']}
+              </option>
               {recipes.map(r => <option key={r.name} value={r.name}>{r.name}</option>)}
             </select>
           ) : null}
@@ -282,67 +380,100 @@ export function LatexWorkbench({
             disabled={isBuilding || !snap?.rootFile}
             onClick={() => { void store.build(undefined, selectedRecipe || undefined) }}
           >
-            {isBuilding ? tText(lang, 'building') : `▶ ${tText(lang, 'build')}`}
+            <Play size={12} fill="currentColor" />
+            <span>{isBuilding ? tText(lang, 'building') : tText(lang, 'build')}</span>
           </button>
-          <button
-            type="button"
-            className="dsh-lw-btn"
-            disabled={isBuilding || !snap?.rootFile}
-            onClick={() => { void store.build('html') }}
-            title="Build HTML via Pandoc/make4ht"
-          >
-            HTML
-          </button>
+
           {isBuilding ? (
-            <button type="button" className="dsh-lw-btn danger" onClick={() => { void store.stopBuild() }}>
-              ■ {tText(lang, 'stop')}
+            <button type="button" className="dsh-lw-btn danger icon-only" onClick={() => { void store.stopBuild() }} title={tText(lang, 'stop')}>
+              <Square size={12} fill="currentColor" />
             </button>
           ) : null}
         </div>
 
-        {/* View Mode Switcher */}
-        <div className="dsh-lw-seg">
-          {viewOptions.map(opt => (
-            <button
-              key={opt.id}
-              type="button"
-              className={state.viewMode === opt.id ? 'active' : ''}
-              onClick={() => store.setViewMode(opt.id)}
-            >
-              {opt.label}
-            </button>
-          ))}
+        <span className="dsh-lw-divider-v" />
+
+        {/* Three Independent View Toggles: [LaTeX] [HTML] [PDF] */}
+        <div className="dsh-lw-pane-toggles" role="group" aria-label="Visible views">
+          <button
+            type="button"
+            className={`dsh-lw-pane-toggle ${showLatex ? 'on' : ''}`}
+            onClick={() => store.togglePane('latex')}
+            title={lang === 'zh' ? '启用/隐藏 LaTeX 源码视图' : 'Toggle LaTeX Editor'}
+          >
+            <span className="dsh-lw-pane-dot" />
+            <span>LaTeX</span>
+          </button>
+          <button
+            type="button"
+            className={`dsh-lw-pane-toggle ${showHtml ? 'on' : ''}`}
+            onClick={() => store.togglePane('html')}
+            title={lang === 'zh' ? '启用/隐藏 HTML 预览视图' : 'Toggle HTML Preview'}
+          >
+            <span className="dsh-lw-pane-dot" />
+            <span>HTML</span>
+          </button>
+          <button
+            type="button"
+            className={`dsh-lw-pane-toggle ${showPdf ? 'on' : ''}`}
+            onClick={() => store.togglePane('pdf')}
+            title={lang === 'zh' ? '启用/隐藏 PDF 预览视图' : 'Toggle PDF Preview'}
+          >
+            <span className="dsh-lw-pane-dot" />
+            <span>PDF</span>
+          </button>
         </div>
 
         <div className="dsh-lw-spacer" />
 
-        {/* Translation, Theme, Full Tab */}
+        {/* Right Utility Controls */}
         <div className="dsh-lw-toolbar-group">
           <button
             type="button"
             className={`dsh-lw-btn ${state.translationEnabled ? 'active' : ''}`}
             onClick={() => store.setTranslationEnabled(!state.translationEnabled)}
+            title={lang === 'zh' ? '开启/关闭 HTML 与 PDF 双语翻译' : 'Toggle Translation'}
           >
-            {state.translationEnabled ? tText(lang, 'translateOn') : tText(lang, 'translateOff')}
+            <Languages size={14} />
+            <span>{tText(lang, 'translate')}</span>
           </button>
-          <button type="button" className="dsh-lw-btn" onClick={cycleTheme}>
-            {state.previewTheme === 'dark' ? tText(lang, 'themeDark') : state.previewTheme === 'sepia' ? tText(lang, 'themeSepia') : tText(lang, 'themeNormal')}
+
+          <button
+            type="button"
+            className="dsh-lw-btn icon-only"
+            onClick={cycleTheme}
+            title={`${lang === 'zh' ? '预览主题' : 'Preview Theme'}: ${state.previewTheme}`}
+          >
+            {state.previewTheme === 'dark' ? <Moon size={14} /> : state.previewTheme === 'sepia' ? <BookOpen size={14} /> : <Sun size={14} />}
           </button>
+
+          {surface === 'tab' ? (
+            <button
+              type="button"
+              className={`dsh-lw-btn ${state.composerVisible ? 'active' : ''}`}
+              onClick={() => store.toggleComposerVisible()}
+              title={lang === 'zh' ? '折叠/展开底部对话输入框' : 'Toggle Chat Input'}
+            >
+              <MessageSquare size={13} />
+              <span>{state.composerVisible ? (lang === 'zh' ? '收起输入' : 'Hide Chat') : (lang === 'zh' ? '对话输入' : 'Chat')}</span>
+            </button>
+          ) : null}
+
           {surface === 'sidebar' && onOpenFullTab ? (
-            <button type="button" className="dsh-lw-btn" onClick={onOpenFullTab}>
-              ⤢ {tText(lang, 'openFullWorkbench')}
+            <button type="button" className="dsh-lw-btn icon-only" onClick={onOpenFullTab} title={tText(lang, 'openFullWorkbench')}>
+              <Maximize2 size={14} />
             </button>
           ) : null}
         </div>
       </div>
 
       {state.toast ? (
-        <div style={{ padding: '4px 12px', fontSize: 12, background: 'var(--lw-accent-soft)', color: 'var(--lw-accent)', borderBottom: '1px solid var(--lw-border)' }}>
+        <div style={{ padding: '5px 12px', fontSize: 12, background: 'var(--lw-accent-soft)', color: 'var(--lw-accent)', borderBottom: '0.5px solid var(--lw-border)' }}>
           {state.toast}
         </div>
       ) : null}
 
-      {/* Main Content Area: Optional Left Rail + Split Panes */}
+      {/* Main Content Area */}
       <div className="dsh-lw-main">
         {railOpen ? (
           <aside className="dsh-lw-rail">
@@ -362,85 +493,80 @@ export function LatexWorkbench({
                 </button>
               ))}
             </div>
+
+            {railTab === 'files' ? (
+              <div className="dsh-lw-rail-subhead" title={snap?.paperDir}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 500 }}>
+                  {snap?.paperDirRelative || '.'}
+                </span>
+                <span style={{ fontSize: 10.5, opacity: 0.7 }}>{snap?.files.length ?? 0}</span>
+              </div>
+            ) : null}
+
             <div className="dsh-lw-rail-body">
               {railTab === 'files' ? (
-                <div>
-                  {(snap?.files ?? []).map(f => (
-                    <button
-                      key={f.path}
-                      type="button"
-                      className={`dsh-lw-list-item ${f.path === activeFile ? 'active' : ''}`}
-                      onClick={() => { void store.openFile(f.path) }}
-                      title={f.relativePath}
-                    >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {f.relativePath}
-                      </span>
-                      <span style={{ display: 'inline-flex', gap: 3 }}>
-                        {f.isCurrentRoot ? <span className="dsh-lw-badge root">R</span> : null}
-                        {f.errorCount > 0 ? <span className="dsh-lw-badge error">{f.errorCount}</span> : null}
-                      </span>
-                    </button>
-                  ))}
-                </div>
+                fileTree.length === 0 ? (
+                  <div style={{ padding: 12, color: 'var(--lw-fg-tertiary)', fontSize: 12 }}>{tText(lang, 'noRootFile')}</div>
+                ) : (
+                  <ScopedDirectoryTree
+                    nodes={fileTree}
+                    activeFile={activeFile}
+                    expandedDirs={expandedDirs}
+                    onToggleDir={toggleDir}
+                    onOpenFile={fp => { void store.openFile(fp) }}
+                  />
+                )
               ) : null}
 
               {railTab === 'outline' ? (
-                <div>
-                  {(snap?.outline ?? []).length === 0 ? (
-                    <div style={{ padding: 10, color: 'var(--lw-fg-muted)', fontSize: 12 }}>{tText(lang, 'noOutline')}</div>
-                  ) : (
-                    <OutlineTree
-                      nodes={snap?.outline ?? []}
-                      depth={0}
-                      onSelect={node => {
-                        void store.openFile(node.file, node.line, 0)
-                        setScrollHeading({ title: node.label, seq: Date.now() })
-                        if (state.config['view.outline.sync.viewer']) {
-                          void store.synctexForward(node.file, node.line, 0)
-                        }
-                      }}
-                    />
-                  )}
-                </div>
+                (snap?.outline ?? []).length === 0 ? (
+                  <div style={{ padding: 12, color: 'var(--lw-fg-tertiary)', fontSize: 12 }}>{tText(lang, 'noOutline')}</div>
+                ) : (
+                  <OutlineTree
+                    nodes={snap?.outline ?? []}
+                    depth={0}
+                    onSelect={node => {
+                      void store.openFile(node.file, node.line, 0)
+                      setScrollHeading({ title: node.label, seq: Date.now() })
+                      if (state.config['view.outline.sync.viewer']) {
+                        void store.synctexForward(node.file, node.line, 0)
+                      }
+                    }}
+                  />
+                )
               ) : null}
 
               {railTab === 'recipes' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                   <button type="button" className="dsh-lw-list-item" onClick={() => { void store.build('both') }}>
-                    <span>▶ {tText(lang, 'buildBoth')} (PDF + HTML)</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Play size={12} /> {tText(lang, 'buildBoth')}</span>
                   </button>
                   <button type="button" className="dsh-lw-list-item" onClick={() => { void store.build('html') }}>
-                    <span>▶ {tText(lang, 'buildHtml')} ({state.config['html.recipe']})</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Play size={12} /> {tText(lang, 'buildHtml')} ({state.config['html.recipe']})</span>
                   </button>
-                  <hr style={{ width: '100%', border: 'none', borderTop: '1px solid var(--lw-border)', margin: '4px 0' }} />
+                  <hr style={{ width: '100%', border: 'none', borderTop: '0.5px solid var(--lw-border)', margin: '6px 0' }} />
                   {recipes.map(r => (
-                    <button
-                      key={r.name}
-                      type="button"
-                      className="dsh-lw-list-item"
-                      onClick={() => { void store.build('pdf', r.name) }}
-                    >
-                      <span>▶ {r.name}</span>
+                    <button key={r.name} type="button" className="dsh-lw-list-item" onClick={() => { void store.build('pdf', r.name) }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Play size={12} /> {r.name}</span>
                     </button>
                   ))}
-                  <hr style={{ width: '100%', border: 'none', borderTop: '1px solid var(--lw-border)', margin: '4px 0' }} />
+                  <hr style={{ width: '100%', border: 'none', borderTop: '0.5px solid var(--lw-border)', margin: '6px 0' }} />
                   <button type="button" className="dsh-lw-list-item" onClick={() => { void store.runClean() }}>
-                    <span>🧹 {tText(lang, 'clean')}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Trash2 size={13} /> {tText(lang, 'clean')}</span>
                   </button>
                   <button type="button" className="dsh-lw-list-item" onClick={() => { setDrawerOpen(true); setDrawerTab('tools'); void store.runWordCount() }}>
-                    <span>📊 {tText(lang, 'wordcount')}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Calculator size={13} /> {tText(lang, 'wordcount')}</span>
                   </button>
                   <button type="button" className="dsh-lw-list-item" onClick={() => { setDrawerOpen(true); setDrawerTab('tools'); void store.runCheckCites() }}>
-                    <span>📚 {tText(lang, 'checkcites')}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><BookOpen size={13} /> {tText(lang, 'checkcites')}</span>
                   </button>
                 </div>
               ) : null}
 
               {railTab === 'snippets' ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--lw-fg-muted)', padding: '2px 4px' }}>Snippets</div>
-                  {state.completions.snippets.slice(0, 20).map(s => (
+                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--lw-fg-tertiary)', padding: '2px 6px' }}>Snippets</div>
+                  {state.completions.snippets.slice(0, 18).map(s => (
                     <button
                       key={s.label + s.detail}
                       type="button"
@@ -448,18 +574,18 @@ export function LatexWorkbench({
                       onClick={() => setInsertSnippet({ text: s.insertText, seq: Date.now() })}
                       title={s.insertText}
                     >
-                      <span>{s.detail || s.label}</span>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.detail || s.label}</span>
                       <span className="dsh-lw-badge">{s.label}</span>
                     </button>
                   ))}
-                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--lw-fg-muted)', padding: '6px 4px 2px' }}>Math Symbols</div>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--lw-fg-tertiary)', padding: '8px 6px 2px' }}>Math Symbols</div>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
                     {state.completions.symbols.slice(0, 64).map(sym => (
                       <button
                         key={sym.label}
                         type="button"
-                        className="dsh-lw-btn"
-                        style={{ justifyContent: 'center', padding: 0 }}
+                        className="dsh-lw-btn subtle"
+                        style={{ padding: 0 }}
                         title={`${sym.insertText} (${sym.documentation ?? ''})`}
                         onClick={() => setInsertSnippet({ text: sym.insertText, seq: Date.now() })}
                       >
@@ -471,27 +597,25 @@ export function LatexWorkbench({
               ) : null}
 
               {railTab === 'problems' ? (
-                <div>
-                  {allDiags.length === 0 ? (
-                    <div style={{ padding: 10, color: 'var(--lw-fg-muted)', fontSize: 12 }}>{tText(lang, 'noDiagnostics')}</div>
-                  ) : (
-                    allDiags.map(d => (
-                      <button
-                        key={d.id}
-                        type="button"
-                        className="dsh-lw-list-item"
-                        style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}
-                        onClick={() => { void store.openFile(d.file, d.line, d.column ?? 0) }}
-                      >
-                        <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                          <span className={`dsh-lw-badge ${d.severity === 'error' ? 'error' : 'warn'}`}>{d.source}</span>
-                          <span style={{ fontSize: 11, color: 'var(--lw-fg-muted)' }}>{d.file.split('/').pop()}:{d.line}</span>
-                        </span>
-                        <span style={{ fontSize: 11.5 }}>{d.message}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
+                allDiags.length === 0 ? (
+                  <div style={{ padding: 12, color: 'var(--lw-fg-tertiary)', fontSize: 12 }}>{tText(lang, 'noDiagnostics')}</div>
+                ) : (
+                  allDiags.map(d => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      className="dsh-lw-list-item"
+                      style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 3 }}
+                      onClick={() => { void store.openFile(d.file, d.line, d.column ?? 0) }}
+                    >
+                      <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <span className={`dsh-lw-badge ${d.severity === 'error' ? 'error' : 'warn'}`}>{d.source}</span>
+                        <span style={{ fontSize: 11, color: 'var(--lw-fg-tertiary)' }}>{d.file.split('/').pop()}:{d.line}</span>
+                      </span>
+                      <span style={{ fontSize: 11.5, color: 'var(--lw-fg-secondary)' }}>{d.message}</span>
+                    </button>
+                  ))
+                )
               ) : null}
             </div>
           </aside>
@@ -525,7 +649,7 @@ export function LatexWorkbench({
                 style={
                   paneCount === 2 && !showLatex
                     ? { width: `${state.splitRatio * 100}%`, flexShrink: 0 }
-                    : { flex: 1, borderLeft: showLatex && paneCount === 3 ? '1px solid var(--lw-border)' : undefined }
+                    : { flex: 1, borderLeft: showLatex && paneCount === 3 ? '0.5px solid var(--lw-border)' : undefined }
                 }
               >
                 <HtmlPreviewPane
@@ -551,7 +675,7 @@ export function LatexWorkbench({
             {showPdf ? (
               <div
                 className="dsh-lw-pane"
-                style={{ flex: 1, borderLeft: paneCount === 3 ? '1px solid var(--lw-border)' : undefined }}
+                style={{ flex: 1, borderLeft: paneCount === 3 ? '0.5px solid var(--lw-border)' : undefined }}
               >
                 <PdfPreviewPane
                   workspace={workspace}
@@ -570,24 +694,25 @@ export function LatexWorkbench({
             ) : null}
           </div>
 
-          {/* Collapsible Bottom Drawer */}
+          {/* Collapsible Bottom Status & Diagnostics Drawer */}
           <div className="dsh-lw-drawer">
             <div className="dsh-lw-drawer-bar" onClick={() => setDrawerOpen(v => !v)}>
-              <span>{drawerOpen ? '▾' : '▸'}</span>
+              {drawerOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               <button
                 type="button"
                 className={`dsh-lw-btn ${drawerOpen && drawerTab === 'diagnostics' ? 'active' : ''}`}
-                style={{ height: 22 }}
+                style={{ height: 22, padding: '0 7px' }}
                 onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('diagnostics') }}
               >
-                {tText(lang, 'drawerDiagnostics')}
+                <AlertCircle size={12} />
+                <span>{tText(lang, 'drawerDiagnostics')}</span>
                 {errorCount > 0 ? <span className="dsh-lw-badge error">{errorCount}</span> : null}
                 {warnCount > 0 ? <span className="dsh-lw-badge warn">{warnCount}</span> : null}
               </button>
               <button
                 type="button"
                 className={`dsh-lw-btn ${drawerOpen && drawerTab === 'log' ? 'active' : ''}`}
-                style={{ height: 22 }}
+                style={{ height: 22, padding: '0 7px' }}
                 onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('log') }}
               >
                 {tText(lang, 'drawerLog')}
@@ -595,7 +720,7 @@ export function LatexWorkbench({
               <button
                 type="button"
                 className={`dsh-lw-btn ${drawerOpen && drawerTab === 'tools' ? 'active' : ''}`}
-                style={{ height: 22 }}
+                style={{ height: 22, padding: '0 7px' }}
                 onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('tools') }}
               >
                 {tText(lang, 'drawerTools')}
@@ -605,10 +730,10 @@ export function LatexWorkbench({
                 {snap?.build.lastStatus === 'building'
                   ? tText(lang, 'building')
                   : snap?.build.lastStatus === 'success'
-                    ? `OK (${snap.build.lastDurationMs ?? 0}ms)`
+                    ? `OK · ${snap.build.lastDurationMs ?? 0}ms`
                     : snap?.build.lastStatus === 'error'
                       ? 'Failed'
-                      : 'Idle'}
+                      : 'Ready'}
               </span>
             </div>
 
@@ -622,16 +747,16 @@ export function LatexWorkbench({
 
                 {drawerTab === 'diagnostics' ? (
                   allDiags.length === 0 ? (
-                    <div style={{ color: 'var(--lw-fg-muted)' }}>{tText(lang, 'noDiagnostics')}</div>
+                    <div style={{ color: 'var(--lw-fg-tertiary)' }}>{tText(lang, 'noDiagnostics')}</div>
                   ) : (
                     allDiags.map(d => (
                       <div
                         key={d.id}
-                        style={{ padding: '3px 0', cursor: 'pointer', display: 'flex', gap: 8 }}
+                        style={{ padding: '3px 0', cursor: 'pointer', display: 'flex', gap: 8, alignItems: 'center' }}
                         onClick={() => { void store.openFile(d.file, d.line, d.column ?? 0) }}
                       >
                         <span className={`dsh-lw-badge ${d.severity === 'error' ? 'error' : 'warn'}`}>{d.severity}</span>
-                        <span style={{ color: 'var(--lw-fg-muted)' }}>[{d.source}] {d.file.split('/').pop()}:{d.line}</span>
+                        <span style={{ color: 'var(--lw-fg-tertiary)' }}>[{d.source}] {d.file.split('/').pop()}:{d.line}</span>
                         <span>{d.message}</span>
                       </div>
                     ))
@@ -641,9 +766,9 @@ export function LatexWorkbench({
                 {drawerTab === 'tools' ? (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     <div className="dsh-lw-toolbar-group">
-                      <button type="button" className="dsh-lw-btn" onClick={() => { void store.runWordCount() }}>{tText(lang, 'wordcount')}</button>
-                      <button type="button" className="dsh-lw-btn" onClick={() => { void store.runCheckCites() }}>{tText(lang, 'checkcites')}</button>
-                      <button type="button" className="dsh-lw-btn" onClick={() => { void store.runClean() }}>{tText(lang, 'clean')}</button>
+                      <button type="button" className="dsh-lw-btn subtle" onClick={() => { void store.runWordCount() }}><Calculator size={12} /> {tText(lang, 'wordcount')}</button>
+                      <button type="button" className="dsh-lw-btn subtle" onClick={() => { void store.runCheckCites() }}><BookOpen size={12} /> {tText(lang, 'checkcites')}</button>
+                      <button type="button" className="dsh-lw-btn subtle" onClick={() => { void store.runClean() }}><Trash2 size={12} /> {tText(lang, 'clean')}</button>
                     </div>
                     {state.wordcount ? (
                       <div>
@@ -663,6 +788,77 @@ export function LatexWorkbench({
         </div>
       </div>
     </div>
+  )
+}
+
+function ScopedDirectoryTree({
+  nodes,
+  activeFile,
+  expandedDirs,
+  onToggleDir,
+  onOpenFile,
+}: {
+  nodes: DirTreeNode[]
+  activeFile: string | null
+  expandedDirs: Record<string, boolean>
+  onToggleDir: (dirPath: string) => void
+  onOpenFile: (filePath: string) => void
+}) {
+  return (
+    <ul className="dsh-lw-tree-level">
+      {nodes.map(node => {
+        if (node.type === 'dir') {
+          const isOpen = expandedDirs[node.path] !== false // expand top-level folders by default
+          return (
+            <li key={node.path}>
+              <button
+                type="button"
+                className="dsh-lw-tree-row"
+                aria-expanded={isOpen}
+                onClick={() => onToggleDir(node.path)}
+              >
+                <span className="dsh-lw-tree-icon">
+                  {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                </span>
+                <span className="dsh-lw-tree-icon">
+                  {isOpen ? <FolderOpen size={14} /> : <Folder size={14} />}
+                </span>
+                <span className="dsh-lw-tree-name">{node.name}</span>
+              </button>
+              {isOpen && node.children.length > 0 ? (
+                <ScopedDirectoryTree
+                  nodes={node.children}
+                  activeFile={activeFile}
+                  expandedDirs={expandedDirs}
+                  onToggleDir={onToggleDir}
+                  onOpenFile={onOpenFile}
+                />
+              ) : null}
+            </li>
+          )
+        }
+
+        const f = node.file!
+        const isActive = f.path === activeFile
+        return (
+          <li key={f.path}>
+            <button
+              type="button"
+              className={`dsh-lw-tree-row ${isActive ? 'active' : ''}`}
+              onClick={() => onOpenFile(f.path)}
+              title={f.relativePath}
+            >
+              <span className="dsh-lw-tree-icon" style={{ marginLeft: 13 }}>
+                {f.ext === '.bib' ? <BookOpen size={14} /> : <FileCode2 size={14} />}
+              </span>
+              <span className="dsh-lw-tree-name">{f.name}</span>
+              {f.isCurrentRoot ? <span className="dsh-lw-badge root">Root</span> : null}
+              {f.errorCount > 0 ? <span className="dsh-lw-badge error">{f.errorCount}</span> : null}
+            </button>
+          </li>
+        )
+      })}
+    </ul>
   )
 }
 
@@ -687,10 +883,9 @@ function OutlineTree({
             title={`${node.file.split('/').pop()}:${node.line}`}
           >
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {node.kind === 'figure' ? '🖼 ' : node.kind === 'table' ? '▤ ' : node.kind === 'bib' ? '📖 ' : ''}
               {node.label}
             </span>
-            <span style={{ fontSize: 10.5, color: 'var(--lw-fg-muted)' }}>:{node.line}</span>
+            <span style={{ fontSize: 10.5, color: 'var(--lw-fg-tertiary)' }}>:{node.line}</span>
           </button>
           {node.children.length > 0 ? (
             <OutlineTree nodes={node.children} depth={depth + 1} onSelect={onSelect} />

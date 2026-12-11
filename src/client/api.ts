@@ -1,7 +1,7 @@
 /**
  * Client HTTP + WebSocket API and shared per-workspace reactive store (`WorkspaceClientStore`).
- * Synchronizes multi-file buffers, activeFile, rootFile, viewMode, splitRatio, build status,
- * diagnostics, and SyncTeX jumps across Right Sidebar tabs and the Conversation View tab.
+ * Synchronizes multi-file buffers, activeFile, rootFile, paperDir, independent LaTeX/HTML/PDF
+ * pane visibility toggles, collapsible bottom composer state, and SyncTeX across all DSH surfaces.
  */
 import { API_ROUTES, WS_PATH } from '../shared/routes.js'
 import { DEFAULT_CONFIG } from '../shared/defaults.js'
@@ -16,6 +16,7 @@ import type {
   ToolEnvCheck,
   TranslationEngineName,
   ViewMode,
+  VisiblePanes,
   WordCountResult,
   WorkspaceProjectSnapshot,
   WsServerEvent,
@@ -53,10 +54,11 @@ export interface WorkspaceUiState {
   openFiles: string[]
   buffers: Record<string, OpenFileBuffer>
   activeFile: string | null
-  viewMode: ViewMode
+  visiblePanes: VisiblePanes
   splitRatio: number
   previewTheme: PreviewTheme
   translationEnabled: boolean
+  composerVisible: boolean
   pdfRev: number
   htmlRev: number
   logs: string[]
@@ -79,6 +81,20 @@ export interface WorkspaceUiState {
 }
 
 type Listener = () => void
+
+export function viewModeToPanes(mode?: ViewMode): VisiblePanes {
+  switch (mode) {
+    case 'latex': return { latex: true, html: false, pdf: false }
+    case 'html': return { latex: false, html: true, pdf: false }
+    case 'pdf': return { latex: false, html: false, pdf: true }
+    case 'latex-html': return { latex: true, html: true, pdf: false }
+    case 'html-pdf': return { latex: false, html: true, pdf: true }
+    case 'triple': return { latex: true, html: true, pdf: true }
+    case 'latex-pdf':
+    default:
+      return { latex: true, html: false, pdf: true }
+  }
+}
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, init)
@@ -205,6 +221,13 @@ export const latexApi = {
   envCheck: () => fetchJson<{ tools: ToolEnvCheck[] }>(API_ROUTES.envCheck),
 }
 
+function detectHostDarkTheme(): boolean {
+  if (typeof document === 'undefined') return false
+  return document.documentElement.hasAttribute('data-ds-dark-theme')
+    || document.body.hasAttribute('data-ds-dark-theme')
+    || document.documentElement.classList.contains('dark')
+}
+
 class WorkspaceClientStore {
   private state: WorkspaceUiState
   private listeners = new Set<Listener>()
@@ -216,6 +239,9 @@ class WorkspaceClientStore {
 
   constructor(workspace: string) {
     const saved = readPersistedLayout(workspace)
+    const initialPanes: VisiblePanes = saved?.visiblePanes
+      ?? (saved?.viewMode ? viewModeToPanes(saved.viewMode) : { latex: true, html: false, pdf: true })
+
     this.state = {
       workspace,
       snapshot: null,
@@ -223,10 +249,11 @@ class WorkspaceClientStore {
       openFiles: [],
       buffers: {},
       activeFile: null,
-      viewMode: saved?.viewMode ?? 'latex-pdf',
+      visiblePanes: initialPanes,
       splitRatio: saved?.splitRatio ?? 0.5,
-      previewTheme: saved?.previewTheme ?? 'normal',
+      previewTheme: saved?.previewTheme ?? (detectHostDarkTheme() ? 'dark' : 'normal'),
       translationEnabled: saved?.translationEnabled ?? false,
+      composerVisible: false,
       pdfRev: 1,
       htmlRev: 1,
       logs: [],
@@ -323,7 +350,6 @@ class WorkspaceClientStore {
       }
     })
 
-    // Inform Host so activeFile & auto-root resolution stay in sync
     latexApi.setActiveFile(this.state.workspace, filePath)
       .then(snap => this.setState(s => ({ ...s, snapshot: snap })))
       .catch(() => {})
@@ -461,6 +487,15 @@ class WorkspaceClientStore {
   async setRootFile(rootFile: string | null, locked = true): Promise<void> {
     const snap = await latexApi.setRootFile(this.state.workspace, rootFile, locked)
     this.setState(s => ({ ...s, snapshot: snap }))
+    if (rootFile) {
+      await this.openFile(rootFile)
+    }
+  }
+
+  async setPaperDir(paperDir: string): Promise<void> {
+    const res = await latexApi.saveConfig({ 'dsh.paperDir': paperDir.trim() }, 'workspace', this.state.workspace)
+    const snap = await latexApi.getProject(this.state.workspace)
+    this.setState(s => ({ ...s, config: res.config, snapshot: snap }))
   }
 
   async formatFile(filePath: string): Promise<void> {
@@ -502,8 +537,21 @@ class WorkspaceClientStore {
     }
   }
 
-  setViewMode(viewMode: ViewMode): void {
-    this.setState(s => ({ ...s, viewMode }))
+  togglePane(pane: keyof VisiblePanes): void {
+    this.setState(s => {
+      const next: VisiblePanes = { ...s.visiblePanes, [pane]: !s.visiblePanes[pane] }
+      // Never allow all 3 panes to be hidden simultaneously
+      if (!next.latex && !next.html && !next.pdf) {
+        return s
+      }
+      return { ...s, visiblePanes: next }
+    })
+    this.persistLayout()
+  }
+
+  setVisiblePanes(visiblePanes: VisiblePanes): void {
+    if (!visiblePanes.latex && !visiblePanes.html && !visiblePanes.pdf) return
+    this.setState(s => ({ ...s, visiblePanes }))
     this.persistLayout()
   }
 
@@ -523,10 +571,14 @@ class WorkspaceClientStore {
     this.persistLayout()
   }
 
+  toggleComposerVisible(): void {
+    this.setState(s => ({ ...s, composerVisible: !s.composerVisible }))
+  }
+
   private persistLayout(): void {
     try {
       localStorage.setItem(layoutStorageKey(this.state.workspace), JSON.stringify({
-        viewMode: this.state.viewMode,
+        visiblePanes: this.state.visiblePanes,
         splitRatio: this.state.splitRatio,
         previewTheme: this.state.previewTheme,
         translationEnabled: this.state.translationEnabled,
@@ -586,7 +638,6 @@ class WorkspaceClientStore {
       if (!buf) return
       if (Math.abs(buf.mtimeMs - msg.mtimeMs) < 50) return
       if (!buf.dirty) {
-        // Auto-reload seamlessly when Agent edited the file and user has no unsaved edits
         void this.reloadFileFromDisk(msg.file)
       } else {
         this.setState(s => ({
@@ -626,11 +677,12 @@ export function getWorkspaceStore(workspace: string): WorkspaceClientStore {
 }
 
 function layoutStorageKey(workspace: string): string {
-  return `dsh-latex-workshop:layout:${workspace}`
+  return `dsh-latex-workshop:layout:v2:${workspace}`
 }
 
 function readPersistedLayout(workspace: string): Partial<{
   viewMode: ViewMode
+  visiblePanes: VisiblePanes
   splitRatio: number
   previewTheme: PreviewTheme
   translationEnabled: boolean

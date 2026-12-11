@@ -12,6 +12,12 @@ export type ViewMode =
   | 'html-pdf'
   | 'triple'
 
+export interface VisiblePanes {
+  latex: boolean
+  html: boolean
+  pdf: boolean
+}
+
 export type PreviewTheme = 'normal' | 'dark' | 'sepia'
 export type SidebarOpenMode = 'native-tabs' | 'workbench-tabs'
 export type AutoBuildMode = 'onFileChange' | 'onSave' | 'never'
@@ -120,6 +126,7 @@ export interface LatexWorkshopConfig {
   'texcount.path': string
 
   /** DSH UI & Multi-file Integration */
+  'dsh.paperDir': string
   'dsh.sidebar.openMode': SidebarOpenMode
   'dsh.sidebar.defaultView': ViewMode
   'dsh.tab.defaultView': ViewMode
@@ -186,11 +193,21 @@ export interface BuildState {
   htmlMtimeMs?: number
 }
 
+export interface RootProjectOption {
+  path: string
+  relativePath: string
+  paperDir: string
+  paperDirRelative: string
+}
+
 export interface WorkspaceProjectSnapshot {
   workspace: string
+  paperDir: string
+  paperDirRelative: string
   rootFile: string | null
   rootLocked: boolean
   activeFile: string | null
+  rootProjects: RootProjectOption[]
   files: ProjectFileEntry[]
   build: BuildState
   diagnostics: LatexDiagnostic[]

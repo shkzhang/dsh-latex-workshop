@@ -1,11 +1,9 @@
 /**
  * Right-Sidebar resource tab claimed at `priority: 'extension'` for *.tex/*.bib/*.cls/*.sty.
- * Automatically triggered when the user clicks any LaTeX-family file in DSH's 「文件」 tree!
- * - Mode A ('native-tabs', default): Dedicated editable CodeMirror 6 tab per file, synchronized
- *   with WorkspaceClientStore (activeFile/rootFile) and one-click split preview (`preferNewPane: true`).
- * - Mode B ('workbench-tabs'): Unified multi-file LatexWorkbench anchored to the clicked file.
+ * Triggered directly when clicking any LaTeX-family file in DSH's right-sidebar 「文件」 tree!
  */
 import { useEffect, useSyncExternalStore } from 'react'
+import { Columns2, Crosshair, Play, Save, Wand2 } from 'lucide-react'
 import { resolveFileFromAddress } from '../../shared/routes.js'
 import { getWorkspaceStore } from '../api.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
@@ -57,7 +55,6 @@ export function TexFileTab({
     )
   }
 
-  // Mode B: Unified Workbench aggregation
   if (state.config['dsh.sidebar.openMode'] === 'workbench-tabs') {
     return (
       <LatexWorkbench
@@ -71,7 +68,6 @@ export function TexFileTab({
     )
   }
 
-  // Mode A (Default): Native DSH Multi-Tab Editor linked with Preview Pane & Full Tab
   const buf = state.buffers[filePath]
   const snap = state.snapshot
   const isRoot = snap?.rootFile === filePath
@@ -81,7 +77,7 @@ export function TexFileTab({
   return (
     <div className="dsh-lw-root">
       <div className="dsh-lw-toolbar">
-        <span style={{ fontWeight: 600, fontSize: 12 }}>
+        <span style={{ fontWeight: 600, fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {filePath.split('/').pop()}{buf?.dirty ? ' •' : ''}
         </span>
         {isRoot ? (
@@ -89,7 +85,7 @@ export function TexFileTab({
         ) : (
           <button
             type="button"
-            className="dsh-lw-btn"
+            className="dsh-lw-btn subtle"
             onClick={() => { void store.setRootFile(filePath, true) }}
             title={tText(lang, 'setAsRoot')}
           >
@@ -104,8 +100,10 @@ export function TexFileTab({
           className="dsh-lw-btn"
           disabled={!buf?.dirty}
           onClick={() => { void store.saveFile(filePath, true) }}
+          title={tText(lang, 'save')}
         >
-          {buf?.dirty ? tText(lang, 'save') : tText(lang, 'saved')}
+          <Save size={13} />
+          <span>{buf?.dirty ? tText(lang, 'save') : tText(lang, 'saved')}</span>
         </button>
         <button
           type="button"
@@ -113,33 +111,37 @@ export function TexFileTab({
           disabled={isBuilding}
           onClick={() => { void store.build() }}
         >
-          {isBuilding ? tText(lang, 'building') : `▶ ${tText(lang, 'build')}`}
+          <Play size={12} fill="currentColor" />
+          <span>{isBuilding ? tText(lang, 'building') : tText(lang, 'build')}</span>
         </button>
         <button
           type="button"
-          className="dsh-lw-btn"
+          className="dsh-lw-btn subtle"
           onClick={onOpenPreviewPane}
-          title="Open PDF/HTML Preview in Split Pane"
+          title={tText(lang, 'openPreviewPane')}
         >
-          ◫ {tText(lang, 'openPreviewPane')}
+          <Columns2 size={13} />
+          <span>{tText(lang, 'openPreviewPane')}</span>
         </button>
         <button
           type="button"
-          className="dsh-lw-btn"
+          className="dsh-lw-btn icon-only"
           onClick={() => { void store.formatFile(filePath) }}
+          title={tText(lang, 'format')}
         >
-          {tText(lang, 'format')}
+          <Wand2 size={13} />
         </button>
         <button
           type="button"
-          className="dsh-lw-btn"
+          className="dsh-lw-btn icon-only"
           onClick={() => {
             const line = state.jumpTarget?.file === filePath ? state.jumpTarget.line : 1
             void store.synctexForward(filePath, line, 0)
             onOpenPreviewPane()
           }}
+          title={tText(lang, 'synctex')}
         >
-          {tText(lang, 'synctex')}
+          <Crosshair size={13} />
         </button>
       </div>
 
@@ -150,7 +152,7 @@ export function TexFileTab({
             <button type="button" className="dsh-lw-btn primary" onClick={() => { void store.reloadFileFromDisk(filePath) }}>
               {tText(lang, 'reloadFromDisk')}
             </button>
-            <button type="button" className="dsh-lw-btn" onClick={() => store.dismissExternalChange(filePath)}>
+            <button type="button" className="dsh-lw-btn subtle" onClick={() => store.dismissExternalChange(filePath)}>
               {tText(lang, 'keepMine')}
             </button>
           </div>

@@ -1,16 +1,15 @@
 /**
- * CodeMirror 6 LaTeX editor with:
- * - Custom LaTeX StreamLanguage highlighting (commands, math, comments, braces, sections)
- * - Context-aware autocomplete (\cmd, \begin{env}, \ref{lbl}, \cite{key}, \usepackage{pkg}, \input{file})
- * - Inline diagnostics squiggles & hover tooltips from LaTeX/BibTeX/ChkTeX/DuplicateLabel
- * - Cmd/Ctrl+S save & Cmd/Ctrl+Click (or Alt+J) SyncTeX forward jump
+ * CodeMirror 6 LaTeX editor with adaptive DSH Light/Dark syntax highlighting,
+ * autocomplete (\cmd, \begin, \ref, \cite, \usepackage, \input), diagnostics lint,
+ * Cmd/Ctrl+S save, and Cmd/Ctrl+Click SyncTeX forward jump.
  */
 import { useEffect, useRef } from 'react'
 import { EditorState, Compartment } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
-import { StreamLanguage, syntaxHighlighting, defaultHighlightStyle, bracketMatching, foldGutter } from '@codemirror/language'
+import { StreamLanguage, HighlightStyle, syntaxHighlighting, bracketMatching, foldGutter } from '@codemirror/language'
+import { tags } from '@lezer/highlight'
 import { autocompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
 import { linter, lintGutter, type Diagnostic as CmDiagnostic } from '@codemirror/lint'
 import type { CompletionEntry, LatexDiagnostic } from '../../shared/types.js'
@@ -74,6 +73,16 @@ const latexStreamLanguage = StreamLanguage.define<{ inMath: boolean }>({
   },
 })
 
+const adaptiveLatexHighlight = HighlightStyle.define([
+  { tag: tags.comment, class: 'cm-tex-comment' },
+  { tag: tags.heading, class: 'cm-tex-heading' },
+  { tag: tags.keyword, class: 'cm-tex-keyword' },
+  { tag: tags.atom, class: 'cm-tex-atom' },
+  { tag: tags.tagName, class: 'cm-tex-tag' },
+  { tag: [tags.string, tags.number], class: 'cm-tex-math' },
+  { tag: [tags.bracket, tags.operator, tags.escape], class: 'cm-tex-bracket' },
+])
+
 export function LatexCodeEditor({
   filePath,
   content,
@@ -113,7 +122,6 @@ export function LatexCodeEditor({
       const before = line.text.slice(0, ctx.pos - line.from)
       const cat = completionsRef.current
 
-      // \ref{...} / \eqref{...} / \cref{...}
       const refMatch = /\\(?:[a-zA-Z]*ref)\{([^}]*)$/.exec(before)
       if (refMatch) {
         return {
@@ -121,7 +129,6 @@ export function LatexCodeEditor({
           options: cat.references.map(e => ({ label: e.label, detail: e.detail, type: 'variable' })),
         }
       }
-      // \cite{...} / \citep{...} / \citet{...}
       const citeMatch = /\\(?:[a-zA-Z]*cite[a-zA-Z]*)\{(?:[^},]*,)*\s*([^},]*)$/.exec(before)
       if (citeMatch) {
         return {
@@ -129,7 +136,6 @@ export function LatexCodeEditor({
           options: cat.citations.map(e => ({ label: e.label, detail: e.detail, info: e.documentation, type: 'constant' })),
         }
       }
-      // \begin{...}
       const envMatch = /\\begin\{([^}]*)$/.exec(before)
       if (envMatch) {
         return {
@@ -137,7 +143,6 @@ export function LatexCodeEditor({
           options: cat.environments.map(e => ({ label: e.label, detail: e.detail, type: 'class' })),
         }
       }
-      // \usepackage{...}
       const pkgMatch = /\\usepackage(?:\[[^\]]*\])?\{(?:[^},]*,)*\s*([^},]*)$/.exec(before)
       if (pkgMatch) {
         return {
@@ -145,7 +150,6 @@ export function LatexCodeEditor({
           options: cat.packages.map(e => ({ label: e.label, detail: e.detail, type: 'namespace' })),
         }
       }
-      // \input{...} / \include{...}
       const inpMatch = /\\(?:input|include|subfile)\{([^}]*)$/.exec(before)
       if (inpMatch) {
         return {
@@ -153,7 +157,6 @@ export function LatexCodeEditor({
           options: cat.files.map(e => ({ label: e.label, apply: e.insertText, detail: e.detail, type: 'text' })),
         }
       }
-      // General \command
       const cmdMatch = /\\[a-zA-Z@]*$/.exec(before)
       if (cmdMatch && (cmdMatch[0].length >= 2 || ctx.explicit)) {
         return {
@@ -199,7 +202,7 @@ export function LatexCodeEditor({
         bracketMatching(),
         highlightSelectionMatches(),
         latexStreamLanguage,
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        syntaxHighlighting(adaptiveLatexHighlight),
         autocompletion({ override: [completionSource] }),
         lintGutter(),
         diagLinter,
@@ -254,11 +257,9 @@ export function LatexCodeEditor({
       view.destroy()
       viewRef.current = null
     }
-    // Recreate editor cleanly when switching filePath so undo history stays per-file
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filePath])
 
-  // Sync external content updates (e.g. reload from disk, formatter, Agent edits)
   useEffect(() => {
     const view = viewRef.current
     if (!view) return
@@ -266,15 +267,12 @@ export function LatexCodeEditor({
     if (cur === content) return
     applyingExternal.current = true
     try {
-      view.dispatch({
-        changes: { from: 0, to: cur.length, insert: content },
-      })
+      view.dispatch({ changes: { from: 0, to: cur.length, insert: content } })
     } finally {
       applyingExternal.current = false
     }
   }, [content])
 
-  // Update fontSize & wordWrap dynamically
   useEffect(() => {
     const view = viewRef.current
     if (!view) return
@@ -286,7 +284,6 @@ export function LatexCodeEditor({
     })
   }, [fontSize, wordWrap])
 
-  // Jump to line on SyncTeX backward / Outline / Diagnostic click
   useEffect(() => {
     const view = viewRef.current
     if (!view || !jumpTo) return
@@ -300,7 +297,6 @@ export function LatexCodeEditor({
     view.focus()
   }, [jumpTo?.seq])
 
-  // Insert snippet or math symbol at cursor
   useEffect(() => {
     const view = viewRef.current
     if (!view || !insertSnippet) return
@@ -323,19 +319,33 @@ function buildEditorTheme(fontSize: number) {
       backgroundColor: 'var(--lw-bg)',
       color: 'var(--lw-fg)',
     },
+    '.cm-content': {
+      caretColor: 'var(--lw-accent)',
+      padding: '8px 0',
+    },
     '.cm-gutters': {
-      backgroundColor: 'var(--lw-bg-subtle)',
-      color: 'var(--lw-fg-muted)',
-      borderRight: '1px solid var(--lw-border)',
+      backgroundColor: 'var(--lw-bg)',
+      color: 'var(--lw-fg-tertiary)',
+      borderRight: '0.5px solid var(--lw-border)',
     },
     '.cm-activeLine': {
-      backgroundColor: 'rgba(59, 130, 246, 0.08)',
+      backgroundColor: 'var(--lw-hover)',
     },
     '.cm-activeLineGutter': {
-      backgroundColor: 'rgba(59, 130, 246, 0.14)',
+      backgroundColor: 'var(--lw-hover)',
+      color: 'var(--lw-fg)',
     },
-    '.cm-cursor': {
+    '.cm-cursor, .cm-dropCursor': {
       borderLeftColor: 'var(--lw-accent)',
+    },
+    '.cm-selectionBackground, ::selection': {
+      backgroundColor: 'var(--lw-accent-soft)',
+    },
+    '.cm-tooltip': {
+      backgroundColor: 'var(--lw-bg-layer1)',
+      border: '0.5px solid var(--lw-border-strong)',
+      color: 'var(--lw-fg)',
+      borderRadius: '8px',
     },
   })
 }
