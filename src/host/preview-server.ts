@@ -105,8 +105,12 @@ export class PreviewServer {
       // LaTeX-Workshop's patched viewer.mjs reads global `viewerTrim` inside #setScale() for page-fit/page-width/auto!
       html = html.replace(
         /<script src="build\/pdf\.mjs"/i,
-        `<link rel="stylesheet" href="${API_ROUTES.katexAssets}/katex.min.css">\n<script defer src="${API_ROUTES.katexAssets}/katex.min.js"></script>\n<script>window.viewerTrim = 0;</script>\n<script src="build/pdf.mjs"`,
+        `<script defer src="${API_ROUTES.katexAssets}/katex.min.js"></script>\n<script>window.viewerTrim = 0;</script>\n<script src="build/pdf.mjs"`,
       )
+      // Load KaTeX CSS after viewer.css & latexworkshop.css so KaTeX rules win cascade order
+      if (html.includes('</head>')) {
+        html = html.replace('</head>', () => `<link rel="stylesheet" href="${API_ROUTES.katexAssets}/katex.min.css">\n</head>`)
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
       res.end(html)
       return true
@@ -517,6 +521,39 @@ function injectOverlayStyles() {
       color: #2563eb;
       font-weight: 500;
     }
+    #dsh-pdf-translate-card .dsh-pdf-tr-p {
+      margin: 0 0 8px;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-p:last-child {
+      margin-bottom: 0;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-heading {
+      font-weight: 650;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-raw {
+      white-space: pre-wrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-loading {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: #64748b;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-spinner {
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      border: 2px solid rgba(96, 165, 250, 0.28);
+      border-top-color: #3b82f6;
+      animation: dshPdfTrSpin 0.75s linear infinite;
+      flex: none;
+    }
+    @keyframes dshPdfTrSpin {
+      to { transform: rotate(360deg); }
+    }
     html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card {
       background: #1f2128;
       color: #f4f4f5;
@@ -605,7 +642,21 @@ function injectOverlayStyles() {
   trBtn.textContent = '翻译';
   actionBar.append(quoteBtn, sep1, noteBtn, sep2, trBtn);
   document.body.appendChild(actionBar);
-  let lastQuote = { text: '', page: 0, x: 0, y: 0 };
+  let lastQuote = { text: '', page: 0, x: 0, y: 0, endPage: 0, endX: 0, endY: 0 };
+  const convertClientPointToPdf = (clientX, clientY, fallbackPageEl) => {
+    const hit = document.elementFromPoint ? document.elementFromPoint(clientX, clientY) : null;
+    const pageEl = (hit && hit.closest ? hit.closest('.page') : null) || fallbackPageEl;
+    if (!pageEl) return null;
+    const page = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+    if (!page) return null;
+    const app = window.PDFViewerApplication;
+    const pageView = app && app.pdfViewer && app.pdfViewer.getPageView(page - 1);
+    if (!pageView || !pageView.viewport) return null;
+    const pRect = pageEl.getBoundingClientRect();
+    const pt = pageView.viewport.convertToPdfPoint(clientX - pRect.left, clientY - pRect.top);
+    const ph = pageView.viewport.viewBox[3] - pageView.viewport.viewBox[1];
+    return { page, x: pt[0], y: ph - pt[1] };
+  };
   const hideActions = () => { actionBar.style.display = 'none'; };
   document.addEventListener('mouseup', () => {
     setTimeout(() => {
@@ -618,20 +669,22 @@ function injectOverlayStyles() {
       if (!rect || (rect.width === 0 && rect.height === 0)) { hideActions(); return; }
       const node = sel.anchorNode && sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
       const pageEl = node && node.closest ? node.closest('.page') : null;
-      const page = pageEl ? parseInt(pageEl.getAttribute('data-page-number') || '0', 10) : 0;
-      let pdfX = 0, pdfY = 0;
-      if (pageEl && page) {
-        const app = window.PDFViewerApplication;
-        const pageView = app && app.pdfViewer && app.pdfViewer.getPageView(page - 1);
-        if (pageView && pageView.viewport) {
-          const pRect = pageEl.getBoundingClientRect();
-          const pt = pageView.viewport.convertToPdfPoint(rect.left + rect.width / 2 - pRect.left, rect.top + rect.height / 2 - pRect.top);
-          const ph = pageView.viewport.viewBox[3] - pageView.viewport.viewBox[1];
-          pdfX = pt[0];
-          pdfY = ph - pt[1];
-        }
-      }
-      lastQuote = { text, page, x: pdfX, y: pdfY };
+      const fallbackPage = pageEl ? parseInt(pageEl.getAttribute('data-page-number') || '0', 10) : 0;
+      const clientRects = Array.from(range.getClientRects ? range.getClientRects() : [])
+        .filter(r => r && r.width > 1 && r.height > 1);
+      const firstRect = clientRects[0] || rect;
+      const lastRect = clientRects[clientRects.length - 1] || rect;
+      const startPt = convertClientPointToPdf(firstRect.left + Math.min(8, firstRect.width / 2), firstRect.top + firstRect.height / 2, pageEl)
+        || convertClientPointToPdf(rect.left + rect.width / 2, rect.top + rect.height / 2, pageEl);
+      const endPt = convertClientPointToPdf(lastRect.right - Math.min(8, lastRect.width / 2), lastRect.top + lastRect.height / 2, pageEl)
+        || startPt;
+      const page = startPt ? startPt.page : fallbackPage;
+      const pdfX = startPt ? startPt.x : 0;
+      const pdfY = startPt ? startPt.y : 0;
+      const endPage = endPt ? endPt.page : page;
+      const endX = endPt ? endPt.x : pdfX;
+      const endY = endPt ? endPt.y : pdfY;
+      lastQuote = { text, page, x: pdfX, y: pdfY, endPage, endX, endY };
       actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 246, rect.left + rect.width / 2 - 114)) + 'px';
       actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
       actionBar.style.display = 'inline-flex';
@@ -657,7 +710,14 @@ function injectOverlayStyles() {
   trBtn.addEventListener('mousedown', ev => {
     ev.preventDefault();
     if (lastQuote.text) {
-      void triggerPdfTranslate({ page: lastQuote.page || 1, x: lastQuote.x, y: lastQuote.y }, lastQuote.text);
+      void triggerPdfTranslate({
+        page: lastQuote.page || 1,
+        x: lastQuote.x,
+        y: lastQuote.y,
+        endPage: lastQuote.endPage || lastQuote.page || 1,
+        endX: lastQuote.endX,
+        endY: lastQuote.endY,
+      }, lastQuote.text);
     }
     hideActions();
   });
@@ -693,21 +753,52 @@ function renderKatexInPdfCard(container, attempt) {
   });
 }
 
-function showTranslationCard(html, meta) {
+function showTranslationCard(html, meta, opts) {
   const card = document.getElementById('dsh-pdf-translate-card');
   if (!card) return;
+  const rawLatex = opts && typeof opts.rawLatex === 'string' ? opts.rawLatex : '';
+  const copyText = opts && typeof opts.copyText === 'string' ? opts.copyText : rawLatex;
+  let showRaw = false;
   card.style.display = 'block';
   card.innerHTML = \`
     <div class="hdr">
       <span>PDF 翻译浮层 · \${meta || ''}</span>
-      <span>
+      <span style="display:inline-flex;align-items:center;gap:4px;">
+        \${rawLatex ? '<button id="dsh-tr-mode" type="button">源码</button>' : ''}
+        \${copyText ? '<button id="dsh-tr-copy" type="button">复制</button>' : ''}
         <button id="dsh-tr-jump" type="button">跳至源码</button>
         <button id="dsh-tr-close" type="button">关闭</button>
       </span>
     </div>
     <div class="body">\${html}</div>
   \`;
-  renderKatexInPdfCard(card.querySelector('.body'), 0);
+  const bodyEl = card.querySelector('.body');
+  renderKatexInPdfCard(bodyEl, 0);
+  const modeBtn = card.querySelector('#dsh-tr-mode');
+  if (modeBtn && bodyEl && rawLatex) {
+    modeBtn.onclick = () => {
+      showRaw = !showRaw;
+      modeBtn.textContent = showRaw ? '渲染' : '源码';
+      if (showRaw) {
+        bodyEl.innerHTML = '';
+        const pre = document.createElement('div');
+        pre.className = 'dsh-pdf-tr-raw';
+        pre.textContent = rawLatex;
+        bodyEl.appendChild(pre);
+      } else {
+        bodyEl.innerHTML = html;
+        renderKatexInPdfCard(bodyEl, 0);
+      }
+    };
+  }
+  const copyBtn = card.querySelector('#dsh-tr-copy');
+  if (copyBtn && copyText) {
+    copyBtn.onclick = () => {
+      void navigator.clipboard?.writeText(copyText).catch(() => {});
+      copyBtn.textContent = '已复制';
+      setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+    };
+  }
   const closeBtn = card.querySelector('#dsh-tr-close');
   if (closeBtn) closeBtn.onclick = () => { card.style.display = 'none'; };
 }
@@ -731,7 +822,7 @@ function getPdfCoordsFromEvent(ev) {
 
 async function triggerPdfTranslate(coords, selectedText) {
   if (!workspace || !pdfFilePath) return;
-  showTranslationCard('<span style="color:#64748b">正在通过 SyncTeX 定位并翻译当前段落…</span>', '加载中');
+  showTranslationCard('<div class="dsh-pdf-tr-loading"><span class="dsh-pdf-tr-spinner"></span><span>正在通过 SyncTeX 定位并翻译当前内容…</span></div>', '加载中');
   try {
     const resp = await fetch('${API_ROUTES.translatePdf}', {
       method: 'POST',
@@ -742,6 +833,9 @@ async function triggerPdfTranslate(coords, selectedText) {
         page: coords.page,
         x: coords.x,
         y: coords.y,
+        endPage: coords.endPage,
+        endX: coords.endX,
+        endY: coords.endY,
         selectedText: selectedText || '',
       }),
     });
@@ -751,7 +845,10 @@ async function triggerPdfTranslate(coords, selectedText) {
       return;
     }
     const meta = (data.engine || '') + (data.fallback ? ' (回退)' : '') + ' · L' + data.startLine + '-' + data.endLine;
-    showTranslationCard(data.translationHtml || data.translationText || '', meta);
+    showTranslationCard(data.translationHtml || data.translationText || '', meta, {
+      rawLatex: data.translatedLatex || data.translationText || '',
+      copyText: data.translationText || data.translatedLatex || '',
+    });
     const jumpBtn = document.getElementById('dsh-tr-jump');
     if (jumpBtn) {
       jumpBtn.onclick = () => {
@@ -1028,6 +1125,58 @@ function buildHtmlPreviewHead(
     font-size: 0.94em;
     color: var(--dsh-fg);
   }
+  .dsh-tr-block.dsh-tr-ready {
+    animation: dshTrFadeIn 220ms ease-out;
+  }
+  @keyframes dshTrFadeIn {
+    from { opacity: 0.45; transform: translateY(-2px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .dsh-tr-block.dsh-tr-loading {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 12px;
+    border-left-style: dashed;
+    border-left-color: var(--dsh-tr-border);
+    opacity: 0.92;
+  }
+  .dsh-tr-loading-hdr {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--dsh-muted);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .dsh-tr-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--dsh-tr-border) 28%, transparent);
+    border-top-color: var(--dsh-tr-border);
+    animation: dshTrSpin 0.75s linear infinite;
+    flex: none;
+  }
+  .dsh-tr-skeleton-line {
+    height: 10px;
+    border-radius: 999px;
+    background: linear-gradient(
+      90deg,
+      color-mix(in srgb, var(--dsh-muted) 16%, transparent) 25%,
+      color-mix(in srgb, var(--dsh-tr-border) 26%, transparent) 50%,
+      color-mix(in srgb, var(--dsh-muted) 16%, transparent) 75%
+    );
+    background-size: 220% 100%;
+    animation: dshTrShimmer 1.35s ease-in-out infinite;
+  }
+  @keyframes dshTrSpin {
+    to { transform: rotate(360deg); }
+  }
+  @keyframes dshTrShimmer {
+    0% { background-position: 120% 0; }
+    100% { background-position: -120% 0; }
+  }
   .dsh-tr-block .dsh-tr-math-display,
   .dsh-tr-block .katex-display,
   .dsh-tr-block mjx-container[display="true"] {
@@ -1106,6 +1255,7 @@ function buildHtmlPreviewHead(
 (function() {
   const WORKSPACE = ${JSON.stringify(workspace)};
   let translating = false;
+  let translationRunId = 0;
   let translationActive = ${JSON.stringify(translationEnabled)};
   let synctexKeybinding = ${JSON.stringify(synctexKeybinding)};
   let suppressSelectionBarUntil = 0;
@@ -1558,53 +1708,145 @@ function buildHtmlPreviewHead(
     ]);
   }
 
+  function createTranslationLoadingBlock(el) {
+    const box = document.createElement('div');
+    box.className = 'dsh-tr-block dsh-tr-loading';
+    box.setAttribute('aria-busy', 'true');
+    const hdr = document.createElement('div');
+    hdr.className = 'dsh-tr-loading-hdr';
+    const spinner = document.createElement('span');
+    spinner.className = 'dsh-tr-spinner';
+    const label = document.createElement('span');
+    label.textContent = '正在翻译…';
+    hdr.append(spinner, label);
+    box.appendChild(hdr);
+    const len = (el.textContent || '').trim().length;
+    const lineCount = len > 240 ? 3 : len > 90 ? 2 : 1;
+    const widths = ['92%', '84%', '62%'];
+    for (let i = 0; i < lineCount; i++) {
+      const bar = document.createElement('div');
+      bar.className = 'dsh-tr-skeleton-line';
+      bar.style.width = widths[i] || '70%';
+      box.appendChild(bar);
+    }
+    return box;
+  }
+
+  function prioritizeViewportItems(items) {
+    const vh = window.innerHeight || 800;
+    const visible = [];
+    const below = [];
+    const above = [];
+    for (const item of items) {
+      const rect = item.el.getBoundingClientRect ? item.el.getBoundingClientRect() : null;
+      if (!rect) {
+        below.push(item);
+      } else if (rect.bottom >= -80 && rect.top <= vh + 500) {
+        visible.push(item);
+      } else if (rect.top > vh + 500) {
+        below.push(item);
+      } else {
+        above.push(item);
+      }
+    }
+    return [...visible, ...below, ...above];
+  }
+
+  function removeLoadingPlaceholders() {
+    document.querySelectorAll('.dsh-tr-block.dsh-tr-loading').forEach(el => el.remove());
+  }
+
   async function runTranslation() {
     if (translating || !translationActive) return;
+    const runId = ++translationRunId;
     translating = true;
     try {
       await waitForMathReady();
+      if (!translationActive || runId !== translationRunId) return;
       const rawTargets = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, li, figcaption'))
         .filter(el => !el.classList.contains('dsh-tr-block') && !el.dataset.dshTranslated && el.textContent && el.textContent.trim().length > 3);
-      const items = rawTargets
-        .map(el => ({ el, payload: extractTranslatablePayload(el) }))
-        .filter(item => item.payload.hasProse);
-      const batchSize = 6;
+      const items = prioritizeViewportItems(
+        rawTargets
+          .map(el => ({ el, payload: extractTranslatablePayload(el) }))
+          .filter(item => item.payload.hasProse),
+      );
+      const batchSize = 4;
       for (let i = 0; i < items.length; i += batchSize) {
-        if (!translationActive) break;
+        if (!translationActive || runId !== translationRunId) break;
         const batch = items.slice(i, i + batchSize);
         const parts = batch.map(item => item.payload.text);
-        const resp = await fetch('${API_ROUTES.translate}', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ parts, workspace: WORKSPACE }),
+        // Show per-block loading animation right at the exact upcoming render position
+        const placeholders = batch.map(item => {
+          const nextEl = item.el.nextElementSibling;
+          if (nextEl && nextEl.classList.contains('dsh-tr-loading')) {
+            return nextEl;
+          }
+          const ph = createTranslationLoadingBlock(item.el);
+          item.el.insertAdjacentElement('afterend', ph);
+          return ph;
         });
-        if (!resp.ok) break;
+        let resp;
+        try {
+          resp = await fetch('${API_ROUTES.translate}', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ parts, workspace: WORKSPACE }),
+          });
+        } catch (fetchErr) {
+          placeholders.forEach(ph => ph.remove());
+          throw fetchErr;
+        }
+        if (!translationActive || runId !== translationRunId) {
+          placeholders.forEach(ph => ph.remove());
+          break;
+        }
+        if (!resp.ok) {
+          placeholders.forEach(ph => ph.remove());
+          break;
+        }
         const data = await resp.json();
+        if (!translationActive || runId !== translationRunId) {
+          placeholders.forEach(ph => ph.remove());
+          break;
+        }
         const translated = data.translatedParts || [];
         batch.forEach((item, idx) => {
+          const box = placeholders[idx];
           const text = translated[idx];
-          if (!text || text === parts[idx]) return;
+          if (!text || text === parts[idx]) {
+            if (box) box.remove();
+            return;
+          }
           item.el.dataset.dshTranslated = '1';
-          const box = document.createElement('div');
-          box.className = 'dsh-tr-block';
-          renderTranslatedIntoBlock(box, text, item.payload.placeholders);
+          const targetBox = box && box.isConnected ? box : document.createElement('div');
+          targetBox.className = 'dsh-tr-block dsh-tr-ready';
+          targetBox.removeAttribute('aria-busy');
+          targetBox.innerHTML = '';
+          renderTranslatedIntoBlock(targetBox, text, item.payload.placeholders);
           if (data.fallback) {
             const b = document.createElement('span');
             b.className = 'dsh-tr-badge';
             b.textContent = '[fallback]';
-            box.appendChild(b);
+            targetBox.appendChild(b);
           }
-          item.el.insertAdjacentElement('afterend', box);
+          if (!targetBox.isConnected) {
+            item.el.insertAdjacentElement('afterend', targetBox);
+          }
         });
       }
     } catch (e) {
       console.warn('[dsh-latex-workshop] HTML translation error:', e);
     } finally {
-      translating = false;
+      removeLoadingPlaceholders();
+      if (runId === translationRunId) {
+        translating = false;
+      }
     }
   }
 
   function clearTranslation() {
+    translationRunId++;
+    translating = false;
     document.querySelectorAll('.dsh-tr-block').forEach(el => el.remove());
     document.querySelectorAll('[data-dsh-translated]').forEach(el => { delete el.dataset.dshTranslated; });
   }

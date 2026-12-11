@@ -57,6 +57,18 @@ const TRANSPARENT_TEXT_COMMANDS = new Set([
 
 const CODE_COMMANDS = new Set(['texttt', 'url', 'path'])
 
+const SILENT_NOARG_COMMANDS = new Set([
+  'noindent', 'centering', 'raggedright', 'raggedleft',
+  'medskip', 'smallskip', 'bigskip', 'hfill', 'vfill',
+  'protect', 'xspace', 'clearpage', 'newpage', 'pagebreak',
+  'allowbreak', 'strut', 'normalsize', 'small', 'footnotesize',
+  'scriptsize', 'tiny', 'large', 'Large', 'LARGE', 'huge', 'Huge',
+])
+
+const SILENT_ONEARG_COMMANDS = new Set([
+  'vspace', 'hspace', 'phantom', 'hphantom', 'vphantom', 'pagestyle', 'thispagestyle',
+])
+
 const ESCAPED_LITERALS: Record<string, string> = {
   '%': '%',
   '&': '&',
@@ -162,6 +174,17 @@ export function parseLatexRichNodes(source: string): LatexRichNode[] {
       textBuf += '\u00A0'
       i++
       continue
+    }
+
+    // Markdown **bold** fallback (when an AI translator converts \textbf{...} to **...**)
+    if (ch === '*' && source[i + 1] === '*' && source[i + 2] && !/\s/.test(source[i + 2]!)) {
+      const closeIdx = source.indexOf('**', i + 2)
+      if (closeIdx > i + 2 && !source.slice(i + 2, closeIdx).includes('\n\n')) {
+        flushText()
+        nodes.push({ type: 'strong', children: parseLatexRichNodes(source.slice(i + 2, closeIdx)) })
+        i = closeIdx + 2
+        continue
+      }
     }
 
     // Display math $$...$$ or inline math $...$
@@ -359,9 +382,14 @@ export function parseLatexRichNodes(source: string): LatexRichNode[] {
           }
         }
 
-        // Common LaTeX text symbols outside math
+        // Common LaTeX text symbols & layout commands outside math
         if (cmd === 'ldots' || cmd === 'dots') {
           textBuf += '…'
+          i = afterCmd
+          continue
+        }
+        if (cmd === 'S') {
+          textBuf += '§'
           i = afterCmd
           continue
         }
@@ -374,6 +402,28 @@ export function parseLatexRichNodes(source: string): LatexRichNode[] {
         if (cmd === 'quad' || cmd === 'qquad') {
           textBuf += ' '
           i = afterCmd
+          continue
+        }
+        if (cmd === 'footnote') {
+          const arg = readBraceArg(source, afterCmd)
+          if (arg) {
+            flushText()
+            nodes.push({ type: 'text', value: ' (' })
+            nodes.push({ type: 'em', children: parseLatexRichNodes(arg.content) })
+            nodes.push({ type: 'text', value: ')' })
+            i = arg.endIndex
+            continue
+          }
+        }
+        if (SILENT_ONEARG_COMMANDS.has(cmd)) {
+          const arg = readBraceArg(source, afterCmd)
+          if (arg) {
+            i = arg.endIndex
+            continue
+          }
+        }
+        if (SILENT_NOARG_COMMANDS.has(cmd)) {
+          i = skipHorizontalWs(source, afterCmd)
           continue
         }
       }
@@ -409,12 +459,15 @@ export function protectLatexForTranslation(source: string): {
   while (i < source.length) {
     const ch = source[i]!
 
-    // Comments: keep untouched
+    // Comments: strip before sending to translator so comments never leak into output
     if (ch === '%' && (i === 0 || source[i - 1] !== '\\')) {
       const nl = source.indexOf('\n', i)
-      const end = nl < 0 ? source.length : nl + 1
-      out += source.slice(i, end)
-      i = end
+      if (nl < 0) {
+        i = source.length
+      } else {
+        out += '\n'
+        i = nl + 1
+      }
       continue
     }
 

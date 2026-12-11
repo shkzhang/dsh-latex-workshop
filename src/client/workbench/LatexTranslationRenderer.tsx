@@ -7,9 +7,22 @@
  * `@deepseek-ai/dsh-client-ui-primitives`; minimal fallback rules in `styles.ts`
  * ensure clean display across all themes.
  */
-import { Fragment, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import katex from 'katex'
 import { parseLatexRichNodes, type LatexRichNode } from '../../shared/latex-rich-text.js'
+import { API_ROUTES } from '../../shared/routes.js'
+
+const KATEX_CSS_LINK_ID = 'dsh-lw-katex-css'
+
+function ensureKatexStylesheet(): void {
+  if (typeof document === 'undefined' || !document.head) return
+  if (document.getElementById(KATEX_CSS_LINK_ID)) return
+  const link = document.createElement('link')
+  link.id = KATEX_CSS_LINK_ID
+  link.rel = 'stylesheet'
+  link.href = `${API_ROUTES.katexAssets}/katex.min.css`
+  document.head.appendChild(link)
+}
 
 function KatexMath({ tex, display }: { tex: string; display: boolean }) {
   const ref = useRef<HTMLSpanElement | null>(null)
@@ -71,6 +84,9 @@ function renderNodes(nodes: LatexRichNode[], prefix: string): ReactNode[] {
 }
 
 export function LatexTranslationContent({ text }: { text: string }) {
+  useEffect(() => {
+    ensureKatexStylesheet()
+  }, [])
   const nodes = useMemo(() => parseLatexRichNodes(text), [text])
   return <div className="dsh-lw-tr-rich">{renderNodes(nodes, 'n')}</div>
 }

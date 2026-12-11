@@ -6,7 +6,13 @@ import type { ServerResponse } from 'node:http'
 import katex from 'katex'
 import { describe, expect, it } from 'vitest'
 import { computeHeaderDeadSpacePx } from '../src/client/header-reclaim.js'
-import { renderLatexForOverlayHtml } from '../src/engine/translate/pdf-translation.js'
+import {
+  extractLatexSelection,
+  renderLatexForOverlayHtml,
+  translateLatexBlock,
+} from '../src/engine/translate/pdf-translation.js'
+import type { TranslationService } from '../src/engine/translate/translation.js'
+import { DEFAULT_CONFIG } from '../src/shared/defaults.js'
 import { PreviewServer } from '../src/host/preview-server.js'
 import { API_ROUTES } from '../src/shared/routes.js'
 import {
@@ -185,6 +191,8 @@ describe('PreviewServer KaTeX assets and injected script validity', () => {
     const pdfJsWithoutImports = pdfJsBody.replace(/^\s*import\s+[^\n]+$/gm, '')
     expect(() => new Function(pdfJsWithoutImports)).not.toThrow()
     expect(pdfJsBody).toContain('renderKatexInPdfCard')
+    expect(pdfJsBody).toContain('endPage')
+    expect(pdfJsBody).toContain('dsh-tr-mode')
 
     // 2. Validate HTML preview head injection & script syntax
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-html-test-'))
@@ -208,6 +216,9 @@ describe('PreviewServer KaTeX assets and injected script validity', () => {
       expect(out).toContain(`${API_ROUTES.katexAssets}/katex.min.css`)
       expect(out).toContain(`${API_ROUTES.katexAssets}/katex.min.js`)
       expect(out).toContain('data-dsh-tex="q_0(y)\\prod_{i=1}^t k_y(z_i|x_i)"')
+      expect(out).toContain('dsh-tr-loading')
+      expect(out).toContain('createTranslationLoadingBlock')
+      expect(out).toContain('prioritizeViewportItems')
 
       const scriptMatch = /<script>\s*([\s\S]*?)<\/script>/.exec(out)
       expect(scriptMatch).not.toBeNull()
@@ -215,5 +226,87 @@ describe('PreviewServer KaTeX assets and injected script validity', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('PDF selection to LaTeX source mapping and coherent translation', () => {
+  const sampleLines = [
+    '% Preamble comment',
+    '\\section{Model}',
+    '',
+    '\\paragraph{Commands and returns.} Let $a_{i-1}$ be the issued command and $z_i$ the physical return, which may include achieved motion, force and an image.',
+    'Write $x_i = (h_{i-1}, a_{i-1})$ and $h_i = (x_i, z_i)$.',
+    'The initial placement is included in $a_0$. Distinguishing a command from its realized response is important: contact-dependent displacement can carry anatomical evidence even at a fixed commanded force.',
+    'We include the initial observation, realized motion and any task-relevant feedback in the return or account for their likelihood explicitly.',
+    '',
+    '\\paragraph{Collector assumptions.} Expert $E$ and robot $R$ share the prior and physical response law conditional on anatomy.',
+  ]
+
+  it('maps a full-paragraph PDF plain-text selection (with hyphenation and stripped math) back to exact LaTeX source', () => {
+    const pdfSelected = [
+      'Commands and returns. Let ai−1 be the issued com-',
+      'mand and zi the physical return, which may include',
+      'achieved motion, force and an image. Write xi =',
+      '(hi−1, ai−1) and hi = (xi, zi). The initial placement is',
+      'included in a0. Distinguishing a command from its real-',
+      'ized response is important: contact-dependent displacement',
+      'can carry anatomical evidence even at a fixed commanded',
+      'force. We include the initial observation, realized motion',
+      'and any task-relevant feedback in the return or account for',
+      'their likelihood explicitly.',
+    ].join('\n')
+
+    const matched = extractLatexSelection(sampleLines, 5, 5, pdfSelected)
+    expect(matched).not.toBeNull()
+    expect(matched!.startLine).toBe(4)
+    expect(matched!.endLine).toBe(7)
+    expect(matched!.source).toContain('\\paragraph{Commands and returns.}')
+    expect(matched!.source).toContain('$a_{i-1}$')
+    expect(matched!.source).toContain('$x_i = (h_{i-1}, a_{i-1})$')
+    expect(matched!.source).toContain('$a_0$')
+  })
+
+  it('slices a partial sentence selection inside a paragraph while preserving inline math', () => {
+    const partial = 'Write xi = (hi−1, ai−1) and hi = (xi, zi). The initial placement is included in a0.'
+    const matched = extractLatexSelection(sampleLines, 5, 6, partial)
+    expect(matched).not.toBeNull()
+    expect(matched!.source).toContain('Write $x_i = (h_{i-1}, a_{i-1})$ and $h_i = (x_i, z_i)$.')
+    expect(matched!.source).toContain('The initial placement is included in $a_0$.')
+    expect(matched!.source).not.toContain('Commands and returns')
+    expect(matched!.source).not.toContain('contact-dependent')
+  })
+
+  it('translates matched LaTeX block coherently with math placeholders and emits KaTeX-ready HTML', async () => {
+    const seenParts: string[][] = []
+    const mockTranslator = {
+      async translate(req: { parts: string[] }) {
+        seenParts.push(req.parts)
+        return {
+          engine: 'ai' as const,
+          targetLanguage: 'zh-CN',
+          cached: false,
+          translatedParts: req.parts.map(p =>
+            p
+              .replace('\\paragraph{Commands and returns.}', '\\paragraph{指令与返回。}')
+              .replace('Let [[M0]] be the issued command and [[M1]] the physical return.', '设 [[M0]] 为发出的指令，[[M1]] 为物理返回。'),
+          ),
+        }
+      },
+    } as unknown as TranslationService
+
+    const res = await translateLatexBlock(
+      '\\paragraph{Commands and returns.} Let $a_{i-1}$ be the issued command and $z_i$ the physical return.',
+      mockTranslator,
+      DEFAULT_CONFIG,
+    )
+    expect(seenParts).toHaveLength(1)
+    expect(seenParts[0]).toHaveLength(1)
+    expect(seenParts[0]![0]).toContain('[[M0]]')
+    expect(seenParts[0]![0]).toContain('[[M1]]')
+    expect(res.translatedLatex).toContain('$a_{i-1}$')
+    expect(res.translatedLatex).toContain('$z_i$')
+    expect(res.translationHtml).toContain('<strong class="dsh-pdf-tr-heading">指令与返回。</strong>')
+    expect(res.translationHtml).toContain('data-tex="a_{i-1}"')
+    expect(res.translationHtml).toContain('data-tex="z_i"')
   })
 })

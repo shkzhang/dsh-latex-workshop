@@ -24,7 +24,11 @@ import type {
 import type { BuildTarget } from '../engine/compile/builder.js'
 import { getHtmlPath, getPdfPath } from '../engine/compile/recipe.js'
 import { synctexBackward, synctexForward } from '../engine/locate/synctex.js'
-import { extractLatexBlockFromFile, translateLatexBlock } from '../engine/translate/pdf-translation.js'
+import {
+  extractLatexBlockFromFile,
+  extractLatexSelectionFromFile,
+  translateLatexBlock,
+} from '../engine/translate/pdf-translation.js'
 import type { TranslationService } from '../engine/translate/translation.js'
 import {
   checkEnvironmentToolchain,
@@ -455,11 +459,31 @@ async function handleHttp(
 
     if (pdfFile && fs.existsSync(pdfFile)) {
       const loc = synctexBackward(pdfFile, body.page, body.x, body.y, cfg['synctex.path'])
+      const endLoc = (
+        typeof body.endPage === 'number' &&
+        typeof body.endX === 'number' &&
+        typeof body.endY === 'number' &&
+        (body.endPage !== body.page || Math.abs(body.endX - body.x) > 4 || Math.abs(body.endY - body.y) > 4)
+      )
+        ? synctexBackward(pdfFile, body.endPage, body.endX, body.endY, cfg['synctex.path'])
+        : null
       if (loc && fs.existsSync(loc.file)) {
         sourceFile = loc.file
         startLine = loc.line
-        endLine = loc.line
-        if (!explicitSelection) {
+        endLine = endLoc && endLoc.file === loc.file ? Math.max(loc.line, endLoc.line) : loc.line
+        if (explicitSelection) {
+          const matched = extractLatexSelectionFromFile(
+            loc.file,
+            Math.min(loc.line, endLoc && endLoc.file === loc.file ? endLoc.line : loc.line),
+            Math.max(loc.line, endLoc && endLoc.file === loc.file ? endLoc.line : loc.line),
+            explicitSelection,
+          )
+          if (matched) {
+            sourceLatex = matched.source
+            startLine = matched.startLine
+            endLine = matched.endLine
+          }
+        } else {
           const block = extractLatexBlockFromFile(loc.file, loc.line)
           if (block) {
             sourceLatex = block.source

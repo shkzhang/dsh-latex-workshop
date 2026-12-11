@@ -289,6 +289,9 @@ export interface PdfTranslationRequestPayload {
   page: number
   x: number
   y: number
+  endPage?: number
+  endX?: number
+  endY?: number
   selectedText?: string
   sourceLanguage?: string
   targetLanguage?: string
