@@ -26,11 +26,22 @@ export const LATEX_WORKSHOP_CSS = `
   flex-direction: column !important;
 }
 
-/* Remove extra whitespace beneath the DSH conversation header when LaTeX tab is active */
-[data-phase]:has([data-dsh-latex-full="true"]) [data-dsh-claude-part~="conversation-header"] {
+/* Remove extra whitespace beneath the DSH conversation header when LaTeX tab is active,
+   including the ~34px empty row left behind on macOS when view-tabs are lifted onto row 1 */
+[data-phase]:has([data-dsh-latex-full="true"]) [data-dsh-claude-part~="conversation-header"],
+[data-dsh-latex-tight-header="1"] {
   padding-top: 6px !important;
-  padding-bottom: 4px !important;
+  padding-bottom: 6px !important;
   min-height: 0 !important;
+}
+[data-dsh-latex-tight-header="1"] [data-dsh-view-tabs-row] {
+  height: 0 !important;
+  min-height: 0 !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  overflow: visible !important;
 }
 
 /* Hide composer completely when collapsed */
@@ -72,6 +83,8 @@ export const LATEX_WORKSHOP_CSS = `
   --lw-accent: var(--dsw-alias-brand-primary, var(--dsw-alias-state-active-primary, #4c6ef5));
   --lw-accent-text: var(--dsw-alias-brand-text, #ffffff);
   --lw-accent-soft: color-mix(in srgb, var(--lw-accent) 14%, transparent);
+  --lw-selection-bg: rgba(76, 110, 245, 0.22);
+  --lw-selection-bg-unfocused: rgba(76, 110, 245, 0.14);
   --lw-success: #22c55e;
   --lw-warn: #f59e0b;
   --lw-danger: #ef4444;
@@ -798,6 +811,182 @@ export const LATEX_WORKSHOP_CSS = `
 [data-ds-dark-theme] .dsh-lw-editor-wrap .cm-tex-atom { color: #7dd3fc; }
 [data-ds-dark-theme] .dsh-lw-editor-wrap .cm-tex-tag { color: #5eead4; }
 [data-ds-dark-theme] .dsh-lw-editor-wrap .cm-tex-math { color: #fcd34d; }
+
+/* Theme-adaptive CodeMirror 6 selection highlight (overrides CM6's light #d7d4f0 default) */
+[data-ds-dark-theme] .dsh-lw-root,
+.dark .dsh-lw-root {
+  --lw-selection-bg: rgba(96, 134, 255, 0.34);
+  --lw-selection-bg-unfocused: rgba(96, 134, 255, 0.2);
+}
+.dsh-lw-editor-wrap .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background-color: var(--lw-selection-bg) !important;
+}
+.dsh-lw-editor-wrap .cm-editor > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background-color: var(--lw-selection-bg-unfocused) !important;
+}
+.dsh-lw-editor-wrap .cm-selectionMatch {
+  background-color: color-mix(in srgb, var(--lw-accent) 18%, transparent) !important;
+  border-radius: 2px;
+}
+
+/* AI Attention Highlight (stays steady until clicked -> 3 flashes -> auto fade out) */
+.dsh-lw-editor-wrap .cm-dsh-attention-line {
+  background: color-mix(in srgb, var(--lw-warn) 22%, transparent) !important;
+  box-shadow: inset 3px 0 0 var(--lw-warn);
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+.dsh-lw-editor-wrap .cm-dsh-attention-flash {
+  animation: dshLwAttentionFlash3 1.05s ease-in-out forwards !important;
+}
+@keyframes dshLwAttentionFlash3 {
+  0%   { background: color-mix(in srgb, var(--lw-warn) 48%, transparent); box-shadow: inset 3px 0 0 var(--lw-warn); }
+  16%  { background: color-mix(in srgb, var(--lw-warn) 8%, transparent); }
+  33%  { background: color-mix(in srgb, var(--lw-warn) 48%, transparent); }
+  50%  { background: color-mix(in srgb, var(--lw-warn) 8%, transparent); }
+  66%  { background: color-mix(in srgb, var(--lw-warn) 48%, transparent); }
+  85%  { background: color-mix(in srgb, var(--lw-warn) 10%, transparent); }
+  100% { background: transparent; box-shadow: none; }
+}
+.dsh-lw-attention-banner {
+  position: absolute;
+  top: 8px;
+  right: 14px;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: min(440px, calc(100% - 28px));
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 0.5px solid color-mix(in srgb, var(--lw-warn) 55%, transparent);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 92%, var(--lw-warn) 8%);
+  color: var(--lw-fg);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  backdrop-filter: blur(10px);
+}
+.dsh-lw-attention-banner svg { color: var(--lw-warn); flex-shrink: 0; }
+.dsh-lw-attention-msg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-attention-hint {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--lw-warn);
+  font-weight: 600;
+}
+.dsh-lw-attention-banner.flashing {
+  animation: dshLwBannerFade 1.05s ease-out forwards;
+}
+@keyframes dshLwBannerFade {
+  0%, 70% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(-4px); }
+}
+
+/* Open review annotation subtle line stripe */
+.dsh-lw-editor-wrap .cm-dsh-note-line.cm-dsh-note-ai {
+  box-shadow: inset 2px 0 0 var(--lw-accent);
+  background: color-mix(in srgb, var(--lw-accent) 7%, transparent);
+}
+.dsh-lw-editor-wrap .cm-dsh-note-line.cm-dsh-note-user {
+  box-shadow: inset 2px 0 0 var(--lw-warn);
+  background: color-mix(in srgb, var(--lw-warn) 7%, transparent);
+}
+
+/* Dual-action floating selection bar inside CodeMirror */
+.dsh-lw-quote-bar {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer1);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(10px);
+}
+.dsh-lw-quote-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lw-fg);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.dsh-lw-quote-bar-btn:hover {
+  background: var(--lw-accent);
+  color: var(--lw-accent-text);
+}
+.dsh-lw-quote-bar-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--lw-border);
+}
+
+/* Native DSH file tree icon sizing */
+.dsh-lw-native-folder-icon {
+  flex-shrink: 0;
+  color: var(--lw-fg-secondary);
+}
+.dsh-lw-native-file-icon {
+  flex-shrink: 0;
+}
+
+/* PDF Fit Page / Fit Width floating pill */
+.dsh-lw-pdf-fit-bar {
+  position: absolute;
+  top: 40px;
+  right: 14px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 88%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+.dsh-lw-pdf-fit-btn {
+  width: 30px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--lw-fg-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.dsh-lw-pdf-fit-btn:hover {
+  background: var(--lw-hover);
+  color: var(--lw-fg);
+}
+.dsh-lw-pdf-fit-btn.active {
+  background: var(--lw-bg-layer2);
+  color: var(--lw-fg);
+  box-shadow: inset 0 0 0 0.5px var(--lw-border-strong);
+}
 [data-ds-dark-theme] .dsh-lw-editor-wrap .cm-tex-bracket { color: #a1a1aa; }
 
 .dsh-lw-iframe-wrap {
@@ -1469,5 +1658,212 @@ export const LATEX_WORKSHOP_CSS = `
   text-align: center;
   color: var(--lw-fg-tertiary);
   font-size: 12.5px;
+}
+
+/* In-Source Inline Diff View with Per-Hunk Keep / Revert */
+.dsh-lw-inline-diff {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--lw-bg);
+  overflow: hidden;
+}
+.dsh-lw-inline-diff-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 0.5px solid var(--lw-border);
+  background: var(--lw-bg-layer1);
+  flex-shrink: 0;
+  font-size: 12px;
+}
+.dsh-lw-inline-diff-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding-bottom: 24px;
+}
+.dsh-lw-hunk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  margin-top: 4px;
+  background: var(--lw-bg-layer1);
+  border-top: 0.5px solid var(--lw-border);
+  border-bottom: 0.5px solid var(--lw-border);
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11.5px;
+  color: var(--lw-fg-secondary);
+}
+.dsh-lw-hunk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dsh-lw-hunk-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg);
+  color: var(--lw-fg);
+  font-size: 11px;
+  cursor: pointer;
+}
+.dsh-lw-hunk-btn.keep:hover {
+  border-color: var(--lw-success);
+  color: var(--lw-success);
+}
+.dsh-lw-hunk-btn.revert:hover {
+  border-color: var(--lw-danger);
+  color: var(--lw-danger);
+}
+.dsh-lw-hunk-kept {
+  color: var(--lw-success);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Bidirectional Review Annotations Rail & Composer Popover */
+.dsh-lw-notes-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 2px 8px;
+}
+.dsh-lw-notes-pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0.5px solid var(--lw-border);
+  background: transparent;
+  color: var(--lw-fg-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.dsh-lw-notes-pill.active {
+  background: var(--lw-accent-soft);
+  border-color: color-mix(in srgb, var(--lw-accent) 40%, transparent);
+  color: var(--lw-accent);
+  font-weight: 500;
+}
+.dsh-lw-note-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  border: 0.5px solid var(--lw-border);
+  background: var(--lw-bg-layer1);
+  transition: border-color 0.12s ease;
+}
+.dsh-lw-note-card:hover {
+  border-color: var(--lw-border-strong);
+}
+.dsh-lw-note-card.resolved {
+  opacity: 0.62;
+}
+.dsh-lw-note-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+.dsh-lw-note-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+.dsh-lw-note-author.ai {
+  background: var(--lw-accent-soft);
+  color: var(--lw-accent);
+}
+.dsh-lw-note-author.user {
+  background: color-mix(in srgb, var(--lw-warn) 16%, transparent);
+  color: var(--lw-warn);
+}
+.dsh-lw-note-loc {
+  border: none;
+  background: transparent;
+  color: var(--lw-fg-secondary);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-note-loc:hover { color: var(--lw-accent); text-decoration: underline; }
+.dsh-lw-note-body {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--lw-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dsh-lw-note-anchor {
+  font-size: 11px;
+  color: var(--lw-fg-tertiary);
+  padding: 3px 6px;
+  border-left: 2px solid var(--lw-border-strong);
+  background: var(--lw-bg);
+  border-radius: 0 4px 4px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-note-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.dsh-lw-note-modal {
+  width: min(440px, 92%);
+  border-radius: 12px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg);
+  color: var(--lw-fg);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.42);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dsh-lw-note-textarea {
+  width: 100%;
+  min-height: 82px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer1);
+  color: var(--lw-fg);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+.dsh-lw-note-textarea:focus {
+  border-color: var(--lw-accent);
 }
 `

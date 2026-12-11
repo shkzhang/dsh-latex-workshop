@@ -341,6 +341,42 @@ export interface LatexHistoryDiff {
   lines: DiffLine[]
 }
 
+export type AnnotationAuthor = 'ai' | 'user'
+export type AnnotationStatus = 'open' | 'resolved'
+export type AnnotationCategory = 'comment' | 'suggestion' | 'issue' | 'todo'
+
+export interface LatexAnnotation {
+  id: string
+  file: string
+  relativePath: string
+  line: number
+  endLine: number
+  anchorText: string
+  contextBefore?: string
+  contextAfter?: string
+  targetView: 'latex' | 'pdf' | 'html'
+  pdfPage?: number
+  author: AnnotationAuthor
+  content: string
+  category: AnnotationCategory
+  status: AnnotationStatus
+  createdAt: number
+  updatedAt: number
+  resolvedAt?: number
+  resolutionNote?: string
+}
+
+export interface NavigateHighlightPayload {
+  id: string
+  workspace: string
+  file: string
+  line: number
+  endLine: number
+  view?: 'latex' | 'pdf' | 'html'
+  message?: string
+  openTab?: boolean
+}
+
 export type WsServerEvent =
   | { type: 'snapshot'; workspace: string; snapshot: WorkspaceProjectSnapshot }
   | { type: 'log'; workspace: string; line: string; channel: 'pdf' | 'html' | 'system' }
@@ -351,3 +387,5 @@ export type WsServerEvent =
   | { type: 'synctex-forward'; workspace: string; target: SyncTexForwardResult }
   | { type: 'synctex-backward'; workspace: string; target: SyncTexBackwardResult }
   | { type: 'config-updated'; workspace?: string; config: LatexWorkshopConfig }
+  | { type: 'annotations-updated'; workspace: string; annotations: LatexAnnotation[] }
+  | { type: 'navigate-highlight'; workspace: string; payload: NavigateHighlightPayload }

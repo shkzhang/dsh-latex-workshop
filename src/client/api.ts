@@ -6,12 +6,17 @@
 import { API_ROUTES, WS_PATH } from '../shared/routes.js'
 import { DEFAULT_CONFIG } from '../shared/defaults.js'
 import type {
+  AnnotationAuthor,
+  AnnotationCategory,
+  AnnotationStatus,
   CheckCitesResult,
   CompletionEntry,
+  LatexAnnotation,
   LatexDiagnostic,
   LatexHistoryDiff,
   LatexHistoryEntry,
   LatexWorkshopConfig,
+  NavigateHighlightPayload,
   PreviewTheme,
   SyncTexBackwardResult,
   SyncTexForwardResult,
@@ -47,6 +52,22 @@ export interface SyncForwardEvent {
   x: number
   y: number
   seq: number
+}
+
+export interface AttentionHighlight {
+  id: string
+  file: string
+  line: number
+  endLine: number
+  message?: string
+  view: 'latex' | 'pdf' | 'html'
+  seq: number
+}
+
+export interface InlineDiffSession {
+  entry: LatexHistoryEntry
+  diff: LatexHistoryDiff
+  file: string
 }
 
 export type PaneKey = 'latex' | 'html' | 'pdf'
@@ -100,6 +121,9 @@ export interface WorkspaceUiState {
   }
   wordcount: WordCountResult | null
   checkcites: CheckCitesResult | null
+  annotations: LatexAnnotation[]
+  attentionHighlight: AttentionHighlight | null
+  inlineDiff: InlineDiffSession | null
   buildFlash: { kind: 'success' | 'error'; durationMs?: number; seq: number } | null
   toast: string | null
   loading: boolean
@@ -267,6 +291,46 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, entryId }),
     }),
+  listAnnotations: (workspace: string, opts?: { file?: string; status?: AnnotationStatus | 'all' }) => {
+    const qs = new URLSearchParams({ workspace })
+    if (opts?.file) qs.set('file', opts.file)
+    if (opts?.status) qs.set('status', opts.status)
+    return fetchJson<{ annotations: LatexAnnotation[] }>(`${API_ROUTES.annotations}?${qs.toString()}`)
+  },
+  addAnnotation: (workspace: string, input: {
+    file: string
+    line: number
+    endLine?: number
+    anchorText?: string
+    content: string
+    author?: AnnotationAuthor
+    category?: AnnotationCategory
+    targetView?: 'latex' | 'pdf' | 'html'
+    pdfPage?: number
+  }) =>
+    fetchJson<{ annotation: LatexAnnotation; annotations: LatexAnnotation[] }>(API_ROUTES.annotations, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, ...input }),
+    }),
+  resolveAnnotation: (workspace: string, id: string, status: AnnotationStatus = 'resolved') =>
+    fetchJson<{ annotation: LatexAnnotation; annotations: LatexAnnotation[] }>(API_ROUTES.annotationResolve, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, id, status }),
+    }),
+  deleteAnnotation: (workspace: string, id: string) =>
+    fetchJson<{ ok: boolean; annotations: LatexAnnotation[] }>(API_ROUTES.annotationDelete, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, id }),
+    }),
+  navigateHighlight: (workspace: string, payload: Omit<NavigateHighlightPayload, 'id' | 'workspace'>) =>
+    fetchJson<{ ok: boolean; payload: NavigateHighlightPayload }>(API_ROUTES.navigate, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, ...payload }),
+    }),
 }
 
 function detectHostDarkTheme(): boolean {
@@ -279,6 +343,7 @@ function detectHostDarkTheme(): boolean {
 class WorkspaceClientStore {
   private state: WorkspaceUiState
   private listeners = new Set<Listener>()
+  private navigateListeners = new Set<(payload: NavigateHighlightPayload) => void>()
   private ws: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private seq = 1
@@ -312,6 +377,9 @@ class WorkspaceClientStore {
       completions: { commands: [], environments: [], packages: [], symbols: [], snippets: [], references: [], citations: [], files: [] },
       wordcount: null,
       checkcites: null,
+      annotations: [],
+      attentionHighlight: null,
+      inlineDiff: null,
       buildFlash: null,
       toast: null,
       loading: true,
@@ -325,9 +393,19 @@ class WorkspaceClientStore {
     if (!this.initialized) {
       this.initialized = true
       void this.bootstrap()
+    } else if (!this.ws) {
+      this.connectWs()
     }
     return () => {
       this.listeners.delete(listener)
+    }
+  }
+
+  subscribeNavigate = (listener: (payload: NavigateHighlightPayload) => void): (() => void) => {
+    this.navigateListeners.add(listener)
+    if (!this.ws) this.connectWs()
+    return () => {
+      this.navigateListeners.delete(listener)
     }
   }
 
@@ -351,10 +429,11 @@ class WorkspaceClientStore {
   async bootstrap(): Promise<void> {
     this.connectWs()
     try {
-      const [cfgRes, snap, comps] = await Promise.all([
+      const [cfgRes, snap, comps, annRes] = await Promise.all([
         latexApi.getConfig(this.state.workspace),
         latexApi.getProject(this.state.workspace),
         latexApi.getCompletions(this.state.workspace).catch(() => this.state.completions),
+        latexApi.listAnnotations(this.state.workspace).catch(() => ({ annotations: [] as LatexAnnotation[] })),
       ])
       this.setState(s => ({
         ...s,
@@ -362,6 +441,7 @@ class WorkspaceClientStore {
         snapshot: snap,
         logs: snap.recentLogs,
         completions: comps,
+        annotations: annRes.annotations,
         loading: false,
       }))
       const initialFile = this.state.activeFile ?? snap.activeFile ?? snap.rootFile ?? snap.files[0]?.path ?? null
@@ -701,6 +781,119 @@ class WorkspaceClientStore {
     this.setState(s => ({ ...s, composerVisible }))
   }
 
+  async refreshAnnotations(): Promise<void> {
+    try {
+      const res = await latexApi.listAnnotations(this.state.workspace)
+      this.setState(s => ({ ...s, annotations: res.annotations }))
+    } catch { /* ignore */ }
+  }
+
+  async addAnnotation(input: {
+    file: string
+    line: number
+    endLine?: number
+    anchorText?: string
+    content: string
+    author?: AnnotationAuthor
+    category?: AnnotationCategory
+    targetView?: 'latex' | 'pdf' | 'html'
+    pdfPage?: number
+  }): Promise<LatexAnnotation | null> {
+    try {
+      const res = await latexApi.addAnnotation(this.state.workspace, input)
+      this.setState(s => ({ ...s, annotations: res.annotations }))
+      return res.annotation
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+      return null
+    }
+  }
+
+  async resolveAnnotation(id: string, status: AnnotationStatus = 'resolved'): Promise<void> {
+    try {
+      const res = await latexApi.resolveAnnotation(this.state.workspace, id, status)
+      this.setState(s => ({ ...s, annotations: res.annotations }))
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+    }
+  }
+
+  async deleteAnnotation(id: string): Promise<void> {
+    try {
+      const res = await latexApi.deleteAnnotation(this.state.workspace, id)
+      this.setState(s => ({ ...s, annotations: res.annotations }))
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+    }
+  }
+
+  triggerAttentionHighlight(payload: NavigateHighlightPayload): void {
+    const view = payload.view ?? 'latex'
+    const endLine = Math.max(payload.line, payload.endLine ?? payload.line)
+    // Ensure target pane is visible
+    if (!this.state.visiblePanes[view]) {
+      this.setState(s => ({
+        ...s,
+        visiblePanes: { ...s.visiblePanes, [view]: true },
+      }))
+      this.persistLayout()
+    }
+    this.setState(s => ({
+      ...s,
+      attentionHighlight: {
+        id: payload.id,
+        file: payload.file,
+        line: payload.line,
+        endLine,
+        message: payload.message,
+        view,
+        seq: ++this.seq,
+      },
+    }))
+    if (payload.file) {
+      void this.openFile(payload.file, payload.line, 0)
+      if (view === 'pdf') {
+        void this.synctexForward(payload.file, payload.line, 0)
+      }
+    }
+  }
+
+  dismissAttentionHighlight(): void {
+    if (!this.state.attentionHighlight) return
+    this.setState(s => ({ ...s, attentionHighlight: null }))
+  }
+
+  async openInlineDiff(entry: LatexHistoryEntry): Promise<void> {
+    try {
+      const diff = await latexApi.historyDiff(this.state.workspace, entry.id, 'current')
+      if (!this.state.visiblePanes.latex) {
+        this.setState(s => ({ ...s, visiblePanes: { ...s.visiblePanes, latex: true } }))
+        this.persistLayout()
+      }
+      await this.openFile(entry.file)
+      this.setState(s => ({
+        ...s,
+        inlineDiff: { entry, diff, file: entry.file },
+      }))
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+    }
+  }
+
+  async refreshInlineDiff(): Promise<void> {
+    const active = this.state.inlineDiff
+    if (!active) return
+    try {
+      const diff = await latexApi.historyDiff(this.state.workspace, active.entry.id, 'current')
+      this.setState(s => (s.inlineDiff ? { ...s, inlineDiff: { ...s.inlineDiff, diff } } : s))
+    } catch { /* ignore */ }
+  }
+
+  closeInlineDiff(): void {
+    if (!this.state.inlineDiff) return
+    this.setState(s => ({ ...s, inlineDiff: null }))
+  }
+
   private persistLayout(): void {
     try {
       localStorage.setItem(layoutStorageKey(this.state.workspace), JSON.stringify({
@@ -731,7 +924,7 @@ class WorkspaceClientStore {
       }
       ws.onclose = () => {
         if (this.ws === ws) this.ws = null
-        if (this.listeners.size > 0) {
+        if (this.listeners.size > 0 || this.navigateListeners.size > 0) {
           this.reconnectTimer = setTimeout(() => this.connectWs(), 2500)
         }
       }
@@ -789,6 +982,17 @@ class WorkspaceClientStore {
     }
     if (msg.type === 'config-updated') {
       this.setState(s => ({ ...s, config: msg.config }))
+      return
+    }
+    if (msg.type === 'annotations-updated') {
+      this.setState(s => ({ ...s, annotations: msg.annotations }))
+      return
+    }
+    if (msg.type === 'navigate-highlight') {
+      this.triggerAttentionHighlight(msg.payload)
+      for (const listener of this.navigateListeners) {
+        try { listener(msg.payload) } catch { /* ignore */ }
+      }
     }
   }
 }

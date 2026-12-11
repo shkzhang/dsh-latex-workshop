@@ -10,6 +10,9 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import { API_ROUTES, ROUTE_PREFIX, WS_PATH } from '../shared/routes.js'
 import { exportVsCodeSettings, mergeLatexConfig, redactConfigForClient } from '../shared/config-schema.js'
 import type {
+  AnnotationAuthor,
+  AnnotationCategory,
+  AnnotationStatus,
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
   TranslationEngineName,
@@ -507,6 +510,92 @@ async function handleHttp(
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
     const restored = proj.restoreHistory(body.entryId)
     return sendJson(res, 200, restored)
+  }
+
+  // Bidirectional Review Annotations (Plugin-only, survives small edits & compiles)
+  if (pathname === API_ROUTES.annotations) {
+    if (method === 'GET') {
+      const workspace = url.searchParams.get('workspace')
+      if (!workspace) return sendJson(res, 400, { error: 'workspace is required' })
+      const file = url.searchParams.get('file') ?? undefined
+      const author = (url.searchParams.get('author') as AnnotationAuthor | null) ?? undefined
+      const status = (url.searchParams.get('status') as AnnotationStatus | null) ?? undefined
+      const proj = deps.workspaceManager.getOrCreate(workspace)
+      return sendJson(res, 200, { annotations: proj.listAnnotations({ file, author, status }) })
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<{
+        workspace: string
+        file?: string
+        line: number
+        endLine?: number
+        anchorText?: string
+        targetView?: 'latex' | 'pdf' | 'html'
+        pdfPage?: number
+        author?: AnnotationAuthor
+        content: string
+        category?: AnnotationCategory
+      }>(req)
+      if (!body.workspace || !body.content?.trim()) {
+        return sendJson(res, 400, { error: 'workspace and content are required' })
+      }
+      const proj = deps.workspaceManager.getOrCreate(body.workspace)
+      const created = proj.addAnnotation({
+        file: body.file,
+        line: body.line ?? 1,
+        endLine: body.endLine,
+        anchorText: body.anchorText,
+        targetView: body.targetView ?? 'latex',
+        pdfPage: body.pdfPage,
+        author: body.author ?? 'user',
+        content: body.content,
+        category: body.category ?? 'comment',
+      })
+      return sendJson(res, 200, { annotation: created, annotations: proj.listAnnotations() })
+    }
+  }
+
+  if (pathname === API_ROUTES.annotationResolve && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      id: string
+      status?: AnnotationStatus
+      resolutionNote?: string
+    }>(req)
+    if (!body.workspace || !body.id) return sendJson(res, 400, { error: 'workspace and id are required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const updated = proj.resolveAnnotation(body.id, body.status ?? 'resolved', body.resolutionNote)
+    return sendJson(res, 200, { annotation: updated, annotations: proj.listAnnotations() })
+  }
+
+  if (pathname === API_ROUTES.annotationDelete && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; id: string }>(req)
+    if (!body.workspace || !body.id) return sendJson(res, 400, { error: 'workspace and id are required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    return sendJson(res, 200, { ok: proj.deleteAnnotation(body.id), annotations: proj.listAnnotations() })
+  }
+
+  if (pathname === API_ROUTES.navigate && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      file?: string
+      line: number
+      endLine?: number
+      view?: 'latex' | 'pdf' | 'html'
+      message?: string
+      openTab?: boolean
+    }>(req)
+    if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const payload = proj.navigateHighlight({
+      file: body.file,
+      line: body.line ?? 1,
+      endLine: body.endLine,
+      view: body.view,
+      message: body.message,
+      openTab: body.openTab,
+    })
+    return sendJson(res, 200, { ok: true, payload })
   }
 
   // Toolchain environment health check

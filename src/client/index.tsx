@@ -16,7 +16,14 @@ import {
   buildSessionFileAddress,
   parseDshFileAddress,
 } from '../shared/routes.js'
+import { getWorkspaceStore } from './api.js'
 import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
+import {
+  insertLatexQuoteIntoComposer,
+  registerLatexQuoteSource,
+  type ComposerInputLike,
+  type LatexQuotePayload,
+} from './quote-bridge.js'
 import { SettingsPage, type CredentialsRemoteLike } from './settings/SettingsPage.js'
 import { LATEX_WORKSHOP_CSS } from './styles.js'
 import { LatexToolCard } from './tool-cards/LatexToolCard.js'
@@ -73,10 +80,20 @@ interface SessionsServiceLike {
 
 interface ConversationServiceLike {
   input?: {
-    for?(actx: Context): {
-      setDraft?(text: string): void
-      focus?(): void
-      state?: { getSnapshot(): { draft?: string } }
+    for?(actx: Context): ComposerInputLike
+  }
+}
+
+function activateLatexConversationTab(): void {
+  if (typeof document === 'undefined') return
+  const tabs = document.querySelectorAll<HTMLElement>('[data-conversation-tabs] [role="tab"]')
+  for (const tab of tabs) {
+    const label = (tab.textContent ?? '').trim()
+    if (label === 'LaTeX') {
+      if (tab.getAttribute('aria-selected') !== 'true') {
+        tab.click()
+      }
+      return
     }
   }
 }
@@ -143,22 +160,18 @@ function useSessionAiStatus(sessions?: SessionsServiceLike, sessionId?: string):
 }
 
 function appendQuoteToComposer(
-  quoteText: string,
+  quote: LatexQuotePayload,
   sessions?: SessionsServiceLike,
   conversation?: ConversationServiceLike,
   sessionId?: string,
 ): boolean {
-  const cleaned = quoteText.trim()
+  const cleaned = quote.text.trim()
   if (!cleaned) return false
-  // 1. Official DSH conversation.input facade
+  // 1. Official DSH conversation.input facade (inserts native blue `“` ReferenceChip!)
   try {
     if (sessionId && sessions?.scope && conversation?.input?.for) {
       const facade = conversation.input.for(sessions.scope(sessionId))
-      if (facade?.setDraft) {
-        const prev = facade.state?.getSnapshot?.().draft ?? ''
-        const next = prev.trim() ? `${prev.trimEnd()}\n\n${cleaned}\n` : `${cleaned}\n`
-        facade.setDraft(next)
-        setTimeout(() => { facade.focus?.() }, 40)
+      if (insertLatexQuoteIntoComposer(facade, quote)) {
         return true
       }
     }
@@ -167,18 +180,45 @@ function appendQuoteToComposer(
   }
 
   // 2. Fallback: focus Lexical [data-composer-input] directly after composer opens
+  const fallbackText = `@ ${quote.displayName}${quote.startLine ? `:L${quote.startLine}${quote.endLine && quote.endLine !== quote.startLine ? `-L${quote.endLine}` : ''}` : ''}: ${cleaned}`
   setTimeout(() => {
     const editor = document.querySelector<HTMLElement>('[data-composer-input]')
     if (editor) {
       editor.focus()
       try {
-        document.execCommand('insertText', false, `${cleaned}\n`)
+        document.execCommand('insertText', false, `${fallbackText}\n`)
         return
       } catch { /* ignore */ }
     }
-    void navigator.clipboard?.writeText(cleaned).catch(() => {})
+    void navigator.clipboard?.writeText(fallbackText).catch(() => {})
   }, 60)
   return true
+}
+
+/**
+ * Zero-DOM session listener mounted in `conversation.input.overlay` so AI calls to
+ * `latex_navigate_highlight` can auto-switch from 「对话」 to the `LaTeX` tab even
+ * before the user has manually opened the LaTeX tab in this session.
+ */
+function LatexNavigateBridge(props: {
+  sessionId?: string
+  useSessions?: SessionHookLike
+}) {
+  const cwd = props.useSessions && props.sessionId
+    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    : undefined
+
+  useEffect(() => {
+    if (!cwd) return
+    const store = getWorkspaceStore(cwd)
+    return store.subscribeNavigate(payload => {
+      if (payload.openTab !== false) {
+        activateLatexConversationTab()
+      }
+    })
+  }, [cwd])
+
+  return null
 }
 
 interface TabInfoHookLike {
@@ -319,10 +359,34 @@ export function apply(ctx: Context): void {
     return () => { style.remove() }
   }, 'dsh-latex-workshop: styles')
 
+  // Register DSH native quote ReferenceChip source (`dsh-latex-quote`)
+  ctx.effect(() => registerLatexQuoteSource(ctx, record => {
+    activateLatexConversationTab()
+    if (record.workspace && record.file) {
+      const store = getWorkspaceStore(record.workspace)
+      store.triggerAttentionHighlight({
+        id: `quote-${record.ref}`,
+        workspace: record.workspace,
+        file: record.file,
+        line: record.startLine ?? 1,
+        endLine: record.endLine ?? record.startLine ?? 1,
+        view: record.sourceView,
+        openTab: true,
+      })
+    }
+  }), 'dsh-latex-workshop: quote reference source')
+
   if (!slots) {
     console.warn('[dsh-latex-workshop] slots service not available; skipping UI registrations.')
     return
   }
+
+  // 0. Headless session bridge so AI `latex_navigate_highlight` can auto-open the LaTeX tab
+  ctx.effect(() => slots.inject('conversation.input.overlay', () => slots.register({
+    name: 'conversation.input.overlay',
+    id: 'dsh-latex-navigate-bridge',
+    order: 99,
+  }, LatexNavigateBridge)), 'dsh-latex-workshop: navigate bridge')
 
   // 1. Conversation View Tab (`对话 | 轨迹 | 话题 | 画廊 | LaTeX`)
   ctx.effect(() => slots.inject('conversation.view', () => slots.register({

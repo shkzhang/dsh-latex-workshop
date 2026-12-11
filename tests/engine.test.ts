@@ -5,6 +5,9 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/shared/defaults.js'
 import { exportVsCodeSettings, importVsCodeSettings, mergeLatexConfig, redactConfigForClient } from '../src/shared/config-schema.js'
 import { computeLineDiff, LatexHistoryStore } from '../src/engine/history.js'
+import { LatexAnnotationStore } from '../src/engine/annotations.js'
+import { formatQuoteLabel, formatQuoteModelText } from '../src/client/quote-bridge.js'
+import { reconstructWithRevertedHunk } from '../src/client/workbench/InlineSourceDiffView.js'
 import { buildSessionFileAddress, parseDshFileAddress, resolveFileFromAddress } from '../src/shared/routes.js'
 import { sanitizePandocLatex } from '../src/engine/compile/pandoc.js'
 import { expandPlaceholders, parseMagicComments, resolveRecipeTools } from '../src/engine/compile/recipe.js'
@@ -307,5 +310,87 @@ describe('Multi-file workspace, outline & real TeX Live + Pandoc build', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('persists plugin-only review annotations and relocates line anchors after small edits', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-note-test-'))
+    const fakeHome = path.join(tmp, 'dsh-home')
+    const ws = path.join(tmp, 'paper')
+    fs.mkdirSync(ws, { recursive: true })
+    const file = path.join(ws, 'main.tex')
+    const initial = [
+      '\\section{Intro}',
+      'First sentence.',
+      'Target claim to verify.',
+      'Concluding remark.',
+    ].join('\n')
+    fs.writeFileSync(file, initial, 'utf-8')
+    try {
+      const store = new LatexAnnotationStore(ws, fakeHome)
+      const note = store.add({
+        file,
+        line: 3,
+        endLine: 3,
+        content: '请核对该结论的实验数据',
+        author: 'user',
+      })
+      expect(note.line).toBe(3)
+      expect(note.anchorText).toBe('Target claim to verify.')
+
+      // Insert 2 new lines above line 3 and relocate
+      const shifted = [
+        '\\section{Intro}',
+        'Added line A.',
+        'Added line B.',
+        'First sentence.',
+        'Target claim to verify.',
+        'Concluding remark.',
+      ].join('\n')
+      fs.writeFileSync(file, shifted, 'utf-8')
+      const moved = store.relocateForFile(file, shifted)
+      expect(moved).toBe(true)
+      const reloaded = new LatexAnnotationStore(ws, fakeHome)
+      const list = reloaded.list({ file, status: 'open' })
+      expect(list).toHaveLength(1)
+      expect(list[0]!.line).toBe(5)
+      expect(list[0]!.endLine).toBe(5)
+
+      reloaded.resolve(note.id, 'resolved')
+      expect(reloaded.list({ status: 'open' })).toHaveLength(0)
+      expect(reloaded.list({ status: 'resolved' })).toHaveLength(1)
+      expect(reloaded.delete(note.id)).toBe(true)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('formats DSH native quote chip labels & model tags and reverts a single diff hunk cleanly', () => {
+    const label = formatQuoteLabel({
+      sourceView: 'latex',
+      displayName: 'main.tex',
+      startLine: 11,
+      endLine: 13,
+      text: 'A shared query scorer uses a requirement embedding.',
+    })
+    expect(label).toMatch(/^@ main\.tex:L11-L13: A shared query scorer/)
+
+    const modelText = formatQuoteModelText({
+      sourceView: 'latex',
+      file: '/paper/main.tex',
+      displayName: 'main.tex',
+      startLine: 11,
+      endLine: 13,
+      text: 'body text',
+    })
+    expect(modelText).toContain('<latex-quote source="latex" file="/paper/main.tex" lines="11-13">')
+
+    // Per-hunk revert restores only hunk #0 while keeping hunk #1
+    const reverted = reconstructWithRevertedHunk([
+      { kind: 'equal', lines: [{ type: 'equal', text: 'line1' }] },
+      { kind: 'hunk', hunkIndex: 0, lines: [], oldLines: ['oldA'], newLines: ['newA'], added: 1, removed: 1, startLine: 2 },
+      { kind: 'equal', lines: [{ type: 'equal', text: 'line3' }] },
+      { kind: 'hunk', hunkIndex: 1, lines: [], oldLines: ['oldB'], newLines: ['newB'], added: 1, removed: 1, startLine: 4 },
+    ], 0)
+    expect(reverted).toBe('line1\noldA\nline3\nnewB')
   })
 })

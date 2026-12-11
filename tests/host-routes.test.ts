@@ -208,4 +208,59 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     const restored = (await restoreRes.json()) as { content: string }
     expect(restored.content).toContain('Hello')
   })
+
+  it('serves annotations CRUD, navigate-highlight, and PDF auto-fit bridge hooks', async () => {
+    const mainTex = path.join(tmpWs, 'main.tex')
+    const addRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/annotations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: tmpWs,
+        file: mainTex,
+        line: 2,
+        endLine: 3,
+        content: 'Check formula alignment',
+        author: 'ai',
+      }),
+    })
+    expect(addRes.status).toBe(200)
+    const { annotation } = (await addRes.json()) as { annotation: { id: string; status: string } }
+    expect(annotation.status).toBe('open')
+
+    const listRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/annotations?workspace=${encodeURIComponent(tmpWs)}&status=open`)
+    expect(listRes.status).toBe(200)
+    const listed = (await listRes.json()) as { annotations: Array<{ id: string }> }
+    expect(listed.annotations.some(a => a.id === annotation.id)).toBe(true)
+
+    const resolveRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/annotations/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, id: annotation.id, status: 'resolved' }),
+    })
+    expect(resolveRes.status).toBe(200)
+
+    const delRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/annotations/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, id: annotation.id }),
+    })
+    expect(delRes.status).toBe(200)
+
+    const navRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/navigate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, file: mainTex, line: 2, endLine: 3, message: 'Look here' }),
+    })
+    expect(navRes.status).toBe(200)
+    const navData = (await navRes.json()) as { ok: boolean; payload: { line: number; endLine: number } }
+    expect(navData.ok).toBe(true)
+    expect(navData.payload.line).toBe(2)
+
+    const bridgeRes = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/out/viewer/latexworkshop.js`)
+    const bridge = await bridgeRes.text()
+    expect(bridge).toContain("params.get('fit') || 'page-fit'")
+    expect(bridge).toContain('ResizeObserver')
+    expect(bridge).toContain('dsh-lw-pdf-fit')
+    expect(bridge).toContain('dsh-lw-annotate')
+  })
 })

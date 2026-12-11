@@ -273,12 +273,46 @@ let currentPdfUrl = params.get('pdfUrl') || params.get('file') || '';
 let currentTheme = params.get('theme') || 'normal';
 let translationMode = params.get('translate') === '1';
 let synctexKeybinding = params.get('synctex') || 'ctrl-click';
+let currentFitMode = params.get('fit') || 'page-fit';
+let settingScaleProgrammatically = false;
 const workspace = params.get('workspace') || '';
 const pdfFilePath = params.get('pdfPath') || '';
 
 if (window.PDFViewerApplicationOptions) {
   window.PDFViewerApplicationOptions.set('defaultUrl', '');
   window.PDFViewerApplicationOptions.set('workerSrc', './build/pdf.worker.mjs');
+}
+
+function applyFitAndPaint(app, mode, forceRender) {
+  if (!app || !app.pdfViewer) return false;
+  const container = document.getElementById('viewerContainer');
+  if (!container || container.clientWidth < 20 || container.clientHeight < 20) return false;
+  if (mode === 'page-fit' || mode === 'page-width') {
+    settingScaleProgrammatically = true;
+    try {
+      app.pdfViewer.currentScaleValue = mode;
+    } catch { /* ignore */ }
+    setTimeout(() => { settingScaleProgrammatically = false; }, 140);
+  }
+  try { app.pdfViewer.update(); } catch { /* ignore */ }
+  if (forceRender && typeof app.forceRendering === 'function') {
+    try { app.forceRendering(); } catch { /* ignore */ }
+  }
+  return true;
+}
+
+function scheduleInitialPaint(app) {
+  const kick = (attempt) => {
+    const ok = applyFitAndPaint(app, currentFitMode, true);
+    const container = document.getElementById('viewerContainer');
+    if (container && ok) {
+      container.dispatchEvent(new Event('scroll'));
+    }
+    if (attempt < 5) {
+      setTimeout(() => kick(attempt + 1), attempt === 0 ? 40 : 120);
+    }
+  };
+  requestAnimationFrame(() => kick(0));
 }
 
 async function openPdfSource(app, url) {
@@ -386,64 +420,103 @@ function injectOverlayStyles() {
     ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; border: none; }
     ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
     ::-webkit-scrollbar-corner { background: transparent; }
-    #dsh-pdf-quote-btn {
+    #dsh-pdf-action-bar {
       position: fixed;
       z-index: 10000;
       display: none;
       align-items: center;
-      gap: 5px;
-      height: 28px;
-      padding: 0 11px;
+      gap: 2px;
+      height: 30px;
+      padding: 2px;
       border: 0.5px solid rgba(148, 163, 184, 0.35);
       border-radius: 999px;
-      background: rgba(24, 24, 27, 0.92);
+      background: rgba(24, 24, 27, 0.94);
       color: #f4f4f5;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
       backdrop-filter: blur(10px);
     }
-    #dsh-pdf-quote-btn:hover { background: #4c6ef5; border-color: #4c6ef5; color: #fff; }
+    #dsh-pdf-action-bar button {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 999px;
+      background: transparent;
+      color: #f4f4f5;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    #dsh-pdf-action-bar button:hover { background: #4c6ef5; color: #fff; }
+    #dsh-pdf-action-bar .sep { width: 1px; height: 14px; background: rgba(148, 163, 184, 0.28); }
   \`;
   document.head.appendChild(style);
   const card = document.createElement('div');
   card.id = 'dsh-pdf-translate-card';
   document.body.appendChild(card);
+  const actionBar = document.createElement('div');
+  actionBar.id = 'dsh-pdf-action-bar';
   const quoteBtn = document.createElement('button');
-  quoteBtn.id = 'dsh-pdf-quote-btn';
   quoteBtn.type = 'button';
-  quoteBtn.textContent = '💬 引用到对话';
-  document.body.appendChild(quoteBtn);
-  let lastQuote = { text: '', page: 0 };
-  const hideQuote = () => { quoteBtn.style.display = 'none'; };
+  quoteBtn.textContent = '引用到对话';
+  const sep = document.createElement('span');
+  sep.className = 'sep';
+  const noteBtn = document.createElement('button');
+  noteBtn.type = 'button';
+  noteBtn.textContent = '添加备注';
+  actionBar.append(quoteBtn, sep, noteBtn);
+  document.body.appendChild(actionBar);
+  let lastQuote = { text: '', page: 0, x: 0, y: 0 };
+  const hideActions = () => { actionBar.style.display = 'none'; };
   document.addEventListener('mouseup', () => {
     setTimeout(() => {
       const sel = window.getSelection ? window.getSelection() : null;
       const text = sel ? sel.toString().trim() : '';
-      if (!sel || sel.rangeCount === 0 || text.length < 2) { hideQuote(); return; }
+      if (!sel || sel.rangeCount === 0 || text.length < 2) { hideActions(); return; }
       const range = sel.getRangeAt(0);
       const rect = range.getBoundingClientRect();
-      if (!rect || (rect.width === 0 && rect.height === 0)) { hideQuote(); return; }
+      if (!rect || (rect.width === 0 && rect.height === 0)) { hideActions(); return; }
       const node = sel.anchorNode && sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
       const pageEl = node && node.closest ? node.closest('.page') : null;
       const page = pageEl ? parseInt(pageEl.getAttribute('data-page-number') || '0', 10) : 0;
-      lastQuote = { text, page };
-      quoteBtn.style.left = Math.max(8, Math.min(window.innerWidth - 124, rect.left + rect.width / 2 - 54)) + 'px';
-      quoteBtn.style.top = Math.max(8, rect.top - 36) + 'px';
-      quoteBtn.style.display = 'inline-flex';
+      let pdfX = 0, pdfY = 0;
+      if (pageEl && page) {
+        const app = window.PDFViewerApplication;
+        const pageView = app && app.pdfViewer && app.pdfViewer.getPageView(page - 1);
+        if (pageView && pageView.viewport) {
+          const pRect = pageEl.getBoundingClientRect();
+          const pt = pageView.viewport.convertToPdfPoint(rect.left + rect.width / 2 - pRect.left, rect.top + rect.height / 2 - pRect.top);
+          const ph = pageView.viewport.viewBox[3] - pageView.viewport.viewBox[1];
+          pdfX = pt[0];
+          pdfY = ph - pt[1];
+        }
+      }
+      lastQuote = { text, page, x: pdfX, y: pdfY };
+      actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 190, rect.left + rect.width / 2 - 86)) + 'px';
+      actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
+      actionBar.style.display = 'inline-flex';
     }, 10);
   });
   document.addEventListener('mousedown', ev => {
-    if (ev.target !== quoteBtn) hideQuote();
+    if (!actionBar.contains(ev.target)) hideActions();
   });
   quoteBtn.addEventListener('mousedown', ev => {
     ev.preventDefault();
     if (lastQuote.text) {
       window.parent.postMessage({ type: 'dsh-lw-quote', source: 'pdf', text: lastQuote.text, page: lastQuote.page }, '*');
     }
-    hideQuote();
+    hideActions();
+  });
+  noteBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    if (lastQuote.text) {
+      window.parent.postMessage({ type: 'dsh-lw-annotate', source: 'pdf', text: lastQuote.text, page: lastQuote.page, x: lastQuote.x, y: lastQuote.y }, '*');
+    }
+    hideActions();
   });
 }
 
@@ -551,15 +624,25 @@ async function reloadPdfPreserveScroll(newUrl) {
   const container = document.getElementById('viewerContainer');
   const prevTop = container ? container.scrollTop : 0;
   const prevLeft = container ? container.scrollLeft : 0;
-  const prevScale = app.pdfViewer ? app.pdfViewer.currentScaleValue : 'page-width';
+  const prevScale = (currentFitMode === 'page-fit' || currentFitMode === 'page-width')
+    ? currentFitMode
+    : (app.pdfViewer ? app.pdfViewer.currentScaleValue : 'page-fit');
   currentPdfUrl = newUrl || currentPdfUrl;
   const restore = () => {
-    if (app.pdfViewer && prevScale) app.pdfViewer.currentScaleValue = prevScale;
+    if (app.pdfViewer && prevScale) {
+      settingScaleProgrammatically = true;
+      try { app.pdfViewer.currentScaleValue = prevScale; } catch { /* ignore */ }
+      setTimeout(() => { settingScaleProgrammatically = false; }, 140);
+    }
     if (container) {
       container.scrollTop = prevTop;
       container.scrollLeft = prevLeft;
     }
     applyTheme(currentTheme);
+    try { app.pdfViewer.update(); } catch { /* ignore */ }
+    if (typeof app.forceRendering === 'function') {
+      try { app.forceRendering(); } catch { /* ignore */ }
+    }
   };
   app.eventBus.on('pagesinit', restore, { once: true });
   await openPdfSource(app, currentPdfUrl);
@@ -573,8 +656,35 @@ function bootViewerBridge() {
     clearInterval(waitApp);
     app.initializedPromise.then(() => {
       applyTheme(currentTheme);
+      app.eventBus.on('pagesinit', () => {
+        applyTheme(currentTheme);
+        scheduleInitialPaint(app);
+      });
+      app.eventBus.on('scalechanging', ev => {
+        if (settingScaleProgrammatically) return;
+        const preset = ev && ev.presetValue;
+        const nextMode = (preset === 'page-fit' || preset === 'page-width') ? preset : 'manual';
+        if (nextMode !== currentFitMode) {
+          currentFitMode = nextMode;
+          window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: currentFitMode }, '*');
+        }
+      });
+      const container = document.getElementById('viewerContainer');
+      if (container && typeof ResizeObserver !== 'undefined') {
+        let resizeRaf = 0;
+        const ro = new ResizeObserver(() => {
+          if (resizeRaf) cancelAnimationFrame(resizeRaf);
+          resizeRaf = requestAnimationFrame(() => {
+            resizeRaf = 0;
+            applyFitAndPaint(app, currentFitMode, true);
+          });
+        });
+        ro.observe(container);
+      }
       if (currentPdfUrl) {
-        void openPdfSource(app, currentPdfUrl).catch(err => {
+        void openPdfSource(app, currentPdfUrl).then(() => {
+          scheduleInitialPaint(app);
+        }).catch(err => {
           console.error('[dsh-latex-workshop] Failed to open PDF:', err);
         });
       }
@@ -625,6 +735,11 @@ window.addEventListener('message', ev => {
     }
   } else if (msg.type === 'dsh-lw-synctex-forward') {
     handleSyncHighlight(msg);
+  } else if (msg.type === 'dsh-lw-pdf-fit') {
+    const mode = msg.mode === 'page-width' ? 'page-width' : 'page-fit';
+    currentFitMode = mode;
+    applyFitAndPaint(window.PDFViewerApplication, mode, true);
+    window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: currentFitMode }, '*');
   }
 });
 `
@@ -698,26 +813,39 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
   ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; border: none; }
   ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
   ::-webkit-scrollbar-corner { background: transparent; }
-  #dsh-html-quote-btn {
+  #dsh-html-action-bar {
     position: fixed;
     z-index: 10000;
     display: none;
     align-items: center;
-    gap: 5px;
-    height: 28px;
-    padding: 0 11px;
+    gap: 2px;
+    height: 30px;
+    padding: 2px;
     border: 0.5px solid rgba(148, 163, 184, 0.35);
     border-radius: 999px;
-    background: rgba(24, 24, 27, 0.92);
+    background: rgba(24, 24, 27, 0.94);
     color: #f4f4f5;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
     backdrop-filter: blur(10px);
   }
-  #dsh-html-quote-btn:hover { background: #4c6ef5; border-color: #4c6ef5; color: #fff; }
+  #dsh-html-action-bar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: #f4f4f5;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #dsh-html-action-bar button:hover { background: #4c6ef5; color: #fff; }
+  #dsh-html-action-bar .sep { width: 1px; height: 14px; background: rgba(148, 163, 184, 0.28); }
 </style>
 <script>
 (function() {
@@ -783,13 +911,20 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
   window.addEventListener('DOMContentLoaded', () => {
     applyTheme(${JSON.stringify(theme)});
     if (translationActive) void runTranslation();
+    const actionBar = document.createElement('div');
+    actionBar.id = 'dsh-html-action-bar';
     const quoteBtn = document.createElement('button');
-    quoteBtn.id = 'dsh-html-quote-btn';
     quoteBtn.type = 'button';
-    quoteBtn.textContent = '💬 引用到对话';
-    document.body.appendChild(quoteBtn);
+    quoteBtn.textContent = '引用到对话';
+    const sep = document.createElement('span');
+    sep.className = 'sep';
+    const noteBtn = document.createElement('button');
+    noteBtn.type = 'button';
+    noteBtn.textContent = '添加备注';
+    actionBar.append(quoteBtn, sep, noteBtn);
+    document.body.appendChild(actionBar);
     let lastQuote = { text: '', heading: '' };
-    const hideQuote = () => { quoteBtn.style.display = 'none'; };
+    const hideActions = () => { actionBar.style.display = 'none'; };
     const nearestHeading = (node) => {
       let el = node && node.nodeType === 1 ? node : node?.parentElement;
       while (el && el !== document.body) {
@@ -806,24 +941,31 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
       setTimeout(() => {
         const sel = window.getSelection ? window.getSelection() : null;
         const text = sel ? sel.toString().trim() : '';
-        if (!sel || sel.rangeCount === 0 || text.length < 2) { hideQuote(); return; }
+        if (!sel || sel.rangeCount === 0 || text.length < 2) { hideActions(); return; }
         const rect = sel.getRangeAt(0).getBoundingClientRect();
-        if (!rect || (rect.width === 0 && rect.height === 0)) { hideQuote(); return; }
+        if (!rect || (rect.width === 0 && rect.height === 0)) { hideActions(); return; }
         lastQuote = { text, heading: nearestHeading(sel.anchorNode) };
-        quoteBtn.style.left = Math.max(8, Math.min(window.innerWidth - 124, rect.left + rect.width / 2 - 54)) + 'px';
-        quoteBtn.style.top = Math.max(8, rect.top - 36) + 'px';
-        quoteBtn.style.display = 'inline-flex';
+        actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 190, rect.left + rect.width / 2 - 86)) + 'px';
+        actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
+        actionBar.style.display = 'inline-flex';
       }, 10);
     });
     document.addEventListener('mousedown', ev => {
-      if (ev.target !== quoteBtn) hideQuote();
+      if (!actionBar.contains(ev.target)) hideActions();
     });
     quoteBtn.addEventListener('mousedown', ev => {
       ev.preventDefault();
       if (lastQuote.text) {
         window.parent.postMessage({ type: 'dsh-lw-quote', source: 'html', text: lastQuote.text, heading: lastQuote.heading }, '*');
       }
-      hideQuote();
+      hideActions();
+    });
+    noteBtn.addEventListener('mousedown', ev => {
+      ev.preventDefault();
+      if (lastQuote.text) {
+        window.parent.postMessage({ type: 'dsh-lw-annotate', source: 'html', text: lastQuote.text, heading: lastQuote.heading }, '*');
+      }
+      hideActions();
     });
     document.body.addEventListener('click', ev => {
       const heading = ev.target && ev.target.closest ? ev.target.closest('h1, h2, h3, h4') : null;

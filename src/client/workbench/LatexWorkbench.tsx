@@ -11,40 +11,46 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import {
   AlertCircle,
   BookOpen,
+  Bot,
   Calculator,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Crosshair,
-  FileCode2,
-  FileText,
-  Folder,
-  FolderOpen,
   History,
   Languages,
   Loader2,
   Lock,
   Maximize2,
   MessageSquare,
+  MessageSquarePlus,
+  MessageSquareQuote,
   Moon,
   PanelLeft,
   Play,
+  RotateCcw,
   Save,
   Sparkles,
   Square,
+  StickyNote,
   Sun,
   Trash2,
   Unlock,
+  User,
   Wand2,
   X,
 } from 'lucide-react'
-import type { OutlineNode, PreviewTheme, ProjectFileEntry } from '../../shared/types.js'
-import { getWorkspaceStore, type PaneKey } from '../api.js'
+import type { LatexAnnotation, OutlineNode, PreviewTheme, ProjectFileEntry } from '../../shared/types.js'
+import { getWorkspaceStore, latexApi, type PaneKey } from '../api.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
-import { HtmlPreviewPane } from '../preview/HtmlPreviewPane.js'
-import { PdfPreviewPane } from '../preview/PdfPreviewPane.js'
+import { HtmlPreviewPane, type HtmlAnnotateRequest } from '../preview/HtmlPreviewPane.js'
+import { PdfPreviewPane, type PdfAnnotateRequest } from '../preview/PdfPreviewPane.js'
+import type { LatexQuotePayload } from '../quote-bridge.js'
+import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
 import { HistoryDiffModal } from './HistoryDiffModal.js'
+import { InlineSourceDiffView } from './InlineSourceDiffView.js'
 
 export interface AiWorkStatus {
   running: boolean
@@ -60,12 +66,12 @@ export interface LatexWorkbenchProps {
   lang: PluginLang
   initialFile?: string
   aiStatus?: AiWorkStatus
-  onQuoteToComposer?: (quoteText: string) => boolean
+  onQuoteToComposer?: (quote: LatexQuotePayload) => boolean
   onOpenExternalFile?: (filePath: string, line?: number) => void
   onOpenFullTab?: () => void
 }
 
-type RailTab = 'files' | 'outline' | 'recipes' | 'snippets' | 'problems'
+type RailTab = 'files' | 'outline' | 'notes' | 'recipes' | 'snippets' | 'problems'
 type DrawerTab = 'log' | 'diagnostics' | 'tools'
 
 interface DirTreeNode {
@@ -154,11 +160,38 @@ export function LatexWorkbench({
   const [selectedRecipe, setSelectedRecipe] = useState<string>('')
   const [buildMenuOpen, setBuildMenuOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [noteFilter, setNoteFilter] = useState<'open' | 'resolved' | 'all'>('open')
+  const [noteDraft, setNoteDraft] = useState<{
+    file: string
+    startLine: number
+    endLine: number
+    anchorText: string
+    sourceView: 'latex' | 'pdf' | 'html'
+    page?: number
+    body: string
+  } | null>(null)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
   const [resizingIdx, setResizingIdx] = useState<number | null>(null)
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const panesRef = useRef<HTMLDivElement | null>(null)
   const buildMenuRef = useRef<HTMLDivElement | null>(null)
+
+  // Collapse the ~34px empty row 2 left by lifted view tabs on macOS while LaTeX tab is active
+  useEffect(() => {
+    if (surface !== 'tab') return
+    const rootEl = rootRef.current
+    if (!rootEl) return
+    const scope = rootEl.closest('[data-phase]') ?? document
+    const headerEl = scope.querySelector<HTMLElement>('[data-dsh-claude-part~="conversation-header"]')
+      ?? scope.querySelector<HTMLElement>('[data-dsh-view-tabs-row]')?.parentElement
+      ?? null
+    if (!headerEl) return
+    headerEl.setAttribute('data-dsh-latex-tight-header', '1')
+    return () => {
+      headerEl.removeAttribute('data-dsh-latex-tight-header')
+    }
+  }, [surface])
 
   const store = workspace ? getWorkspaceStore(workspace) : null
   const state = useSyncExternalStore(
@@ -196,16 +229,16 @@ export function LatexWorkbench({
     }
   }, [store, surface, onOpenExternalFile, state?.config])
 
-  const handleQuote = useCallback((quoteText: string) => {
+  const handleQuote = useCallback((quote: LatexQuotePayload) => {
     if (!store) return
     if (surface === 'tab') {
       store.setComposerVisible(true)
     }
     if (onQuoteToComposer) {
-      onQuoteToComposer(quoteText)
-      store.showToast(isZh ? '已引用到对话输入框' : 'Quoted into chat composer', 1800)
+      onQuoteToComposer(quote)
+      store.showToast(isZh ? '已作为引用胶囊插入输入框' : 'Inserted quote chip into composer', 1800)
     } else {
-      void navigator.clipboard?.writeText(quoteText).catch(() => {})
+      void navigator.clipboard?.writeText(quote.text).catch(() => {})
       store.showToast(isZh ? '已复制引用内容' : 'Copied quote', 1800)
     }
   }, [store, surface, onQuoteToComposer, isZh])
@@ -260,6 +293,7 @@ export function LatexWorkbench({
   if (!workspace || !store || !state) {
     return (
       <div
+        ref={rootRef}
         className="dsh-lw-root"
         data-conversation-composer-overlay={surface === 'tab' ? '' : undefined}
         data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}
@@ -319,52 +353,182 @@ export function LatexWorkbench({
     setExpandedDirs(prev => ({ ...prev, [dirPath]: !prev[dirPath] }))
   }
 
-  const formatEditorQuote = (payload: { text: string; startLine: number; endLine: number }): string => {
-    const rel = activeFile && workspace && activeFile.startsWith(workspace)
-      ? activeFile.slice(workspace.length).replace(/^\/+/, '')
-      : (activeFile?.split('/').pop() ?? 'main.tex')
-    const rangeTag = payload.startLine === payload.endLine
-      ? `L${payload.startLine}`
-      : `L${payload.startLine}-L${payload.endLine}`
-    return `引用 \`${rel}\` (${rangeTag})：\n\`\`\`latex\n${payload.text}\n\`\`\``
+  const buildEditorQuotePayload = (payload: { text: string; startLine: number; endLine: number }): LatexQuotePayload => {
+    const fileName = activeFile?.split('/').pop() ?? 'main.tex'
+    return {
+      sourceView: 'latex',
+      workspace,
+      file: activeFile ?? undefined,
+      displayName: fileName,
+      startLine: payload.startLine,
+      endLine: payload.endLine,
+      text: payload.text,
+    }
   }
 
-  const renderLatexPane = () => (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0 }}>
-      {activeFile && activeBuf?.externalChanged ? (
-        <div className="dsh-lw-conflict-banner">
-          <span>{tText(lang, 'externalChangedBanner')}</span>
-          <div className="dsh-lw-toolbar-group">
-            <button type="button" className="dsh-lw-btn primary" onClick={() => { void store.reloadFileFromDisk(activeFile) }}>
-              {tText(lang, 'reloadFromDisk')}
-            </button>
-            <button type="button" className="dsh-lw-btn subtle" onClick={() => store.dismissExternalChange(activeFile)}>
-              {tText(lang, 'keepMine')}
-            </button>
-          </div>
-        </div>
-      ) : null}
+  const openNoteFromEditor = (payload: { startLine: number; endLine: number; anchorText: string }): void => {
+    const targetFile = activeFile ?? snap?.rootFile
+    if (!targetFile) return
+    setNoteDraft({
+      file: targetFile,
+      startLine: payload.startLine,
+      endLine: payload.endLine,
+      anchorText: payload.anchorText,
+      sourceView: 'latex',
+      body: '',
+    })
+  }
 
-      {activeFile && activeBuf ? (
-        <LatexCodeEditor
-          filePath={activeFile}
-          content={activeBuf.content}
-          fontSize={state.config['dsh.editor.fontSize']}
-          wordWrap={state.config['dsh.editor.wordWrap']}
-          diagnostics={activeDiags}
-          completions={state.completions}
-          jumpTo={state.jumpTarget?.file === activeFile ? state.jumpTarget : null}
-          insertSnippet={insertSnippet}
-          onChange={next => store.updateBufferContent(activeFile, next)}
-          onSave={() => { void store.saveFile(activeFile, true) }}
-          onSyncForward={(line, col) => { void store.synctexForward(activeFile, line, col) }}
-          onQuoteSelection={payload => handleQuote(formatEditorQuote(payload))}
+  const openNoteFromPdf = (req: PdfAnnotateRequest): void => {
+    const fallbackFile = activeFile ?? snap?.rootFile ?? ''
+    if (req.page && req.x !== undefined && req.y !== undefined && snap?.build.pdfPath) {
+      void latexApi.synctexBackward(workspace, req.page, req.x, req.y, snap.build.pdfPath)
+        .then(res => {
+          setNoteDraft({
+            file: res.file || fallbackFile,
+            startLine: res.line || 1,
+            endLine: res.line || 1,
+            anchorText: req.text,
+            sourceView: 'pdf',
+            page: req.page,
+            body: '',
+          })
+        })
+        .catch(() => {
+          if (!fallbackFile) return
+          setNoteDraft({
+            file: fallbackFile,
+            startLine: 1,
+            endLine: 1,
+            anchorText: req.text,
+            sourceView: 'pdf',
+            page: req.page,
+            body: '',
+          })
+        })
+      return
+    }
+    if (!fallbackFile) return
+    setNoteDraft({
+      file: fallbackFile,
+      startLine: 1,
+      endLine: 1,
+      anchorText: req.text,
+      sourceView: 'pdf',
+      page: req.page,
+      body: '',
+    })
+  }
+
+  const openNoteFromHtml = (req: HtmlAnnotateRequest): void => {
+    const targetFile = req.matchedFile ?? activeFile ?? snap?.rootFile
+    if (!targetFile) return
+    setNoteDraft({
+      file: targetFile,
+      startLine: req.matchedLine ?? 1,
+      endLine: req.matchedLine ?? 1,
+      anchorText: req.text,
+      sourceView: 'html',
+      body: '',
+    })
+  }
+
+  const submitNoteDraft = async (): Promise<void> => {
+    if (!noteDraft || !noteDraft.body.trim()) return
+    const created = await store.addAnnotation({
+      file: noteDraft.file,
+      line: noteDraft.startLine,
+      endLine: noteDraft.endLine,
+      anchorText: noteDraft.anchorText,
+      content: noteDraft.body.trim(),
+      author: 'user',
+      category: 'comment',
+      targetView: noteDraft.sourceView,
+      pdfPage: noteDraft.page,
+    })
+    if (created) {
+      setNoteDraft(null)
+      setRailOpen(true)
+      setRailTab('notes')
+      store.showToast(isZh ? '已添加备注（仅存插件，不影响 PDF）' : 'Annotation added (plugin-only)', 2200)
+    }
+  }
+
+  const openAnnotationsCount = state.annotations.filter(a => a.status === 'open').length
+  const filteredAnnotations = state.annotations.filter(a => noteFilter === 'all' ? true : a.status === noteFilter)
+  const activeFileAnnotations = activeFile ? state.annotations.filter(a => a.file === activeFile) : []
+
+  const jumpToAnnotation = (ann: LatexAnnotation): void => {
+    store.triggerAttentionHighlight({
+      id: `note-${ann.id}`,
+      workspace,
+      file: ann.file,
+      line: ann.line,
+      endLine: ann.endLine,
+      message: `${ann.author === 'ai' ? 'AI' : (isZh ? '我的备注' : 'Note')}: ${ann.content}`,
+      view: 'latex',
+      openTab: true,
+    })
+  }
+
+  const renderLatexPane = () => {
+    if (state.inlineDiff && activeFile && state.inlineDiff.file === activeFile) {
+      return (
+        <InlineSourceDiffView
+          entry={state.inlineDiff.entry}
+          diff={state.inlineDiff.diff}
+          lang={lang}
+          onApplyContent={async nextContent => {
+            store.updateBufferContent(activeFile, nextContent)
+            await store.saveFile(activeFile, false)
+            await store.refreshInlineDiff()
+          }}
+          onClose={() => store.closeInlineDiff()}
         />
-      ) : (
-        <div className="dsh-lw-empty">{tText(lang, 'noRootFile')}</div>
-      )}
-    </div>
-  )
+      )
+    }
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, minWidth: 0 }}>
+        {activeFile && activeBuf?.externalChanged ? (
+          <div className="dsh-lw-conflict-banner">
+            <span>{tText(lang, 'externalChangedBanner')}</span>
+            <div className="dsh-lw-toolbar-group">
+              <button type="button" className="dsh-lw-btn primary" onClick={() => { void store.reloadFileFromDisk(activeFile) }}>
+                {tText(lang, 'reloadFromDisk')}
+              </button>
+              <button type="button" className="dsh-lw-btn subtle" onClick={() => store.dismissExternalChange(activeFile)}>
+                {tText(lang, 'keepMine')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {activeFile && activeBuf ? (
+          <LatexCodeEditor
+            filePath={activeFile}
+            content={activeBuf.content}
+            fontSize={state.config['dsh.editor.fontSize']}
+            wordWrap={state.config['dsh.editor.wordWrap']}
+            diagnostics={activeDiags}
+            completions={state.completions}
+            jumpTo={state.jumpTarget?.file === activeFile ? state.jumpTarget : null}
+            insertSnippet={insertSnippet}
+            attentionHighlight={state.attentionHighlight?.file === activeFile ? state.attentionHighlight : null}
+            annotations={activeFileAnnotations}
+            onDismissAttention={() => store.dismissAttentionHighlight()}
+            onChange={next => store.updateBufferContent(activeFile, next)}
+            onSave={() => { void store.saveFile(activeFile, true) }}
+            onSyncForward={(line, col) => { void store.synctexForward(activeFile, line, col) }}
+            onQuoteSelection={payload => handleQuote(buildEditorQuotePayload(payload))}
+            onAddAnnotation={openNoteFromEditor}
+          />
+        ) : (
+          <div className="dsh-lw-empty">{tText(lang, 'noRootFile')}</div>
+        )}
+      </div>
+    )
+  }
 
   const compileBtnClass = isBuilding
     ? 'dsh-lw-compile-main building'
@@ -380,6 +544,7 @@ export function LatexWorkbench({
 
   return (
     <div
+      ref={rootRef}
       className="dsh-lw-root"
       data-conversation-composer-overlay={surface === 'tab' ? '' : undefined}
       data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}
@@ -409,7 +574,7 @@ export function LatexWorkbench({
                 onClick={() => { void store.openFile(fp) }}
                 title={fp}
               >
-                <FileText size={12} style={{ opacity: 0.65, flexShrink: 0 }} />
+                <DshFileTypeIcon path={fp} size={13} />
                 <span>{name}{buf?.dirty ? ' •' : ''}</span>
                 {isRoot ? <span className="dsh-lw-root-dot" title="Root .tex" /> : null}
                 {state.openFiles.length > 1 ? (
@@ -608,9 +773,49 @@ export function LatexWorkbench({
         <div className="dsh-lw-toolbar-group">
           <button
             type="button"
-            className={`dsh-lw-btn icon-only ${historyOpen ? 'active' : ''}`}
+            className={`dsh-lw-btn icon-only ${railOpen && railTab === 'notes' ? 'active' : ''}`}
+            style={{ position: 'relative' }}
+            onClick={() => {
+              if (railOpen && railTab === 'notes') {
+                setRailOpen(false)
+              } else {
+                setRailOpen(true)
+                setRailTab('notes')
+              }
+            }}
+            title={isZh ? `论文双向备注（待处理 ${openAnnotationsCount} 条，不随 PDF 导出）` : `Review Annotations (${openAnnotationsCount} open)`}
+          >
+            <StickyNote size={14} />
+            {openAnnotationsCount > 0 ? (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: 2,
+                  right: 2,
+                  minWidth: 13,
+                  height: 13,
+                  padding: '0 3px',
+                  borderRadius: 999,
+                  background: 'var(--lw-accent)',
+                  color: '#fff',
+                  fontSize: 9,
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  lineHeight: 1,
+                }}
+              >
+                {openAnnotationsCount > 9 ? '9+' : openAnnotationsCount}
+              </span>
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            className={`dsh-lw-btn icon-only ${historyOpen || Boolean(state.inlineDiff) ? 'active' : ''}`}
             onClick={() => setHistoryOpen(true)}
-            title={isZh ? 'LaTeX 版本历史与 Diff 对比' : 'LaTeX Version History & Diff'}
+            title={isZh ? 'LaTeX 独立版本历史与 Diff 对比（不依赖 Git）' : 'Standalone LaTeX History & Diff'}
           >
             <History size={14} />
           </button>
@@ -646,7 +851,7 @@ export function LatexWorkbench({
         {railOpen ? (
           <aside className="dsh-lw-rail">
             <div className="dsh-lw-rail-tabs">
-              {(['files', 'outline', 'recipes', 'snippets', 'problems'] as const).map(tab => (
+              {(['files', 'outline', 'notes', 'recipes', 'snippets', 'problems'] as const).map(tab => (
                 <button
                   key={tab}
                   type="button"
@@ -656,10 +861,14 @@ export function LatexWorkbench({
                   <span>
                     {tab === 'files' ? tText(lang, 'railFiles')
                       : tab === 'outline' ? tText(lang, 'railOutline')
+                      : tab === 'notes' ? (isZh ? '备注' : 'Notes')
                       : tab === 'recipes' ? tText(lang, 'railRecipes')
                       : tab === 'snippets' ? tText(lang, 'railSnippets')
                       : tText(lang, 'railProblems')}
                   </span>
+                  {tab === 'notes' && openAnnotationsCount > 0 ? (
+                    <span className="dsh-lw-rail-dot" />
+                  ) : null}
                   {tab === 'problems' && errorCount + warnCount > 0 ? (
                     <span className="dsh-lw-rail-dot" />
                   ) : null}
@@ -707,6 +916,108 @@ export function LatexWorkbench({
                     }}
                   />
                 )
+              ) : null}
+
+              {railTab === 'notes' ? (
+                <div>
+                  <div className="dsh-lw-notes-filter">
+                    <button
+                      type="button"
+                      className={`dsh-lw-notes-pill ${noteFilter === 'open' ? 'active' : ''}`}
+                      onClick={() => setNoteFilter('open')}
+                    >
+                      {isZh ? `待处理 (${openAnnotationsCount})` : `Open (${openAnnotationsCount})`}
+                    </button>
+                    <button
+                      type="button"
+                      className={`dsh-lw-notes-pill ${noteFilter === 'resolved' ? 'active' : ''}`}
+                      onClick={() => setNoteFilter('resolved')}
+                    >
+                      {isZh ? '已完成' : 'Resolved'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`dsh-lw-notes-pill ${noteFilter === 'all' ? 'active' : ''}`}
+                      onClick={() => setNoteFilter('all')}
+                    >
+                      {isZh ? '全部' : 'All'}
+                    </button>
+                  </div>
+
+                  {filteredAnnotations.length === 0 ? (
+                    <div style={{ padding: '14px 8px', color: 'var(--lw-fg-tertiary)', fontSize: 12, lineHeight: 1.55 }}>
+                      {isZh
+                        ? '暂无备注。在 LaTeX / PDF / HTML 中选中文本点击「添加备注」，或让 AI 直接添加批注。备注仅保存在插件中，不会写入 PDF。'
+                        : 'No annotations yet. Select text in LaTeX, PDF, or HTML and click "Add Note", or let AI add review notes.'}
+                    </div>
+                  ) : (
+                    filteredAnnotations.map(ann => {
+                      const base = ann.file.split('/').pop() ?? ann.file
+                      const lineTag = ann.endLine > ann.line ? `L${ann.line}-L${ann.endLine}` : `L${ann.line}`
+                      return (
+                        <div key={ann.id} className={`dsh-lw-note-card ${ann.status === 'resolved' ? 'resolved' : ''}`}>
+                          <div className="dsh-lw-note-card-head">
+                            <span className={`dsh-lw-note-author ${ann.author}`}>
+                              {ann.author === 'ai' ? <Bot size={10} /> : <User size={10} />}
+                              <span>{ann.author === 'ai' ? 'AI' : (isZh ? '我' : 'Me')}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="dsh-lw-note-loc"
+                              onClick={() => jumpToAnnotation(ann)}
+                              title={ann.relativePath}
+                            >
+                              {base}:{lineTag}{ann.pdfPage ? ` · P${ann.pdfPage}` : ''}
+                            </button>
+                          </div>
+                          {ann.anchorText ? (
+                            <div className="dsh-lw-note-anchor" title={ann.anchorText}>
+                              “{ann.anchorText}”
+                            </div>
+                          ) : null}
+                          <div className="dsh-lw-note-body">{ann.content}</div>
+                          <div className="dsh-lw-note-actions">
+                            <button
+                              type="button"
+                              className="dsh-lw-btn icon-only"
+                              style={{ width: 22, height: 22 }}
+                              title={isZh ? '引用该备注到对话给 AI 处理' : 'Quote note to AI'}
+                              onClick={() => handleQuote({
+                                sourceView: 'latex',
+                                workspace,
+                                file: ann.file,
+                                displayName: base,
+                                startLine: ann.line,
+                                endLine: ann.endLine,
+                                text: `[备注 #${ann.id} (${ann.author})] ${ann.content}${ann.anchorText ? `\n原文: ${ann.anchorText}` : ''}`,
+                              })}
+                            >
+                              <MessageSquareQuote size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="dsh-lw-btn icon-only"
+                              style={{ width: 22, height: 22 }}
+                              title={ann.status === 'open' ? (isZh ? '标记已完成' : 'Resolve') : (isZh ? '重新打开' : 'Reopen')}
+                              onClick={() => { void store.resolveAnnotation(ann.id, ann.status === 'open' ? 'resolved' : 'open') }}
+                            >
+                              {ann.status === 'open' ? <CheckCircle2 size={12} /> : <RotateCcw size={12} />}
+                            </button>
+                            <button
+                              type="button"
+                              className="dsh-lw-btn icon-only"
+                              style={{ width: 22, height: 22 }}
+                              title={isZh ? '删除备注' : 'Delete note'}
+                              onClick={() => { void store.deleteAnnotation(ann.id) }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
               ) : null}
 
               {railTab === 'recipes' ? (
@@ -825,6 +1136,7 @@ export function LatexWorkbench({
                         onBuildHtml={() => { void triggerBuild('html') }}
                         onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
                         onQuote={handleQuote}
+                        onAnnotate={openNoteFromHtml}
                       />
                     ) : null}
                     {paneKey === 'pdf' ? (
@@ -841,6 +1153,7 @@ export function LatexWorkbench({
                         onBuildPdf={() => { void triggerBuild('pdf') }}
                         onReverseSync={handleReverseSync}
                         onQuote={handleQuote}
+                        onAnnotate={openNoteFromPdf}
                       />
                     ) : null}
                   </div>
@@ -1003,15 +1316,67 @@ export function LatexWorkbench({
           onRestored={restoredFile => {
             void store.reloadFileFromDisk(restoredFile)
           }}
+          onOpenInlineDiff={entry => {
+            void store.openInlineDiff(entry)
+          }}
         />
+      ) : null}
+
+      {/* Inline Review Annotation Creation Modal */}
+      {noteDraft ? (
+        <div className="dsh-lw-modal-backdrop" onClick={() => setNoteDraft(null)}>
+          <div className="dsh-lw-note-modal" onClick={ev => ev.stopPropagation()}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
+                <MessageSquarePlus size={14} style={{ color: 'var(--lw-accent)' }} />
+                <span>{isZh ? '添加论文备注' : 'Add Paper Annotation'}</span>
+              </span>
+              <span style={{ fontSize: 11.5, color: 'var(--lw-fg-tertiary)', fontFamily: 'ui-monospace, monospace' }}>
+                {noteDraft.file.split('/').pop()}:L{noteDraft.startLine}{noteDraft.endLine > noteDraft.startLine ? `-L${noteDraft.endLine}` : ''}
+                {noteDraft.page ? ` · P${noteDraft.page}` : ''}
+              </span>
+            </div>
+            {noteDraft.anchorText ? (
+              <div className="dsh-lw-note-anchor" style={{ whiteSpace: 'normal', maxHeight: 54, overflow: 'hidden' }}>
+                “{noteDraft.anchorText.slice(0, 180)}”
+              </div>
+            ) : null}
+            <textarea
+              className="dsh-lw-note-textarea"
+              autoFocus
+              value={noteDraft.body}
+              onChange={ev => setNoteDraft(prev => (prev ? { ...prev, body: ev.target.value } : null))}
+              onKeyDown={ev => {
+                if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+                  ev.preventDefault()
+                  void submitNoteDraft()
+                }
+              }}
+              placeholder={isZh ? '输入备注或希望 AI 修改的意见（Cmd/Ctrl+Enter 保存，仅存于插件，不写入 PDF）…' : 'Write a note or instruction for AI (Cmd/Ctrl+Enter to save)…'}
+            />
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="dsh-lw-btn subtle" onClick={() => setNoteDraft(null)}>
+                {isZh ? '取消' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                className="dsh-lw-btn primary"
+                disabled={!noteDraft.body.trim()}
+                onClick={() => { void submitNoteDraft() }}
+              >
+                {isZh ? '保存备注' : 'Save Note'}
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   )
 }
 
 /**
- * Arrowless Minimalist Paper Directory Tree:
- * Uses ONLY clean Folder / FolderOpen icons (no chevron clutter) with crisp indentation and unclipped badges.
+ * Arrowless DSH-Native Paper Directory Tree:
+ * Mirrors DSH's exact folder/file SVG icons (no chevron clutter) with crisp indentation.
  */
 function ScopedDirectoryTree({
   nodes,
@@ -1041,9 +1406,7 @@ function ScopedDirectoryTree({
                 style={{ paddingLeft: 10 + depth * 14 }}
                 onClick={() => onToggleDir(node.path)}
               >
-                {isOpen
-                  ? <FolderOpen size={14} className="dsh-lw-tree-icon folder-open" />
-                  : <Folder size={14} className="dsh-lw-tree-icon folder" />}
+                <DshFolderIcon open={isOpen} size={15} />
                 <span className="dsh-lw-tree-name">{node.name}</span>
               </button>
               {isOpen ? (
@@ -1073,11 +1436,7 @@ function ScopedDirectoryTree({
             onClick={() => onOpenFile(f.path)}
             title={f.relativePath}
           >
-            {f.ext === '.bib'
-              ? <BookOpen size={13} className="dsh-lw-tree-icon bib" />
-              : f.ext === '.tex'
-                ? <FileCode2 size={13} className="dsh-lw-tree-icon tex" />
-                : <FileText size={13} className="dsh-lw-tree-icon" />}
+            <DshFileTypeIcon path={f.path} size={15} />
             <span className="dsh-lw-tree-name">{f.name}</span>
             {f.isCurrentRoot ? <span className="dsh-lw-badge root">Root</span> : null}
             {f.errorCount > 0 ? <span className="dsh-lw-badge error">{f.errorCount}</span> : null}

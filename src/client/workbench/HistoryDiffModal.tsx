@@ -6,7 +6,7 @@
  * - One-click restore (automatically backs up current state before restoring)
  */
 import { useEffect, useMemo, useState } from 'react'
-import { BookmarkPlus, Clock, GitCompareArrows, RotateCcw, X } from 'lucide-react'
+import { BookmarkPlus, Clock, FileDiff, GitCompareArrows, RotateCcw, X } from 'lucide-react'
 import type { DiffLine, HistorySource, LatexHistoryDiff, LatexHistoryEntry } from '../../shared/types.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
@@ -17,6 +17,7 @@ export interface HistoryDiffModalProps {
   lang: PluginLang
   onClose: () => void
   onRestored: (filePath: string) => void
+  onOpenInlineDiff?: (entry: LatexHistoryEntry) => void
 }
 
 function sourceBadgeLabel(source: HistorySource, isZh: boolean): string {
@@ -41,6 +42,7 @@ export function HistoryDiffModal({
   lang,
   onClose,
   onRestored,
+  onOpenInlineDiff,
 }: HistoryDiffModalProps) {
   const isZh = lang === 'zh'
   const [scope, setScope] = useState<'active' | 'all'>(activeFile ? 'active' : 'all')
@@ -263,6 +265,25 @@ export function HistoryDiffModal({
                     >
                       {contextOnly ? (isZh ? '仅看差异' : 'Changes') : (isZh ? '完整内容' : 'Full')}
                     </button>
+                    {onOpenInlineDiff ? (
+                      <button
+                        type="button"
+                        className="dsh-lw-btn primary"
+                        style={{ height: 24, fontSize: 11.5 }}
+                        disabled={busy || (diff.added === 0 && diff.removed === 0)}
+                        onClick={() => {
+                          const entry = entries.find(e => e.id === selectedId)
+                          if (entry) {
+                            onOpenInlineDiff(entry)
+                            onClose()
+                          }
+                        }}
+                        title={isZh ? '在 LaTeX 源码视图中打开按块对比，支持逐块保留或还原' : 'Open in-source per-hunk diff'}
+                      >
+                        <FileDiff size={12} />
+                        <span>{isZh ? '源内按块对比' : 'In-Source Diff'}</span>
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="dsh-lw-btn subtle"

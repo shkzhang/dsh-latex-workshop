@@ -5,8 +5,11 @@
  */
 import * as path from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { AnnotationAuthor, AnnotationCategory, AnnotationStatus } from '../shared/types.js'
 import type { BuildTarget } from '../engine/compile/builder.js'
+import { getPdfPath } from '../engine/compile/recipe.js'
 import { cleanAuxFiles, runCheckCites, runWordCount } from '../engine/extras/tools.js'
+import { synctexBackward, synctexForward } from '../engine/locate/synctex.js'
 import type { WorkspaceManager } from '../engine/workspace-manager.js'
 import type { LatexConfigStore } from './config-store.js'
 
@@ -254,6 +257,420 @@ export function registerLatexAgentTools(
         const root = proj.getRootFile()
         if (!root) throw new Error('No root LaTeX file found.')
         return runCheckCites(root, configStore.getConfig(ws), ws)
+      },
+    }))
+
+    // 7. latex_project_info
+    disposers.push(tools.register({
+      name: 'latex_project_info',
+      description: 'Inspect the current LaTeX project binding (rootFile, paperDir, activeFile, available root projects, build state, open review annotations count, and recent standalone history snapshots).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) => JSON.stringify(val, null, 2),
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        const snap = proj.getSnapshot()
+        const openAnns = proj.listAnnotations({ status: 'open' })
+        const recentHistory = proj.listHistory().slice(0, 10)
+        return {
+          workspace: snap.workspace,
+          paperDir: snap.paperDir,
+          paperDirRelative: snap.paperDirRelative,
+          rootFile: snap.rootFile,
+          rootLocked: snap.rootLocked,
+          activeFile: snap.activeFile,
+          rootProjects: snap.rootProjects,
+          build: snap.build,
+          openAnnotationsCount: openAnns.length,
+          openUserAnnotationsCount: openAnns.filter(a => a.author === 'user').length,
+          recentHistoryCount: recentHistory.length,
+          recentHistory: recentHistory.map(h => ({
+            id: h.id,
+            relativePath: h.relativePath,
+            source: h.source,
+            label: h.label,
+            added: h.added,
+            removed: h.removed,
+            timestamp: new Date(h.timestamp).toISOString(),
+          })),
+        }
+      },
+    }))
+
+    // 8. latex_set_root
+    disposers.push(tools.register({
+      name: 'latex_set_root',
+      description: 'Bind or switch the active LaTeX root .tex file (and optionally set paper_dir) for the workspace, immediately updating the DSH LaTeX Workbench UI.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['root_file'],
+        properties: {
+          root_file: { type: 'string', description: 'Path to the root .tex file (relative to workspace or absolute).' },
+          paper_dir: { type: 'string', description: 'Optional paper directory to scope the built-in file tree (relative to workspace or absolute).' },
+          locked: { type: 'boolean', description: 'Lock the root file against automatic root switching (default true).' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          `Bound LaTeX root to ${val.rootFile} (paperDir: ${val.paperDirRelative ?? val.paperDir}, locked: ${val.rootLocked}).`,
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        if (typeof args.paper_dir === 'string') {
+          configStore.saveWorkspaceConfig(ws, { 'dsh.paperDir': args.paper_dir.trim() })
+          workspaceManager.onConfigUpdated(ws)
+        }
+        const proj = workspaceManager.getOrCreate(ws)
+        const snap = proj.setRootFile(String(args.root_file), args.locked !== false)
+        return {
+          rootFile: snap.rootFile,
+          rootLocked: snap.rootLocked,
+          paperDir: snap.paperDir,
+          paperDirRelative: snap.paperDirRelative,
+          filesCount: snap.files.length,
+        }
+      },
+    }))
+
+    // 9. latex_navigate_highlight
+    disposers.push(tools.register({
+      name: 'latex_navigate_highlight',
+      description: 'Open the LaTeX Workbench tab in DSH, navigate to a specific file and line range (optionally syncing PDF/HTML preview), and highlight that region with an attention callout for the user. When the user clicks the highlight, it flashes 3 times and automatically disappears.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['line'],
+        properties: {
+          file: { type: 'string', description: 'Target .tex/.bib file path (relative to workspace or absolute). Defaults to active/root file.' },
+          line: { type: 'number', description: '1-based start line number to jump to and highlight.' },
+          end_line: { type: 'number', description: 'Optional 1-based end line number (defaults to line).' },
+          view: { type: 'string', enum: ['latex', 'pdf', 'html'], description: 'Preferred pane to ensure visible and focus (default "latex").' },
+          message: { type: 'string', description: 'Short callout note shown beside the highlight explaining why the user should inspect this location.' },
+          open_tab: { type: 'boolean', description: 'Whether to switch the DSH conversation view to the LaTeX tab automatically (default true).' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          `Navigated & highlighted ${path.basename(String(val.file ?? ''))}:L${val.line}${val.endLine && val.endLine !== val.line ? `-L${val.endLine}` : ''} (${val.view ?? 'latex'})${val.message ? ` — ${val.message}` : ''}`,
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        return proj.navigateHighlight({
+          file: typeof args.file === 'string' ? args.file : undefined,
+          line: Number(args.line ?? 1),
+          endLine: typeof args.end_line === 'number' ? args.end_line : undefined,
+          view: (args.view as 'latex' | 'pdf' | 'html' | undefined) ?? 'latex',
+          message: typeof args.message === 'string' ? args.message : undefined,
+          openTab: args.open_tab !== false,
+        })
+      },
+    }))
+
+    // 10. latex_add_annotation
+    disposers.push(tools.register({
+      name: 'latex_add_annotation',
+      description: 'Add a plugin-only review annotation/comment at a specific LaTeX file and line range. Annotations are visible only inside the DSH LaTeX plugin (never written to .tex or PDF), survive small edits and recompiles via anchor relocation, and can be deleted or resolved by the user or AI.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['line', 'content'],
+        properties: {
+          file: { type: 'string', description: 'Target .tex/.bib file path (relative to workspace or absolute). Defaults to active/root file.' },
+          line: { type: 'number', description: '1-based start line number.' },
+          end_line: { type: 'number', description: 'Optional 1-based end line number.' },
+          content: { type: 'string', description: 'Review note, suggestion, issue, or todo text.' },
+          category: { type: 'string', enum: ['comment', 'suggestion', 'issue', 'todo'], description: 'Annotation category (default "comment").' },
+          anchor_text: { type: 'string', description: 'Optional exact snippet on the target line used to relocate the annotation after edits.' },
+          target_view: { type: 'string', enum: ['latex', 'pdf', 'html'], description: 'Target view hint (default "latex").' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          `Added [${val.category}] annotation ${val.id} at ${val.relativePath}:L${val.line}: ${val.content}`,
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        return proj.addAnnotation({
+          file: typeof args.file === 'string' ? args.file : undefined,
+          line: Number(args.line ?? 1),
+          endLine: typeof args.end_line === 'number' ? args.end_line : undefined,
+          anchorText: typeof args.anchor_text === 'string' ? args.anchor_text : undefined,
+          targetView: (args.target_view as 'latex' | 'pdf' | 'html' | undefined) ?? 'latex',
+          author: 'ai',
+          content: String(args.content ?? ''),
+          category: (args.category as AnnotationCategory | undefined) ?? 'comment',
+        })
+      },
+    }))
+
+    // 11. latex_list_annotations
+    disposers.push(tools.register({
+      name: 'latex_list_annotations',
+      description: 'List review annotations placed on the LaTeX paper by the user or AI. Use this to read user feedback/todos anchored to LaTeX/PDF/HTML positions.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          author: { type: 'string', enum: ['user', 'ai'], description: 'Optional filter by author ("user" or "ai").' },
+          status: { type: 'string', enum: ['open', 'resolved'], description: 'Optional filter by status ("open" or "resolved").' },
+          file: { type: 'string', description: 'Optional filter by file path.' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) => {
+          const items = Array.isArray(val.annotations) ? val.annotations as Array<Record<string, unknown>> : []
+          if (items.length === 0) return 'No matching LaTeX annotations.'
+          return items
+            .map(a => `- [${a.id}] (${a.author}/${a.status}/${a.category}) ${a.relativePath}:L${a.line}${a.endLine !== a.line ? `-L${a.endLine}` : ''} — ${a.content}${a.resolutionNote ? ` [Resolution: ${a.resolutionNote}]` : ''}`)
+            .join('\n')
+        },
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        const annotations = proj.listAnnotations({
+          file: typeof args.file === 'string' ? args.file : undefined,
+          author: args.author as AnnotationAuthor | undefined,
+          status: args.status as AnnotationStatus | undefined,
+        })
+        return { total: annotations.length, annotations }
+      },
+    }))
+
+    // 12. latex_resolve_annotation
+    disposers.push(tools.register({
+      name: 'latex_resolve_annotation',
+      description: 'Mark a user or AI annotation as resolved (completed) or reopen it, with an optional resolution note.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: 'Annotation ID returned by latex_list_annotations or latex_add_annotation.' },
+          status: { type: 'string', enum: ['resolved', 'open'], description: 'Target status (default "resolved").' },
+          resolution_note: { type: 'string', description: 'Optional note explaining how the annotation was addressed.' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          `Annotation ${val.id} marked as ${val.status}${val.resolutionNote ? `: ${val.resolutionNote}` : ''}.`,
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        return proj.resolveAnnotation(
+          String(args.id),
+          (args.status as AnnotationStatus | undefined) ?? 'resolved',
+          typeof args.resolution_note === 'string' ? args.resolution_note : undefined,
+        )
+      },
+    }))
+
+    // 13. latex_delete_annotation
+    disposers.push(tools.register({
+      name: 'latex_delete_annotation',
+      description: 'Delete a plugin review annotation by ID.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: 'Annotation ID to delete.' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          val.ok ? `Deleted annotation ${val.id}.` : `Annotation ${val.id} not found.`,
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        const id = String(args.id)
+        return { id, ok: proj.deleteAnnotation(id) }
+      },
+    }))
+
+    // 14. latex_history
+    disposers.push(tools.register({
+      name: 'latex_history',
+      description: 'List standalone Git-independent LaTeX version history snapshots (editor saves, AI edits, builds, manual checkpoints) with timestamps and line deltas.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          file: { type: 'string', description: 'Optional file path to filter history for.' },
+          limit: { type: 'number', description: 'Maximum entries to return (default 20).' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) => {
+          const list = Array.isArray(val.entries) ? val.entries as Array<Record<string, unknown>> : []
+          if (list.length === 0) return 'No LaTeX history snapshots recorded yet.'
+          return list
+            .map(e => `- [${e.id}] ${e.relativePath} (${e.source}${e.label ? `: ${e.label}` : ''}) +${e.added}/-${e.removed} @ ${new Date(Number(e.timestamp)).toISOString()}`)
+            .join('\n')
+        },
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        const limit = Math.max(1, Math.min(100, Number(args.limit ?? 20)))
+        const entries = proj.listHistory(typeof args.file === 'string' ? args.file : undefined).slice(0, limit)
+        return { total: entries.length, entries }
+      },
+    }))
+
+    // 15. latex_diff
+    disposers.push(tools.register({
+      name: 'latex_diff',
+      description: 'Compute a line-level diff between a historical LaTeX snapshot (base_id) and the current file on disk (or another snapshot target_id).',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['base_id'],
+        properties: {
+          base_id: { type: 'string', description: 'Snapshot ID from latex_history to use as the base.' },
+          target_id: { type: 'string', description: 'Target snapshot ID or "current" (default "current").' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) => {
+          const lines = Array.isArray(val.lines) ? val.lines as Array<{ type: string; oldLine?: number; newLine?: number; text: string }> : []
+          const changed = lines.filter(l => l.type !== 'equal')
+          const header = `Diff ${val.relativePath}: ${val.baseLabel} -> ${val.targetLabel} (+${val.added} / -${val.removed})`
+          if (changed.length === 0) return `${header}\n(No differences)`
+          const body = changed.slice(0, 120).map(l => `${l.type === 'add' ? '+' : '-'} L${l.newLine ?? l.oldLine ?? ''}: ${l.text}`).join('\n')
+          return `${header}\n${body}${changed.length > 120 ? `\n... (${changed.length - 120} more changed lines)` : ''}`
+        },
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        return proj.diffHistory(String(args.base_id), typeof args.target_id === 'string' ? args.target_id : 'current')
+      },
+    }))
+
+    // 16. latex_checkpoint
+    disposers.push(tools.register({
+      name: 'latex_checkpoint',
+      description: 'Create a named standalone LaTeX version snapshot checkpoint (independent of Git) before or after major paper edits.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          file: { type: 'string', description: 'Target file path (defaults to active/root file).' },
+          label: { type: 'string', description: 'Human-readable checkpoint label (e.g. "Before rewriting Section 3").' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          `Created checkpoint ${val.id} for ${val.relativePath} (${val.label ?? 'checkpoint'}).`,
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        return proj.createHistoryCheckpoint(
+          typeof args.file === 'string' ? args.file : undefined,
+          typeof args.label === 'string' ? args.label : undefined,
+        )
+      },
+    }))
+
+    // 17. latex_synctex
+    disposers.push(tools.register({
+      name: 'latex_synctex',
+      description: 'Run SyncTeX forward (TeX file:line -> PDF page & coordinates) or backward (PDF page & coordinates -> TeX file:line) resolution.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['direction'],
+        properties: {
+          direction: { type: 'string', enum: ['forward', 'backward'], description: 'Sync direction.' },
+          file: { type: 'string', description: 'TeX file path for forward sync.' },
+          line: { type: 'number', description: '1-based line number for forward sync.' },
+          column: { type: 'number', description: 'Optional column for forward sync (default 0).' },
+          page: { type: 'number', description: '1-based PDF page number for backward sync.' },
+          x: { type: 'number', description: 'X coordinate on PDF page for backward sync.' },
+          y: { type: 'number', description: 'Y coordinate on PDF page for backward sync.' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) => JSON.stringify(val, null, 2),
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        const root = proj.getRootFile()
+        if (!root) throw new Error('No root LaTeX file found.')
+        const cfg = configStore.getConfig(ws)
+        const pdfPath = getPdfPath(root, cfg, ws)
+        const synctexCmd = cfg['synctex.path'] || 'synctex'
+        if (args.direction === 'forward') {
+          const texFile = typeof args.file === 'string' ? proj.assertInsideWorkspace(args.file) : root
+          const res = synctexForward(texFile, Number(args.line ?? 1), Number(args.column ?? 0), pdfPath, synctexCmd)
+          if (!res) throw new Error('SyncTeX forward lookup returned no match (ensure PDF was compiled with -synctex=1).')
+          return res
+        }
+        const res = synctexBackward(pdfPath, Number(args.page ?? 1), Number(args.x ?? 0), Number(args.y ?? 0), synctexCmd)
+        if (!res) throw new Error('SyncTeX backward lookup returned no match.')
+        return res
+      },
+    }))
+
+    // 18. latex_read_log
+    disposers.push(tools.register({
+      name: 'latex_read_log',
+      description: 'Read the recent raw compiler log lines from the latest LaTeX/HTML build.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          limit: { type: 'number', description: 'Number of trailing log lines to return (default 100).' },
+          workspace: { type: 'string', description: 'Optional workspace directory override.' },
+        },
+      },
+      output: {
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args: unknown, val: Record<string, unknown>) =>
+          Array.isArray(val.lines) ? (val.lines as string[]).join('\n') : '',
+      },
+      async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+        const ws = resolveWorkspaceArg(args, exec)
+        const proj = workspaceManager.getOrCreate(ws)
+        const lines = proj.getRecentLogs(Number(args.limit ?? 100))
+        return { count: lines.length, lines }
       },
     }))
   }

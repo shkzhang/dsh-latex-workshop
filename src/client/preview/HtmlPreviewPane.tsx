@@ -3,11 +3,20 @@
  * - Auto-refreshes when htmlRev bumps
  * - Supports Light / Dark / Sepia theme & live dual-language HTML translation
  * - Clicks on section headings jump back to the matching Outline/TeX file line
+ * - Text selection supports Quote-to-Composer (DSH native chip) & Add-Annotation
  */
 import { useEffect, useRef } from 'react'
 import { API_ROUTES } from '../../shared/routes.js'
 import type { OutlineNode, PreviewTheme } from '../../shared/types.js'
 import { tText, type PluginLang } from '../i18n.js'
+import type { LatexQuotePayload } from '../quote-bridge.js'
+
+export interface HtmlAnnotateRequest {
+  text: string
+  heading?: string
+  matchedFile?: string
+  matchedLine?: number
+}
 
 export interface HtmlPreviewPaneProps {
   workspace: string
@@ -21,7 +30,8 @@ export interface HtmlPreviewPaneProps {
   lang: PluginLang
   onBuildHtml: () => void
   onJumpToSource: (file: string, line: number) => void
-  onQuote?: (quoteText: string) => void
+  onQuote?: (quote: LatexQuotePayload) => void
+  onAnnotate?: (req: HtmlAnnotateRequest) => void
 }
 
 export function HtmlPreviewPane({
@@ -37,6 +47,7 @@ export function HtmlPreviewPane({
   onBuildHtml,
   onJumpToSource,
   onQuote,
+  onAnnotate,
 }: HtmlPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
 
@@ -73,14 +84,31 @@ export function HtmlPreviewPane({
         return
       }
       if (msg?.type === 'dsh-lw-quote' && msg.text && onQuote) {
-        const ctx = msg.heading ? ` (${msg.heading})` : ''
-        const quotedLines = msg.text.trim().split(/\r?\n/).map(l => `> ${l}`).join('\n')
-        onQuote(`引用 HTML 预览${ctx}：\n${quotedLines}`)
+        const hit = msg.heading ? findOutlineByTitle(outline, msg.heading) : null
+        onQuote({
+          sourceView: 'html',
+          workspace,
+          file: hit?.file,
+          startLine: hit?.line,
+          displayName: msg.heading ? `HTML·${msg.heading}` : 'HTML',
+          heading: msg.heading || undefined,
+          text: msg.text,
+        })
+        return
+      }
+      if (msg?.type === 'dsh-lw-annotate' && msg.text && onAnnotate) {
+        const hit = msg.heading ? findOutlineByTitle(outline, msg.heading) : null
+        onAnnotate({
+          text: msg.text,
+          heading: msg.heading || undefined,
+          matchedFile: hit?.file,
+          matchedLine: hit?.line,
+        })
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [outline, onJumpToSource, onQuote])
+  }, [workspace, outline, onJumpToSource, onQuote, onAnnotate])
 
   if (!htmlExists || !htmlPath) {
     return (

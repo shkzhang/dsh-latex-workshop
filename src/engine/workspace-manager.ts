@@ -5,14 +5,20 @@
  * - Watches active paperDir .tex/.bib/.cls/.sty files via zero-FD-blowup native fs.watch
  * - Coordinates LatexBuilder, Outline, Diagnostics, Linters, and event listeners
  */
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type {
+  AnnotationAuthor,
+  AnnotationCategory,
+  AnnotationStatus,
   HistorySource,
+  LatexAnnotation,
   LatexDiagnostic,
   LatexHistoryDiff,
   LatexHistoryEntry,
   LatexWorkshopConfig,
+  NavigateHighlightPayload,
   OutlineNode,
   ProjectFileEntry,
   RootProjectOption,
@@ -24,6 +30,7 @@ import { LatexBuilder, type BuildRunResult, type BuildTarget } from './compile/b
 import { parseMagicComments } from './compile/recipe.js'
 import { buildProjectOutline, collectIncludedTexFiles } from './parse/outline.js'
 import { runLinters } from './extras/tools.js'
+import { LatexAnnotationStore, type AddAnnotationInput } from './annotations.js'
 import { LatexHistoryStore } from './history.js'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
@@ -38,6 +45,7 @@ export class WorkspaceProject {
   readonly workspace: string
   readonly builder = new LatexBuilder()
   readonly history: LatexHistoryStore
+  readonly annotations: LatexAnnotationStore
 
   private rootFile: string | null = null
   private rootLocked = false
@@ -60,6 +68,7 @@ export class WorkspaceProject {
   ) {
     this.workspace = path.resolve(workspace)
     this.history = new LatexHistoryStore(this.workspace)
+    this.annotations = new LatexAnnotationStore(this.workspace)
     this.discoverInitialRoot()
     this.refreshDerivedState()
     this.syncWatcher()
@@ -136,6 +145,9 @@ export class WorkspaceProject {
     fs.writeFileSync(abs, content, 'utf-8')
     const stat = fs.statSync(abs)
     this.recordHistorySafe(abs, content, 'save')
+    if (this.annotations.relocateForFile(abs, content)) {
+      this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+    }
 
     const config = this.getConfig(this.workspace)
     this.lintDiagnostics = runLinters(abs, this.rootFile, config)
@@ -184,10 +196,80 @@ export class WorkspaceProject {
     fs.writeFileSync(abs, restoredContent, 'utf-8')
     const stat = fs.statSync(abs)
     this.recordHistorySafe(abs, restoredContent, 'checkpoint', `已恢复至 ${entry.label || entry.id.slice(0, 6)}`)
+    if (this.annotations.relocateForFile(abs, restoredContent)) {
+      this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+    }
     this.refreshOutline()
     this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
     return { path: abs, content: restoredContent, mtimeMs: stat.mtimeMs }
+  }
+
+  listAnnotations(filter?: {
+    file?: string
+    author?: AnnotationAuthor
+    status?: AnnotationStatus
+  }): LatexAnnotation[] {
+    const file = filter?.file ? this.assertInsideWorkspace(filter.file) : undefined
+    return this.annotations.list({ ...filter, file })
+  }
+
+  addAnnotation(input: Omit<AddAnnotationInput, 'file'> & { file?: string }): LatexAnnotation {
+    const target = input.file ? this.assertInsideWorkspace(input.file) : (this.activeFile ?? this.rootFile)
+    if (!target) {
+      throw new Error('No LaTeX file specified or active for annotation.')
+    }
+    const created = this.annotations.add({ ...input, file: target })
+    this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+    return created
+  }
+
+  resolveAnnotation(id: string, status: AnnotationStatus = 'resolved', resolutionNote?: string): LatexAnnotation {
+    const updated = this.annotations.resolve(id, status, resolutionNote)
+    this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+    return updated
+  }
+
+  deleteAnnotation(id: string): boolean {
+    const ok = this.annotations.delete(id)
+    if (ok) {
+      this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+    }
+    return ok
+  }
+
+  navigateHighlight(options: {
+    file?: string
+    line: number
+    endLine?: number
+    view?: 'latex' | 'pdf' | 'html'
+    message?: string
+    openTab?: boolean
+  }): NavigateHighlightPayload {
+    const target = options.file ? this.assertInsideWorkspace(options.file) : (this.activeFile ?? this.rootFile)
+    if (!target) {
+      throw new Error('No LaTeX file available to navigate to.')
+    }
+    this.activeFile = target
+    const startLine = Math.max(1, Math.floor(options.line || 1))
+    const endLine = Math.max(startLine, Math.floor(options.endLine ?? startLine))
+    const payload: NavigateHighlightPayload = {
+      id: `nav-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      workspace: this.workspace,
+      file: target,
+      line: startLine,
+      endLine,
+      view: options.view ?? 'latex',
+      message: options.message?.trim() || undefined,
+      openTab: options.openTab !== false,
+    }
+    this.emit({ type: 'navigate-highlight', workspace: this.workspace, payload })
+    return payload
+  }
+
+  getRecentLogs(limit = 120): string[] {
+    const n = Math.max(1, Math.min(MAX_RECENT_LOGS, Math.floor(limit)))
+    return this.recentLogs.slice(-n)
   }
 
   private recordHistorySafe(filePath: string, content: string, source: HistorySource, label?: string): void {
@@ -620,7 +702,11 @@ export class WorkspaceProject {
       return
     }
 
-    this.recordHistorySafe(abs, safeRead(abs), 'ai-change')
+    const freshContent = safeRead(abs)
+    this.recordHistorySafe(abs, freshContent, 'ai-change')
+    if (this.annotations.relocateForFile(abs, freshContent)) {
+      this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+    }
     this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
     this.refreshOutline()
     const config = this.getConfig(this.workspace)
