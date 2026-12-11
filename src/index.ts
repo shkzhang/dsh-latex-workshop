@@ -6,7 +6,6 @@
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import z from '@deepseek-ai/schemastery'
 import { CompletionCatalog } from './engine/completion/catalog.js'
 import { TranslationService, parseJsonStringArray } from './engine/translate/translation.js'
 import { WorkspaceManager } from './engine/workspace-manager.js'
@@ -17,8 +16,6 @@ import { mountHostRoutes, type DshWebServerLike } from './host/routes.js'
 import type { WsServerEvent } from './shared/types.js'
 
 export const name = 'dsh-latex-workshop'
-
-export const Config = z.object({}).description('LaTeX Workshop Plus plugin configuration')
 export type Config = Record<string, unknown>
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
