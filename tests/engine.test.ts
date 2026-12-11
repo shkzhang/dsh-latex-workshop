@@ -3,7 +3,8 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/shared/defaults.js'
-import { exportVsCodeSettings, importVsCodeSettings, redactConfigForClient } from '../src/shared/config-schema.js'
+import { exportVsCodeSettings, importVsCodeSettings, mergeLatexConfig, redactConfigForClient } from '../src/shared/config-schema.js'
+import { computeLineDiff, LatexHistoryStore } from '../src/engine/history.js'
 import { buildSessionFileAddress, parseDshFileAddress, resolveFileFromAddress } from '../src/shared/routes.js'
 import { sanitizePandocLatex } from '../src/engine/compile/pandoc.js'
 import { expandPlaceholders, parseMagicComments, resolveRecipeTools } from '../src/engine/compile/recipe.js'
@@ -255,6 +256,54 @@ describe('Multi-file workspace, outline & real TeX Live + Pandoc build', () => {
       } finally {
         proj.dispose()
       }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves stored API key when merging redacted config placeholder ***', () => {
+    const withSecret = mergeLatexConfig(DEFAULT_CONFIG, {
+      'html.translation.ai': {
+        ...DEFAULT_CONFIG['html.translation.ai'],
+        baseUrl: 'https://example.com/v1/chat/completions',
+        model: 'test-model',
+        apiKey: 'sk-real-secret-key',
+      },
+    })
+    const redacted = redactConfigForClient(withSecret)
+    expect(redacted['html.translation.ai'].apiKey).toBe('***')
+
+    const merged = mergeLatexConfig(withSecret, {
+      'html.translation.ai': {
+        ...redacted['html.translation.ai'],
+        model: 'updated-model',
+      },
+    })
+    expect(merged['html.translation.ai'].apiKey).toBe('sk-real-secret-key')
+    expect(merged['html.translation.ai'].model).toBe('updated-model')
+  })
+
+  it('records standalone LaTeX history snapshots, computes LCS line diff, and restores cleanly', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-hist-test-'))
+    const fakeHome = path.join(tmp, 'dsh-home')
+    const ws = path.join(tmp, 'paper')
+    fs.mkdirSync(ws, { recursive: true })
+    const file = path.join(ws, 'main.tex')
+    try {
+      const store = new LatexHistoryStore(ws, fakeHome)
+      const e1 = store.record(file, 'line 1\nline 2\nline 3', 'save')
+      expect(e1).not.toBeNull()
+      // Identical content deduplicates for auto-save
+      expect(store.record(file, 'line 1\nline 2\nline 3', 'save')).toBeNull()
+      // Checkpoint always records
+      const e2 = store.record(file, 'line 1\nline 2 edited\nline 3\nline 4', 'checkpoint', 'v2')
+      expect(e2?.added).toBe(2)
+      expect(e2?.removed).toBe(1)
+
+      const diff = computeLineDiff('a\nb\nc', 'a\nb2\nc\nd')
+      expect(diff.filter(l => l.type === 'del').map(l => l.text)).toEqual(['b'])
+      expect(diff.filter(l => l.type === 'add').map(l => l.text)).toEqual(['b2', 'd'])
+      expect(store.readEntryContent(e1!.id)).toBe('line 1\nline 2\nline 3')
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }

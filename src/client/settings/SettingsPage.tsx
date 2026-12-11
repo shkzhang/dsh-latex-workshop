@@ -10,7 +10,6 @@ import {
   Check,
   Code2,
   Eye,
-  FileJson,
   Hammer,
   Languages,
   Plus,
@@ -32,7 +31,7 @@ import type {
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
 
-type SettingsTab = 'general' | 'compile' | 'preview' | 'translate' | 'editor' | 'lint' | 'import'
+type SettingsTab = 'general' | 'compile' | 'preview' | 'translate' | 'editor' | 'lint'
 
 export interface CredentialsRemoteLike {
   set?(ref: string, value: string): Promise<unknown>
@@ -139,17 +138,24 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
   const [primaryKeyInput, setPrimaryKeyInput] = useState('')
   const [fallbackKeyInput, setFallbackKeyInput] = useState('')
 
-  const [importText, setImportText] = useState('')
-  const [keySearch, setKeySearch] = useState('')
   const [newRecipeName, setNewRecipeName] = useState('')
   const [newRecipeTools, setNewRecipeTools] = useState('xelatex, bibtex, xelatex, xelatex')
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const autoSaveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const keyAutoSaveRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const latestConfigRef = useRef<LatexWorkshopConfig>(config)
+  latestConfigRef.current = config
 
   useEffect(() => {
     void latexApi.getConfig()
       .then(res => { setConfig(res.config); setLoading(false) })
       .catch(() => setLoading(false))
     void refreshEnv()
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+      if (autoSaveDebounceRef.current) clearTimeout(autoSaveDebounceRef.current)
+      if (keyAutoSaveRef.current) clearTimeout(keyAutoSaveRef.current)
+    }
   }, [])
 
   const refreshEnv = async (): Promise<void> => {
@@ -161,59 +167,103 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
     finally { setEnvLoading(false) }
   }
 
-  const persistConfig = async (next: LatexWorkshopConfig): Promise<void> => {
+  const persistConfig = async (next: LatexWorkshopConfig): Promise<LatexWorkshopConfig> => {
+    if (autoSaveDebounceRef.current) {
+      clearTimeout(autoSaveDebounceRef.current)
+      autoSaveDebounceRef.current = null
+    }
     setSaveState('saving')
     try {
       const res = await latexApi.saveConfig(next, 'global')
+      latestConfigRef.current = res.config
       setConfig(res.config)
       setSaveState('saved')
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       saveTimerRef.current = setTimeout(() => setSaveState('idle'), 2000)
+      return res.config
     } catch (err) {
       setSaveState('error')
       setStatusMsg(err instanceof Error ? err.message : String(err))
+      return next
     }
   }
 
   // Immediate save for switches / pills / selects
   const setAndSave = <K extends keyof LatexWorkshopConfig>(key: K, value: LatexWorkshopConfig[K]): void => {
-    const next = { ...config, [key]: value }
+    const next = { ...latestConfigRef.current, [key]: value }
+    latestConfigRef.current = next
     setConfig(next)
     void persistConfig(next)
   }
 
-  // Local state update for text inputs (persisted on blur)
-  const setLocal = <K extends keyof LatexWorkshopConfig>(key: K, value: LatexWorkshopConfig[K]): void => {
-    setConfig(prev => ({ ...prev, [key]: value }))
+  // Debounced auto-save for text / number inputs (also flushed on blur)
+  const setAutoSave = <K extends keyof LatexWorkshopConfig>(key: K, value: LatexWorkshopConfig[K]): void => {
+    const next = { ...latestConfigRef.current, [key]: value }
+    latestConfigRef.current = next
+    setConfig(next)
+    setSaveState('saving')
+    if (autoSaveDebounceRef.current) clearTimeout(autoSaveDebounceRef.current)
+    autoSaveDebounceRef.current = setTimeout(() => {
+      autoSaveDebounceRef.current = null
+      void persistConfig(latestConfigRef.current)
+    }, 450)
   }
 
-  const saveSecretKey = async (isFallback: boolean): Promise<void> => {
-    const val = (isFallback ? fallbackKeyInput : primaryKeyInput).trim()
-    if (!val) return
-    const eng = isFallback ? config['html.translation.fallback.engine'] : config['html.translation.engine']
+  const saveSecretKey = async (isFallback: boolean, rawValue?: string): Promise<LatexWorkshopConfig> => {
+    const val = (rawValue ?? (isFallback ? fallbackKeyInput : primaryKeyInput)).trim()
+    if (!val) return latestConfigRef.current
+    const cur = latestConfigRef.current
+    const eng = isFallback ? cur['html.translation.fallback.engine'] : cur['html.translation.engine']
+    const targetKey = isFallback
+      ? (eng === 'microsoft' ? 'html.translation.fallback.microsoft' : 'html.translation.fallback.ai')
+      : (eng === 'microsoft' ? 'html.translation.microsoft' : 'html.translation.ai')
     const ref = isFallback
       ? (eng === 'microsoft' ? 'dsh-latex-workshop.fallback.microsoft.apiKey' : 'dsh-latex-workshop.fallback.ai.apiKey')
       : (eng === 'microsoft' ? 'dsh-latex-workshop.microsoft.apiKey' : 'dsh-latex-workshop.ai.apiKey')
+
+    // Best-effort mirror to DSH credentials service if supported, AND always persist into 0600 plugin config store.
     if (credentials?.set) {
-      await credentials.set(ref, val)
-    } else {
-      const targetKey = isFallback
-        ? (eng === 'microsoft' ? 'html.translation.fallback.microsoft' : 'html.translation.fallback.ai')
-        : (eng === 'microsoft' ? 'html.translation.microsoft' : 'html.translation.ai')
-      const next = { ...config, [targetKey]: { ...config[targetKey], apiKey: val } }
-      await persistConfig(next)
+      void credentials.set(ref, val).catch(() => {})
     }
+    const next: LatexWorkshopConfig = {
+      ...cur,
+      [targetKey]: { ...cur[targetKey], apiKey: val },
+    }
+    const saved = await persistConfig(next)
     if (isFallback) setFallbackKeyInput('')
     else setPrimaryKeyInput('')
-    setSaveState('saved')
+    return saved
+  }
+
+  const handleKeyInputChange = (isFallback: boolean, val: string): void => {
+    if (isFallback) setFallbackKeyInput(val)
+    else setPrimaryKeyInput(val)
+    if (keyAutoSaveRef.current) clearTimeout(keyAutoSaveRef.current)
+    if (val.trim().length > 0) {
+      setSaveState('saving')
+      keyAutoSaveRef.current = setTimeout(() => {
+        keyAutoSaveRef.current = null
+        void saveSecretKey(isFallback, val)
+      }, 700)
+    }
   }
 
   const runTranslateTest = async (isFallback: boolean): Promise<void> => {
-    const engine = isFallback ? config['html.translation.fallback.engine'] : config['html.translation.engine']
     if (isFallback) setTestingFallback(true)
     else setTestingPrimary(true)
     try {
-      const res = await latexApi.testTranslation(engine, isFallback, config)
+      // Flush any unsaved key & config edits before testing!
+      if (keyAutoSaveRef.current) {
+        clearTimeout(keyAutoSaveRef.current)
+        keyAutoSaveRef.current = null
+      }
+      let effective = await persistConfig(latestConfigRef.current)
+      const pendingKey = (isFallback ? fallbackKeyInput : primaryKeyInput).trim()
+      if (pendingKey) {
+        effective = await saveSecretKey(isFallback, pendingKey)
+      }
+      const engine = isFallback ? effective['html.translation.fallback.engine'] : effective['html.translation.engine']
+      const res = await latexApi.testTranslation(engine, isFallback, effective)
       const text = res.ok
         ? `OK (${res.latencyMs}ms): "${res.sample ?? ''}"`
         : `Failed (${res.latencyMs}ms): ${res.error ?? 'error'}`
@@ -229,27 +279,6 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
     }
   }
 
-  const handleImportVsCode = async (): Promise<void> => {
-    try {
-      const parsed = JSON.parse(importText) as Record<string, unknown>
-      const res = await latexApi.importVsCodeConfig(parsed)
-      setConfig(res.config)
-      setStatusMsg(isZh ? `已导入 ${res.importedKeys.length} 项配置` : `Imported ${res.importedKeys.length} keys`)
-    } catch (err) {
-      setStatusMsg(`JSON 格式错误: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
-  const handleExportVsCode = async (): Promise<void> => {
-    try {
-      const exported = await latexApi.exportVsCodeConfig()
-      setImportText(JSON.stringify(exported, null, 2))
-      setStatusMsg(isZh ? '已生成 VS Code 兼容 JSON' : 'Exported VS Code JSON')
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : String(err))
-    }
-  }
-
   const tabs: Array<{ id: SettingsTab; label: string; icon: ReactNode }> = [
     { id: 'general', label: isZh ? '通用' : 'General', icon: <SlidersHorizontal size={14} /> },
     { id: 'compile', label: isZh ? '编译' : 'Compile', icon: <Hammer size={14} /> },
@@ -257,7 +286,6 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
     { id: 'translate', label: isZh ? '翻译' : 'Translate', icon: <Languages size={14} /> },
     { id: 'editor', label: isZh ? '编辑' : 'Editor', icon: <Code2 size={14} /> },
     { id: 'lint', label: isZh ? '检查' : 'Lint', icon: <ShieldCheck size={14} /> },
-    { id: 'import', label: isZh ? '导入' : 'Import', icon: <FileJson size={14} /> },
   ]
 
   if (loading) {
@@ -335,8 +363,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
               className="dsh-lw-input compact"
               placeholder={isZh ? '自动跟随主文件目录' : 'Auto from root .tex'}
               value={config['dsh.paperDir']}
-              onChange={e => setLocal('dsh.paperDir', e.target.value)}
-              onBlur={() => { void persistConfig(config) }}
+              onChange={e => setAutoSave('dsh.paperDir', e.target.value)}
+              onBlur={() => { void persistConfig(latestConfigRef.current) }}
             />
           </SettingRow>
 
@@ -375,8 +403,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             <input
               className="dsh-lw-input compact"
               value={config['latex.outDir']}
-              onChange={e => setLocal('latex.outDir', e.target.value)}
-              onBlur={() => { void persistConfig(config) }}
+              onChange={e => setAutoSave('latex.outDir', e.target.value)}
+              onBlur={() => { void persistConfig(latestConfigRef.current) }}
             />
           </SettingRow>
 
@@ -445,8 +473,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                   className="dsh-lw-input compact"
                   placeholder="texlive/texlive:latest"
                   value={config['docker.image.latex']}
-                  onChange={e => setLocal('docker.image.latex', e.target.value)}
-                  onBlur={() => { void persistConfig(config) }}
+                  onChange={e => setAutoSave('docker.image.latex', e.target.value)}
+                  onBlur={() => { void persistConfig(latestConfigRef.current) }}
                 />
               ) : null}
               <ToggleSwitch
@@ -580,8 +608,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             <input
               className="dsh-lw-input compact"
               value={config['synctex.path']}
-              onChange={e => setLocal('synctex.path', e.target.value)}
-              onBlur={() => { void persistConfig(config) }}
+              onChange={e => setAutoSave('synctex.path', e.target.value)}
+              onBlur={() => { void persistConfig(latestConfigRef.current) }}
             />
           </SettingRow>
         </div>
@@ -642,46 +670,52 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 className="dsh-lw-input"
                 style={{ width: 92 }}
                 value={config['html.translation.sourceLanguage']}
-                onChange={e => setLocal('html.translation.sourceLanguage', e.target.value)}
-                onBlur={() => { void persistConfig(config) }}
+                onChange={e => setAutoSave('html.translation.sourceLanguage', e.target.value)}
+                onBlur={() => { void persistConfig(latestConfigRef.current) }}
               />
               <input
                 className="dsh-lw-input"
                 style={{ width: 92 }}
                 value={config['html.translation.targetLanguage']}
-                onChange={e => setLocal('html.translation.targetLanguage', e.target.value)}
-                onBlur={() => { void persistConfig(config) }}
+                onChange={e => setAutoSave('html.translation.targetLanguage', e.target.value)}
+                onBlur={() => { void persistConfig(latestConfigRef.current) }}
               />
             </div>
           </SettingRow>
 
           {config['html.translation.engine'] === 'ai' ? (
             <>
-              <SettingRow label="AI Base URL" desc={isZh ? 'OpenAI 兼容 Chat Completions 地址。' : 'OpenAI-compatible endpoint URL.'}>
+              <SettingRow label="AI Base URL" desc={isZh ? 'OpenAI 兼容 Chat Completions 地址，输入后自动保存。' : 'OpenAI-compatible endpoint URL (auto-saved).'}>
                 <input
                   className="dsh-lw-input compact"
                   value={config['html.translation.ai'].baseUrl}
-                  onChange={e => setLocal('html.translation.ai', { ...config['html.translation.ai'], baseUrl: e.target.value })}
-                  onBlur={() => { void persistConfig(config) }}
+                  onChange={e => setAutoSave('html.translation.ai', { ...latestConfigRef.current['html.translation.ai'], baseUrl: e.target.value })}
+                  onBlur={() => { void persistConfig(latestConfigRef.current) }}
                 />
               </SettingRow>
-              <SettingRow label="AI Model & API Key" desc={isZh ? 'API Key 通过 DSH 凭据服务安全保存，不落明文。' : 'Model name and secret API key.'}>
+              <SettingRow
+                label="AI Model & API Key"
+                badge={config['html.translation.ai'].apiKey === '***' ? (isZh ? 'Key 已保存' : 'Key Saved') : undefined}
+                desc={isZh ? '密钥以仅当前用户可读权限 (0600) 安全保存，输入后自动保存，点击测试即刻生效。' : 'Model name and API key (auto-saved securely with 0600 permissions).'}
+              >
                 <div style={{ display: 'flex', gap: 8 }}>
                   <input
                     className="dsh-lw-input"
                     style={{ width: 130 }}
                     placeholder="gpt-4o-mini"
                     value={config['html.translation.ai'].model ?? ''}
-                    onChange={e => setLocal('html.translation.ai', { ...config['html.translation.ai'], model: e.target.value })}
-                    onBlur={() => { void persistConfig(config) }}
+                    onChange={e => setAutoSave('html.translation.ai', { ...latestConfigRef.current['html.translation.ai'], model: e.target.value })}
+                    onBlur={() => { void persistConfig(latestConfigRef.current) }}
                   />
                   <input
                     type="password"
                     className="dsh-lw-input"
-                    style={{ width: 140 }}
-                    placeholder={isZh ? '输入新 Key 后失焦保存' : 'New API key'}
+                    style={{ width: 160 }}
+                    placeholder={config['html.translation.ai'].apiKey === '***'
+                      ? (isZh ? '已保存（输入新值覆盖）' : 'Saved (enter to replace)')
+                      : (isZh ? '输入 API Key 自动保存' : 'Enter API key')}
                     value={primaryKeyInput}
-                    onChange={e => setPrimaryKeyInput(e.target.value)}
+                    onChange={e => handleKeyInputChange(false, e.target.value)}
                     onBlur={() => { void saveSecretKey(false) }}
                   />
                 </div>
@@ -690,23 +724,29 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           ) : null}
 
           {config['html.translation.engine'] === 'microsoft' ? (
-            <SettingRow label="Microsoft Region & Key" desc={isZh ? 'Azure Cognitive Services 区域与订阅密钥。' : 'Azure region and subscription key.'}>
+            <SettingRow
+              label="Microsoft Region & Key"
+              badge={config['html.translation.microsoft'].apiKey === '***' ? (isZh ? 'Key 已保存' : 'Key Saved') : undefined}
+              desc={isZh ? 'Azure Cognitive Services 区域与订阅密钥，输入后自动保存。' : 'Azure region and subscription key.'}
+            >
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   className="dsh-lw-input"
                   style={{ width: 110 }}
                   placeholder="eastasia"
                   value={config['html.translation.microsoft'].region ?? ''}
-                  onChange={e => setLocal('html.translation.microsoft', { ...config['html.translation.microsoft'], region: e.target.value })}
-                  onBlur={() => { void persistConfig(config) }}
+                  onChange={e => setAutoSave('html.translation.microsoft', { ...latestConfigRef.current['html.translation.microsoft'], region: e.target.value })}
+                  onBlur={() => { void persistConfig(latestConfigRef.current) }}
                 />
                 <input
                   type="password"
                   className="dsh-lw-input"
-                  style={{ width: 150 }}
-                  placeholder={isZh ? '输入新 Key' : 'New API key'}
+                  style={{ width: 160 }}
+                  placeholder={config['html.translation.microsoft'].apiKey === '***'
+                    ? (isZh ? '已保存（输入新值覆盖）' : 'Saved (enter to replace)')
+                    : (isZh ? '输入新 Key 自动保存' : 'New API key')}
                   value={primaryKeyInput}
-                  onChange={e => setPrimaryKeyInput(e.target.value)}
+                  onChange={e => handleKeyInputChange(false, e.target.value)}
                   onBlur={() => { void saveSecretKey(false) }}
                 />
               </div>
@@ -744,13 +784,19 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           {config['html.translation.fallback.enabled'] && config['html.translation.fallback.engine'] === 'ai' ? (
-            <SettingRow label="Fallback AI Key" desc={isZh ? '回退 AI 接口密钥。' : 'Secret key for fallback AI engine.'}>
+            <SettingRow
+              label="Fallback AI Key"
+              badge={config['html.translation.fallback.ai'].apiKey === '***' ? (isZh ? 'Key 已保存' : 'Key Saved') : undefined}
+              desc={isZh ? '回退 AI 接口密钥，输入后自动保存。' : 'Secret key for fallback AI engine.'}
+            >
               <input
                 type="password"
                 className="dsh-lw-input compact"
-                placeholder={isZh ? '输入新 Key 后失焦保存' : 'New fallback API key'}
+                placeholder={config['html.translation.fallback.ai'].apiKey === '***'
+                  ? (isZh ? '已保存（输入新值覆盖）' : 'Saved (enter to replace)')
+                  : (isZh ? '输入新 Key 自动保存' : 'New fallback API key')}
                 value={fallbackKeyInput}
-                onChange={e => setFallbackKeyInput(e.target.value)}
+                onChange={e => handleKeyInputChange(true, e.target.value)}
                 onBlur={() => { void saveSecretKey(true) }}
               />
             </SettingRow>
@@ -850,74 +896,13 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             />
           </SettingRow>
 
-          <SettingRow label={isZh ? '清理后缀清单' : 'Clean Globs'} desc={isZh ? '逗号分隔的通配符列表（如 *.aux, *.log, *.bbl）。' : 'Comma-separated glob patterns.'} stacked>
+          <SettingRow label={isZh ? '清理后缀清单' : 'Clean Globs'} desc={isZh ? '逗号分隔的通配符列表（如 *.aux, *.log, *.bbl），输入后自动保存。' : 'Comma-separated glob patterns.'} stacked>
             <input
               className="dsh-lw-input"
               value={config['latex.clean.fileTypes'].join(', ')}
-              onChange={e => setLocal('latex.clean.fileTypes', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
-              onBlur={() => { void persistConfig(config) }}
+              onChange={e => setAutoSave('latex.clean.fileTypes', e.target.value.split(',').map(s => s.trim()).filter(Boolean))}
+              onBlur={() => { void persistConfig(latestConfigRef.current) }}
             />
-          </SettingRow>
-        </div>
-      ) : null}
-
-      {/* TAB 7: VS Code Import / Export & All Keys */}
-      {tab === 'import' ? (
-        <div className="dsh-lw-settings-rows">
-          <SettingRow
-            label={isZh ? '导入 / 导出 VS Code settings.json' : 'Import / Export VS Code settings.json'}
-            desc={isZh ? '直接粘贴 VS Code 中以 latex-workshop.* 开头的配置片段，一键迁移全部 213 项设置。' : 'Paste latex-workshop.* keys from VS Code settings.json.'}
-            stacked
-          >
-            <textarea
-              className="dsh-lw-textarea"
-              placeholder='{\n  "latex-workshop.latex.outDir": ".output"\n}'
-              value={importText}
-              onChange={e => setImportText(e.target.value)}
-            />
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" className="dsh-lw-btn primary" onClick={() => { void handleImportVsCode() }}>
-                {isZh ? '导入 JSON' : 'Import JSON'}
-              </button>
-              <button type="button" className="dsh-lw-btn subtle" onClick={() => { void handleExportVsCode() }}>
-                {isZh ? '导出当前配置' : 'Export JSON'}
-              </button>
-            </div>
-          </SettingRow>
-
-          <SettingRow
-            label={isZh ? '高级配置全文检索' : 'Inspect All Settings Keys'}
-            desc={isZh ? '快速核对当前生效的所有 latex-workshop.* 配置值。' : 'Search all active configuration keys.'}
-            stacked
-          >
-            <input
-              className="dsh-lw-input"
-              placeholder={isZh ? '输入关键字筛选（如 synctex / html / translation）…' : 'Filter keys…'}
-              value={keySearch}
-              onChange={e => setKeySearch(e.target.value)}
-            />
-            <div style={{ maxHeight: 260, overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
-              {Object.entries(config)
-                .filter(([k]) => k !== 'extra' && (!keySearch.trim() || k.toLowerCase().includes(keySearch.trim().toLowerCase())))
-                .map(([k, v]) => (
-                  <div
-                    key={k}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                      fontSize: 12,
-                      padding: '6px 4px',
-                      borderBottom: '0.5px solid var(--dsw-alias-border-l3, rgba(148,163,184,0.16))',
-                    }}
-                  >
-                    <code style={{ color: 'var(--dsw-alias-label-primary)' }}>latex-workshop.{k}</code>
-                    <code style={{ color: 'var(--dsw-alias-label-secondary)', maxWidth: '52%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {typeof v === 'object' ? JSON.stringify(v) : String(v)}
-                    </code>
-                  </div>
-                ))}
-            </div>
           </SettingRow>
         </div>
       ) : null}

@@ -9,6 +9,8 @@ import type {
   CheckCitesResult,
   CompletionEntry,
   LatexDiagnostic,
+  LatexHistoryDiff,
+  LatexHistoryEntry,
   LatexWorkshopConfig,
   PreviewTheme,
   SyncTexBackwardResult,
@@ -98,6 +100,7 @@ export interface WorkspaceUiState {
   }
   wordcount: WordCountResult | null
   checkcites: CheckCitesResult | null
+  buildFlash: { kind: 'success' | 'error'; durationMs?: number; seq: number } | null
   toast: string | null
   loading: boolean
 }
@@ -241,6 +244,29 @@ export const latexApi = {
       body: JSON.stringify({ engine, isFallback, configOverride, workspace }),
     }),
   envCheck: () => fetchJson<{ tools: ToolEnvCheck[] }>(API_ROUTES.envCheck),
+  historyList: (workspace: string, file?: string) => {
+    const qs = new URLSearchParams({ workspace })
+    if (file) qs.set('file', file)
+    return fetchJson<{ entries: LatexHistoryEntry[] }>(`${API_ROUTES.historyList}?${qs.toString()}`)
+  },
+  historyCheckpoint: (workspace: string, file?: string, label?: string) =>
+    fetchJson<{ entry: LatexHistoryEntry }>(API_ROUTES.historyCheckpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, file, label }),
+    }),
+  historyDiff: (workspace: string, baseId: string, targetId: string | 'current' = 'current') =>
+    fetchJson<LatexHistoryDiff>(API_ROUTES.historyDiff, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, baseId, targetId }),
+    }),
+  historyRestore: (workspace: string, entryId: string) =>
+    fetchJson<{ path: string; content: string; mtimeMs: number }>(API_ROUTES.historyRestore, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, entryId }),
+    }),
 }
 
 function detectHostDarkTheme(): boolean {
@@ -258,6 +284,7 @@ class WorkspaceClientStore {
   private seq = 1
   private initialized = false
   private toastTimer: ReturnType<typeof setTimeout> | null = null
+  private buildFlashTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(workspace: string) {
     const saved = readPersistedLayout(workspace)
@@ -285,6 +312,7 @@ class WorkspaceClientStore {
       completions: { commands: [], environments: [], packages: [], symbols: [], snippets: [], references: [], citations: [], files: [] },
       wordcount: null,
       checkcites: null,
+      buildFlash: null,
       toast: null,
       loading: true,
     }
@@ -520,22 +548,24 @@ class WorkspaceClientStore {
     try {
       const res = await latexApi.build(this.state.workspace, { target, recipeName })
       const refreshed = await latexApi.getProject(this.state.workspace).catch(() => null)
+      const flashSeq = ++this.seq
       this.setState(s => ({
         ...s,
         snapshot: refreshed ?? s.snapshot,
         logs: refreshed ? refreshed.recentLogs : s.logs,
         pdfRev: wantPdf ? s.pdfRev + 1 : s.pdfRev,
         htmlRev: wantHtml ? s.htmlRev + 1 : s.htmlRev,
+        buildFlash: { kind: res.success ? 'success' : 'error', durationMs: res.durationMs, seq: flashSeq },
       }))
-      if (res.success) {
-        this.showToast(`编译完成 · ${res.durationMs}ms`, 2200)
-      } else {
-        this.showToast(res.error || '编译失败，请查看编译日志', 4500)
-      }
+      if (this.buildFlashTimer) clearTimeout(this.buildFlashTimer)
+      this.buildFlashTimer = setTimeout(() => {
+        this.setState(s => (s.buildFlash?.seq === flashSeq ? { ...s, buildFlash: null } : s))
+      }, res.success ? 2800 : 3600)
       return { success: res.success, error: res.error, durationMs: res.durationMs }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       const refreshed = await latexApi.getProject(this.state.workspace).catch(() => null)
+      const flashSeq = ++this.seq
       this.setState(s => ({
         ...s,
         snapshot: refreshed ?? (s.snapshot
@@ -551,8 +581,12 @@ class WorkspaceClientStore {
             }
           : s.snapshot),
         logs: refreshed ? refreshed.recentLogs : s.logs,
+        buildFlash: { kind: 'error', seq: flashSeq },
       }))
-      this.showToast(msg, 4500)
+      if (this.buildFlashTimer) clearTimeout(this.buildFlashTimer)
+      this.buildFlashTimer = setTimeout(() => {
+        this.setState(s => (s.buildFlash?.seq === flashSeq ? { ...s, buildFlash: null } : s))
+      }, 3600)
       return { success: false, error: msg }
     }
   }
@@ -660,6 +694,11 @@ class WorkspaceClientStore {
 
   toggleComposerVisible(): void {
     this.setState(s => ({ ...s, composerVisible: !s.composerVisible }))
+  }
+
+  setComposerVisible(composerVisible: boolean): void {
+    if (this.state.composerVisible === composerVisible) return
+    this.setState(s => ({ ...s, composerVisible }))
   }
 
   private persistLayout(): void {

@@ -168,4 +168,44 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
       else g.__DSH_TRANSPORT__ = prev
     }
   })
+
+  it('serves standalone LaTeX history checkpoint, diff, and restore endpoints', async () => {
+    const mainTex = path.join(tmpWs, 'main.tex')
+    const cpRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/history/checkpoint`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, file: mainTex, label: 'before-edit' }),
+    })
+    expect(cpRes.status).toBe(200)
+    const { entry } = (await cpRes.json()) as { entry: { id: string } }
+
+    // Write modified version via API
+    await fetch(`${baseUrl}/dsh-latex-workshop/api/file/write`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: tmpWs,
+        file: mainTex,
+        content: '\\documentclass{article}\n\\begin{document}\nUpdated line\n\\end{document}\n',
+      }),
+    })
+
+    const diffRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/history/diff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, baseId: entry.id, targetId: 'current' }),
+    })
+    expect(diffRes.status).toBe(200)
+    const diff = (await diffRes.json()) as { added: number; removed: number }
+    expect(diff.added).toBeGreaterThan(0)
+
+    const restoreRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/history/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, entryId: entry.id }),
+    })
+    expect(restoreRes.status).toBe(200)
+    const restored = (await restoreRes.json()) as { content: string }
+    expect(restored.content).toContain('Hello')
+  })
 })

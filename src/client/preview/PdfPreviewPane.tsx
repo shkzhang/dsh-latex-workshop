@@ -24,6 +24,7 @@ export interface PdfPreviewPaneProps {
   lang: PluginLang
   onBuildPdf: () => void
   onReverseSync: (file: string, line: number, column: number) => void
+  onQuote?: (quoteText: string) => void
 }
 
 export function PdfPreviewPane({
@@ -38,6 +39,7 @@ export function PdfPreviewPane({
   lang,
   onBuildPdf,
   onReverseSync,
+  onQuote,
 }: PdfPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const loadedPathRef = useRef<string | undefined>(undefined)
@@ -87,7 +89,16 @@ export function PdfPreviewPane({
   useEffect(() => {
     const onMessage = (ev: MessageEvent): void => {
       if (ev.source !== iframeRef.current?.contentWindow) return
-      const msg = ev.data as { type?: string; page?: number; x?: number; y?: number; file?: string; line?: number; column?: number } | null
+      const msg = ev.data as {
+        type?: string
+        page?: number
+        x?: number
+        y?: number
+        file?: string
+        line?: number
+        column?: number
+        text?: string
+      } | null
       if (!msg || typeof msg !== 'object') return
 
       if (msg.type === 'dsh-lw-synctex-backward-resolved' && msg.file && msg.line) {
@@ -98,11 +109,18 @@ export function PdfPreviewPane({
         void latexApi.synctexBackward(workspace, msg.page, msg.x ?? 0, msg.y ?? 0, pdfPath)
           .then(res => onReverseSync(res.file, res.line, res.column))
           .catch(() => {})
+        return
+      }
+      if (msg.type === 'dsh-lw-quote' && msg.text && onQuote) {
+        const pdfName = pdfPath ? pdfPath.split('/').pop() : 'PDF'
+        const pageTag = msg.page ? ` 第 ${msg.page} 页` : ''
+        const quotedLines = msg.text.trim().split(/\r?\n/).map(l => `> ${l}`).join('\n')
+        onQuote(`引用 PDF 预览 (\`${pdfName}\`${pageTag})：\n${quotedLines}`)
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [workspace, pdfPath, onReverseSync])
+  }, [workspace, pdfPath, onReverseSync, onQuote])
 
   if (!pdfExists || !pdfPath) {
     return (
@@ -117,10 +135,6 @@ export function PdfPreviewPane({
 
   return (
     <div className="dsh-lw-iframe-wrap">
-      <div className="dsh-lw-iframe-header">
-        <span>PDF · {pdfPath.split('/').pop()}</span>
-        <span>{tText(lang, 'pdfHint')}</span>
-      </div>
       <iframe
         ref={iframeRef}
         className="dsh-lw-iframe"

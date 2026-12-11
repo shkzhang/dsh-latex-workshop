@@ -21,6 +21,7 @@ export interface HtmlPreviewPaneProps {
   lang: PluginLang
   onBuildHtml: () => void
   onJumpToSource: (file: string, line: number) => void
+  onQuote?: (quoteText: string) => void
 }
 
 export function HtmlPreviewPane({
@@ -35,6 +36,7 @@ export function HtmlPreviewPane({
   lang,
   onBuildHtml,
   onJumpToSource,
+  onQuote,
 }: HtmlPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
 
@@ -64,15 +66,21 @@ export function HtmlPreviewPane({
   useEffect(() => {
     const onMessage = (ev: MessageEvent): void => {
       if (ev.source !== iframeRef.current?.contentWindow) return
-      const msg = ev.data as { type?: string; title?: string } | null
+      const msg = ev.data as { type?: string; title?: string; text?: string; heading?: string } | null
       if (msg?.type === 'dsh-lw-html-heading-click' && msg.title) {
         const hit = findOutlineByTitle(outline, msg.title)
         if (hit) onJumpToSource(hit.file, hit.line)
+        return
+      }
+      if (msg?.type === 'dsh-lw-quote' && msg.text && onQuote) {
+        const ctx = msg.heading ? ` (${msg.heading})` : ''
+        const quotedLines = msg.text.trim().split(/\r?\n/).map(l => `> ${l}`).join('\n')
+        onQuote(`引用 HTML 预览${ctx}：\n${quotedLines}`)
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [outline, onJumpToSource])
+  }, [outline, onJumpToSource, onQuote])
 
   if (!htmlExists || !htmlPath) {
     return (
@@ -87,10 +95,6 @@ export function HtmlPreviewPane({
 
   return (
     <div className="dsh-lw-iframe-wrap">
-      <div className="dsh-lw-iframe-header">
-        <span>HTML · {htmlPath.split('/').pop()}</span>
-        <span>{tText(lang, 'htmlHint')}</span>
-      </div>
       <iframe
         ref={iframeRef}
         className="dsh-lw-iframe"

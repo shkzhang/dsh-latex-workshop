@@ -8,7 +8,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { API_ROUTES, ROUTE_PREFIX, WS_PATH } from '../shared/routes.js'
-import { exportVsCodeSettings, redactConfigForClient } from '../shared/config-schema.js'
+import { exportVsCodeSettings, mergeLatexConfig, redactConfigForClient } from '../shared/config-schema.js'
 import type {
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
@@ -384,7 +384,7 @@ async function handleHttp(
       configOverride?: Partial<LatexWorkshopConfig>
     }>(req)
     const baseCfg = deps.configStore.getConfig(body.workspace)
-    const effectiveCfg = body.configOverride ? { ...baseCfg, ...body.configOverride } : baseCfg
+    const effectiveCfg = body.configOverride ? mergeLatexConfig(baseCfg, body.configOverride) : baseCfg
     const result = await deps.translationService.testConnection(body.engine, effectiveCfg, Boolean(body.isFallback))
     return sendJson(res, 200, result)
   }
@@ -474,6 +474,39 @@ async function handleHttp(
     const redacted = redactConfigForClient(config)
     broadcast({ type: 'config-updated', workspace: body.workspace, config: redacted })
     return sendJson(res, 200, { config: redacted, importedKeys })
+  }
+
+  // Standalone LaTeX History & Diff
+  if (pathname === API_ROUTES.historyList && method === 'GET') {
+    const workspace = url.searchParams.get('workspace')
+    if (!workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const file = url.searchParams.get('file') ?? undefined
+    const proj = deps.workspaceManager.getOrCreate(workspace)
+    return sendJson(res, 200, { entries: proj.listHistory(file) })
+  }
+
+  if (pathname === API_ROUTES.historyCheckpoint && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; file?: string; label?: string }>(req)
+    if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const entry = proj.createHistoryCheckpoint(body.file, body.label)
+    return sendJson(res, 200, { entry })
+  }
+
+  if (pathname === API_ROUTES.historyDiff && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; baseId: string; targetId?: string | 'current' }>(req)
+    if (!body.workspace || !body.baseId) return sendJson(res, 400, { error: 'workspace and baseId are required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const diff = proj.diffHistory(body.baseId, body.targetId ?? 'current')
+    return sendJson(res, 200, diff)
+  }
+
+  if (pathname === API_ROUTES.historyRestore && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; entryId: string }>(req)
+    if (!body.workspace || !body.entryId) return sendJson(res, 400, { error: 'workspace and entryId are required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const restored = proj.restoreHistory(body.entryId)
+    return sendJson(res, 200, restored)
   }
 
   // Toolchain environment health check

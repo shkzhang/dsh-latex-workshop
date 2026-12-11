@@ -20,7 +20,7 @@ import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.
 import { SettingsPage, type CredentialsRemoteLike } from './settings/SettingsPage.js'
 import { LATEX_WORKSHOP_CSS } from './styles.js'
 import { LatexToolCard } from './tool-cards/LatexToolCard.js'
-import { LatexWorkbench } from './workbench/LatexWorkbench.js'
+import { LatexWorkbench, type AiWorkStatus } from './workbench/LatexWorkbench.js'
 import { TexFileTab } from './workbench/TexFileTab.js'
 
 declare const __DSH_LATEX_BUILD_TS__: string
@@ -55,6 +55,132 @@ interface SessionHookLike {
   (selector: (state: { byId: Record<string, { cwd?: string }> }) => string | undefined): string | undefined
 }
 
+interface SessionBindingLike {
+  session?: {
+    getSnapshot(): {
+      running?: boolean
+      pendingSubmissions?: readonly unknown[]
+      lastAgentError?: string | null
+    }
+    subscribe(listener: () => void): () => void
+  }
+}
+
+interface SessionsServiceLike {
+  scope?(sessionId: string): Context
+  binding?(sessionId: string): SessionBindingLike | undefined
+}
+
+interface ConversationServiceLike {
+  input?: {
+    for?(actx: Context): {
+      setDraft?(text: string): void
+      focus?(): void
+      state?: { getSnapshot(): { draft?: string } }
+    }
+  }
+}
+
+function useSessionAiStatus(sessions?: SessionsServiceLike, sessionId?: string): AiWorkStatus {
+  const [status, setStatus] = useState<AiWorkStatus>({
+    running: false,
+    pendingCount: 0,
+    elapsedSec: 0,
+    justFinished: false,
+    lastError: null,
+  })
+
+  useEffect(() => {
+    const face = sessionId ? sessions?.binding?.(sessionId)?.session : undefined
+    if (!face) return
+    let startedAt = face.getSnapshot().running ? Date.now() : 0
+    let wasRunning = Boolean(face.getSnapshot().running)
+    let finishedTimer: ReturnType<typeof setTimeout> | null = null
+
+    const sync = (): void => {
+      const snap = face.getSnapshot()
+      const running = Boolean(snap.running)
+      const pendingCount = snap.pendingSubmissions?.length ?? 0
+      const lastError = snap.lastAgentError ?? null
+      if (running && !wasRunning) {
+        startedAt = Date.now()
+      }
+      const justFinished = !running && wasRunning
+      wasRunning = running
+      setStatus(prev => ({
+        running,
+        pendingCount,
+        elapsedSec: running && startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0,
+        justFinished: justFinished ? true : (running ? false : prev.justFinished),
+        lastError,
+      }))
+      if (justFinished) {
+        if (finishedTimer) clearTimeout(finishedTimer)
+        finishedTimer = setTimeout(() => {
+          setStatus(prev => ({ ...prev, justFinished: false }))
+        }, 5000)
+      }
+    }
+
+    sync()
+    const unsub = face.subscribe(sync)
+    const tick = setInterval(() => {
+      if (wasRunning && startedAt) {
+        setStatus(prev => (prev.running
+          ? { ...prev, elapsedSec: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) }
+          : prev))
+      }
+    }, 1000)
+
+    return () => {
+      unsub()
+      clearInterval(tick)
+      if (finishedTimer) clearTimeout(finishedTimer)
+    }
+  }, [sessions, sessionId])
+
+  return status
+}
+
+function appendQuoteToComposer(
+  quoteText: string,
+  sessions?: SessionsServiceLike,
+  conversation?: ConversationServiceLike,
+  sessionId?: string,
+): boolean {
+  const cleaned = quoteText.trim()
+  if (!cleaned) return false
+  // 1. Official DSH conversation.input facade
+  try {
+    if (sessionId && sessions?.scope && conversation?.input?.for) {
+      const facade = conversation.input.for(sessions.scope(sessionId))
+      if (facade?.setDraft) {
+        const prev = facade.state?.getSnapshot?.().draft ?? ''
+        const next = prev.trim() ? `${prev.trimEnd()}\n\n${cleaned}\n` : `${cleaned}\n`
+        facade.setDraft(next)
+        setTimeout(() => { facade.focus?.() }, 40)
+        return true
+      }
+    }
+  } catch {
+    // Fall through to DOM fallback.
+  }
+
+  // 2. Fallback: focus Lexical [data-composer-input] directly after composer opens
+  setTimeout(() => {
+    const editor = document.querySelector<HTMLElement>('[data-composer-input]')
+    if (editor) {
+      editor.focus()
+      try {
+        document.execCommand('insertText', false, `${cleaned}\n`)
+        return
+      } catch { /* ignore */ }
+    }
+    void navigator.clipboard?.writeText(cleaned).catch(() => {})
+  }, 60)
+  return true
+}
+
 interface TabInfoHookLike {
   (): {
     tab: {
@@ -80,12 +206,23 @@ function ConversationLatexTab(props: {
   sessionId?: string
   useSessions?: SessionHookLike
   locale?: LocaleServiceLike
+  sessions?: SessionsServiceLike
+  conversation?: ConversationServiceLike
 }) {
   const lang = usePluginLang(props.locale)
   const cwd = props.useSessions && props.sessionId
     ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
     : undefined
-  return <LatexWorkbench workspace={cwd} surface="tab" lang={lang} />
+  const aiStatus = useSessionAiStatus(props.sessions, props.sessionId)
+  return (
+    <LatexWorkbench
+      workspace={cwd}
+      surface="tab"
+      lang={lang}
+      aiStatus={aiStatus}
+      onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
+    />
+  )
 }
 
 function SidebarWorkbenchTab(props: {
@@ -93,18 +230,23 @@ function SidebarWorkbenchTab(props: {
   useSessions?: SessionHookLike
   useTabInfo?: TabInfoHookLike
   locale?: LocaleServiceLike
+  sessions?: SessionsServiceLike
+  conversation?: ConversationServiceLike
 }) {
   const lang = usePluginLang(props.locale)
   const cwd = props.useSessions && props.sessionId
     ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
     : undefined
   const tabInfo = props.useTabInfo?.()
+  const aiStatus = useSessionAiStatus(props.sessions, props.sessionId)
 
   return (
     <LatexWorkbench
       workspace={cwd}
       surface="sidebar"
       lang={lang}
+      aiStatus={aiStatus}
+      onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
       onOpenExternalFile={(filePath, line) => {
         if (!props.sessionId || !tabInfo) return
         const addr = buildSessionFileAddress(props.sessionId, cwd, filePath)
@@ -165,6 +307,8 @@ export function apply(ctx: Context): void {
   const locale = ctx.get('locale') as LocaleServiceLike | undefined
   const slots = ctx.get('slots') as SlotsApiLike | undefined
   const credentials = ctx.get('remote.credentials') as CredentialsRemoteLike | undefined
+  const getSessions = () => ctx.get('sessions') as SessionsServiceLike | undefined
+  const getConversation = () => ctx.get('conversation') as ConversationServiceLike | undefined
 
   // Inject plugin stylesheet
   ctx.effect(() => {
@@ -186,7 +330,7 @@ export function apply(ctx: Context): void {
     id: 'latex',
     order: 25,
     label: () => tText(getLang(locale), 'tabLabel'),
-    inject: () => ({ locale }),
+    inject: () => ({ locale, sessions: getSessions(), conversation: getConversation() }),
   }, ConversationLatexTab)), 'dsh-latex-workshop: conversation.view tab')
 
   // 2. Settings Section (`settings.section` + `plugins.bundle.config`)
@@ -239,7 +383,7 @@ export function apply(ctx: Context): void {
       owner.effect(() => ownerSlots.inject('sidebar.right.pane.tab', () => ownerSlots.register({
         name: 'sidebar.right.pane.tab',
         key: SIDEBAR_WORKBENCH_ID,
-        inject: () => ({ locale }),
+        inject: () => ({ locale, sessions: getSessions(), conversation: getConversation() }),
       }, SidebarWorkbenchTab)), 'dsh-latex-workshop: sidebar workbench body')
 
       // 4b. Multi-File Resource Tab claiming *.tex / *.bib / *.cls / *.sty clicked in DSH 「文件」 tree!

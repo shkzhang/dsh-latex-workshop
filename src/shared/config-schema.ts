@@ -10,11 +10,20 @@ function mergeEngine(
   patch: Partial<TranslationEngineSettings> | undefined,
 ): TranslationEngineSettings {
   if (!patch) return { ...base }
-  return {
+  const next: TranslationEngineSettings = {
     ...base,
     ...patch,
     extraBody: patch.extraBody !== undefined ? { ...patch.extraBody } : { ...(base.extraBody ?? {}) },
   }
+  // Never overwrite an already-stored secret key with a redacted placeholder ('***') or blank string.
+  if (patch.apiKey === '***' || patch.apiKey === '') {
+    if (base.apiKey && base.apiKey !== '***') {
+      next.apiKey = base.apiKey
+    } else if (patch.apiKey === '***') {
+      delete next.apiKey
+    }
+  }
+  return next
 }
 
 /**

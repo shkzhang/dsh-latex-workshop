@@ -380,11 +380,71 @@ function injectOverlayStyles() {
       color: #2563eb;
       font-weight: 500;
     }
+    /* Ultra-thin borderless theme-aware scrollbars inside PDF.js viewer */
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; border: none; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; border: none; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
+    ::-webkit-scrollbar-corner { background: transparent; }
+    #dsh-pdf-quote-btn {
+      position: fixed;
+      z-index: 10000;
+      display: none;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 11px;
+      border: 0.5px solid rgba(148, 163, 184, 0.35);
+      border-radius: 999px;
+      background: rgba(24, 24, 27, 0.92);
+      color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+      backdrop-filter: blur(10px);
+    }
+    #dsh-pdf-quote-btn:hover { background: #4c6ef5; border-color: #4c6ef5; color: #fff; }
   \`;
   document.head.appendChild(style);
   const card = document.createElement('div');
   card.id = 'dsh-pdf-translate-card';
   document.body.appendChild(card);
+  const quoteBtn = document.createElement('button');
+  quoteBtn.id = 'dsh-pdf-quote-btn';
+  quoteBtn.type = 'button';
+  quoteBtn.textContent = '💬 引用到对话';
+  document.body.appendChild(quoteBtn);
+  let lastQuote = { text: '', page: 0 };
+  const hideQuote = () => { quoteBtn.style.display = 'none'; };
+  document.addEventListener('mouseup', () => {
+    setTimeout(() => {
+      const sel = window.getSelection ? window.getSelection() : null;
+      const text = sel ? sel.toString().trim() : '';
+      if (!sel || sel.rangeCount === 0 || text.length < 2) { hideQuote(); return; }
+      const range = sel.getRangeAt(0);
+      const rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) { hideQuote(); return; }
+      const node = sel.anchorNode && sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+      const pageEl = node && node.closest ? node.closest('.page') : null;
+      const page = pageEl ? parseInt(pageEl.getAttribute('data-page-number') || '0', 10) : 0;
+      lastQuote = { text, page };
+      quoteBtn.style.left = Math.max(8, Math.min(window.innerWidth - 124, rect.left + rect.width / 2 - 54)) + 'px';
+      quoteBtn.style.top = Math.max(8, rect.top - 36) + 'px';
+      quoteBtn.style.display = 'inline-flex';
+    }, 10);
+  });
+  document.addEventListener('mousedown', ev => {
+    if (ev.target !== quoteBtn) hideQuote();
+  });
+  quoteBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    if (lastQuote.text) {
+      window.parent.postMessage({ type: 'dsh-lw-quote', source: 'pdf', text: lastQuote.text, page: lastQuote.page }, '*');
+    }
+    hideQuote();
+  });
 }
 
 function showTranslationCard(html, meta) {
@@ -632,6 +692,32 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
     margin-left: 6px;
   }
   h1, h2, h3, h4 { cursor: pointer; }
+  /* Ultra-thin borderless theme-aware scrollbars */
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; border: none; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 999px; border: none; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  #dsh-html-quote-btn {
+    position: fixed;
+    z-index: 10000;
+    display: none;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 11px;
+    border: 0.5px solid rgba(148, 163, 184, 0.35);
+    border-radius: 999px;
+    background: rgba(24, 24, 27, 0.92);
+    color: #f4f4f5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+    backdrop-filter: blur(10px);
+  }
+  #dsh-html-quote-btn:hover { background: #4c6ef5; border-color: #4c6ef5; color: #fff; }
 </style>
 <script>
 (function() {
@@ -697,6 +783,48 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
   window.addEventListener('DOMContentLoaded', () => {
     applyTheme(${JSON.stringify(theme)});
     if (translationActive) void runTranslation();
+    const quoteBtn = document.createElement('button');
+    quoteBtn.id = 'dsh-html-quote-btn';
+    quoteBtn.type = 'button';
+    quoteBtn.textContent = '💬 引用到对话';
+    document.body.appendChild(quoteBtn);
+    let lastQuote = { text: '', heading: '' };
+    const hideQuote = () => { quoteBtn.style.display = 'none'; };
+    const nearestHeading = (node) => {
+      let el = node && node.nodeType === 1 ? node : node?.parentElement;
+      while (el && el !== document.body) {
+        let prev = el.previousElementSibling;
+        while (prev) {
+          if (/^H[1-4]$/.test(prev.tagName)) return prev.textContent.trim();
+          prev = prev.previousElementSibling;
+        }
+        el = el.parentElement;
+      }
+      return '';
+    };
+    document.addEventListener('mouseup', () => {
+      setTimeout(() => {
+        const sel = window.getSelection ? window.getSelection() : null;
+        const text = sel ? sel.toString().trim() : '';
+        if (!sel || sel.rangeCount === 0 || text.length < 2) { hideQuote(); return; }
+        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        if (!rect || (rect.width === 0 && rect.height === 0)) { hideQuote(); return; }
+        lastQuote = { text, heading: nearestHeading(sel.anchorNode) };
+        quoteBtn.style.left = Math.max(8, Math.min(window.innerWidth - 124, rect.left + rect.width / 2 - 54)) + 'px';
+        quoteBtn.style.top = Math.max(8, rect.top - 36) + 'px';
+        quoteBtn.style.display = 'inline-flex';
+      }, 10);
+    });
+    document.addEventListener('mousedown', ev => {
+      if (ev.target !== quoteBtn) hideQuote();
+    });
+    quoteBtn.addEventListener('mousedown', ev => {
+      ev.preventDefault();
+      if (lastQuote.text) {
+        window.parent.postMessage({ type: 'dsh-lw-quote', source: 'html', text: lastQuote.text, heading: lastQuote.heading }, '*');
+      }
+      hideQuote();
+    });
     document.body.addEventListener('click', ev => {
       const heading = ev.target && ev.target.closest ? ev.target.closest('h1, h2, h3, h4') : null;
       if (heading) {

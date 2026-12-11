@@ -305,6 +305,42 @@ export interface PdfTranslationResponsePayload {
   fallback?: boolean
 }
 
+export type HistorySource = 'save' | 'ai-change' | 'build' | 'checkpoint' | 'restore-backup'
+
+export interface LatexHistoryEntry {
+  id: string
+  file: string
+  relativePath: string
+  timestamp: number
+  source: HistorySource
+  label?: string
+  hash: string
+  bytes: number
+  added: number
+  removed: number
+}
+
+export interface DiffLine {
+  type: 'equal' | 'add' | 'del'
+  oldLine?: number
+  newLine?: number
+  text: string
+}
+
+export interface LatexHistoryDiff {
+  file: string
+  relativePath: string
+  baseId: string
+  baseLabel: string
+  baseTimestamp: number
+  targetId: string
+  targetLabel: string
+  targetTimestamp: number
+  added: number
+  removed: number
+  lines: DiffLine[]
+}
+
 export type WsServerEvent =
   | { type: 'snapshot'; workspace: string; snapshot: WorkspaceProjectSnapshot }
   | { type: 'log'; workspace: string; line: string; channel: 'pdf' | 'html' | 'system' }

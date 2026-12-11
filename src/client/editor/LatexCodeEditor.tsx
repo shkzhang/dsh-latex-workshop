@@ -3,7 +3,8 @@
  * autocomplete (\cmd, \begin, \ref, \cite, \usepackage, \input), diagnostics lint,
  * Cmd/Ctrl+S save, and Cmd/Ctrl+Click SyncTeX forward jump.
  */
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { MessageSquareQuote } from 'lucide-react'
 import { EditorState, Compartment } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
@@ -33,6 +34,7 @@ export interface LatexCodeEditorProps {
   onChange: (next: string) => void
   onSave: () => void
   onSyncForward?: (line: number, column: number) => void
+  onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
 }
 
 const latexStreamLanguage = StreamLanguage.define<{ inMath: boolean }>({
@@ -95,21 +97,31 @@ export function LatexCodeEditor({
   onChange,
   onSave,
   onSyncForward,
+  onQuoteSelection,
 }: LatexCodeEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
   const onChangeRef = useRef(onChange)
   const onSaveRef = useRef(onSave)
   const onSyncRef = useRef(onSyncForward)
+  const onQuoteRef = useRef(onQuoteSelection)
   const diagnosticsRef = useRef(diagnostics)
   const completionsRef = useRef(completions)
   const wrapCompartment = useRef(new Compartment())
   const themeCompartment = useRef(new Compartment())
   const applyingExternal = useRef(false)
+  const [selectionPopup, setSelectionPopup] = useState<{
+    top: number
+    left: number
+    text: string
+    startLine: number
+    endLine: number
+  } | null>(null)
 
   onChangeRef.current = onChange
   onSaveRef.current = onSave
   onSyncRef.current = onSyncForward
+  onQuoteRef.current = onQuoteSelection
   diagnosticsRef.current = diagnostics
   completionsRef.current = completions
 
@@ -225,6 +237,20 @@ export function LatexCodeEditor({
               return true
             },
           },
+          {
+            key: 'Mod-Shift-l',
+            run: view => {
+              const sel = view.state.selection.main
+              if (sel.empty || !onQuoteRef.current) return false
+              const text = view.state.sliceDoc(sel.from, sel.to).trim()
+              if (!text) return false
+              const startLine = view.state.doc.lineAt(sel.from).number
+              const endLine = view.state.doc.lineAt(sel.to).number
+              onQuoteRef.current({ text, startLine, endLine })
+              setSelectionPopup(null)
+              return true
+            },
+          },
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
@@ -245,6 +271,29 @@ export function LatexCodeEditor({
         EditorView.updateListener.of(update => {
           if (update.docChanged && !applyingExternal.current) {
             onChangeRef.current(update.state.doc.toString())
+          }
+          if (update.selectionSet || update.viewportChanged) {
+            const sel = update.state.selection.main
+            if (sel.empty || !onQuoteRef.current) {
+              setSelectionPopup(null)
+              return
+            }
+            const text = update.state.sliceDoc(sel.from, sel.to).trim()
+            if (text.length < 2) {
+              setSelectionPopup(null)
+              return
+            }
+            const coords = update.view.coordsAtPos(sel.to) ?? update.view.coordsAtPos(sel.from)
+            const wrapRect = container.getBoundingClientRect()
+            if (!coords) {
+              setSelectionPopup(null)
+              return
+            }
+            const startLine = update.state.doc.lineAt(sel.from).number
+            const endLine = update.state.doc.lineAt(sel.to).number
+            const top = Math.max(8, Math.min(wrapRect.height - 36, coords.bottom - wrapRect.top + 6))
+            const left = Math.max(8, Math.min(wrapRect.width - 128, coords.left - wrapRect.left))
+            setSelectionPopup({ top, left, text, startLine, endLine })
           }
         }),
       ],
@@ -308,7 +357,29 @@ export function LatexCodeEditor({
     view.focus()
   }, [insertSnippet?.seq])
 
-  return <div ref={hostRef} className="dsh-lw-editor-wrap" />
+  return (
+    <div ref={hostRef} className="dsh-lw-editor-wrap" style={{ position: 'relative' }}>
+      {selectionPopup && onQuoteSelection ? (
+        <button
+          type="button"
+          className="dsh-lw-quote-pill"
+          style={{ top: selectionPopup.top, left: selectionPopup.left }}
+          onMouseDown={ev => {
+            ev.preventDefault()
+            onQuoteSelection({
+              text: selectionPopup.text,
+              startLine: selectionPopup.startLine,
+              endLine: selectionPopup.endLine,
+            })
+            setSelectionPopup(null)
+          }}
+        >
+          <MessageSquareQuote size={13} />
+          <span>引用到对话</span>
+        </button>
+      ) : null}
+    </div>
+  )
 }
 
 function buildEditorTheme(fontSize: number) {

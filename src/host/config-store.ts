@@ -116,24 +116,13 @@ export class LatexConfigStore {
         return {}
       }
     }
-    // Auto-read workspace .vscode/settings.json latex-workshop.* keys as initial defaults if present
-    const vscodeSettings = path.join(absWorkspace, '.vscode', 'settings.json')
-    if (fs.existsSync(vscodeSettings)) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(vscodeSettings, 'utf-8')) as Record<string, unknown>
-        const { config, importedKeys } = importVsCodeSettings(raw, DEFAULT_CONFIG)
-        if (importedKeys.length > 0) return config
-      } catch {
-        return {}
-      }
-    }
     return {}
   }
 
   private persistJson(targetPath: string, data: unknown): void {
     fs.mkdirSync(path.dirname(targetPath), { recursive: true })
     const tmp = `${targetPath}.tmp-${process.pid}`
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf-8')
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 })
     fs.renameSync(tmp, targetPath)
   }
 }

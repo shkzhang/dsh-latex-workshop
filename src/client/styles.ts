@@ -5,17 +5,50 @@
  */
 export const LATEX_WORKSHOP_CSS = `
 /* ============================================================================
-   1. Collapsible Bottom Composer & Width Handle Control on Full LaTeX Tab
+   1. Full-Viewport LaTeX Tab Layout, Zero Top Gap & Overlay Composer (Zero Double Scrollbar)
    ============================================================================ */
+/* Lock outer conversation scrollport so showing/hiding the composer NEVER creates an outer scrollbar */
+[data-conversation-scroll]:has([data-dsh-latex-full="true"]) {
+  overflow: hidden !important;
+  scrollbar-gutter: auto !important;
+  margin-right: 0 !important;
+}
+
+[data-slot="conversation.session"]:has([data-dsh-latex-full="true"]),
+[data-dsh-claude-part~="view-area"]:has([data-dsh-latex-full="true"]) {
+  flex: 1 1 0 !important;
+  min-height: 0 !important;
+  height: 100% !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  overflow: hidden !important;
+  display: flex !important;
+  flex-direction: column !important;
+}
+
+/* Remove extra whitespace beneath the DSH conversation header when LaTeX tab is active */
+[data-phase]:has([data-dsh-latex-full="true"]) [data-dsh-claude-part~="conversation-header"] {
+  padding-top: 6px !important;
+  padding-bottom: 4px !important;
+  min-height: 0 !important;
+}
+
+/* Hide composer completely when collapsed */
 :is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-composer-seat],
 :is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-dsh-claude-part~="composer-seat"] {
   display: none !important;
 }
 
-/* Remove the 40px bottom transcript clearance while the composer is collapsed */
-[data-dsh-claude-part~="view-area"]:has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) {
-  padding-bottom: 0 !important;
-  height: 100% !important;
+/* Float composer cleanly over the bottom when expanded (zero page scroll, zero layout shift) */
+:is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="visible"]) [data-composer-seat],
+:is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="visible"]) [data-dsh-claude-part~="composer-seat"] {
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  z-index: 24 !important;
+  background: linear-gradient(to top, var(--dsw-alias-bg-base, #18181b) 72%, transparent) !important;
+  padding-top: 12px !important;
 }
 
 /* Hide column width drag handles on the full-canvas LaTeX Tab */
@@ -24,7 +57,7 @@ export const LATEX_WORKSHOP_CSS = `
 }
 
 /* ============================================================================
-   2. Root Workbench Tokens (100% Native DSH --dsw-alias-* Binding)
+   2. Root Workbench Tokens & Ultra-Thin Borderless Theme-Harmonized Scrollbars
    ============================================================================ */
 .dsh-lw-root {
   --lw-bg: var(--dsw-alias-bg-base, #ffffff);
@@ -34,7 +67,7 @@ export const LATEX_WORKSHOP_CSS = `
   --lw-fg: var(--dsw-alias-label-primary, #111827);
   --lw-fg-secondary: var(--dsw-alias-label-secondary, #6b7280);
   --lw-fg-tertiary: var(--dsw-alias-label-tertiary, #9ca3af);
-  --lw-border: var(--dsw-alias-border-l3, rgba(148, 163, 184, 0.22));
+  --lw-border: var(--dsw-alias-border-l3, rgba(148, 163, 184, 0.2));
   --lw-border-strong: var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.34));
   --lw-accent: var(--dsw-alias-brand-primary, var(--dsw-alias-state-active-primary, #4c6ef5));
   --lw-accent-text: var(--dsw-alias-brand-text, #ffffff);
@@ -42,7 +75,10 @@ export const LATEX_WORKSHOP_CSS = `
   --lw-success: #22c55e;
   --lw-warn: #f59e0b;
   --lw-danger: #ef4444;
+  --lw-scroll-thumb: color-mix(in srgb, var(--lw-fg-tertiary) 32%, transparent);
+  --lw-scroll-thumb-hover: color-mix(in srgb, var(--lw-fg-secondary) 52%, transparent);
 
+  position: relative;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -57,7 +93,35 @@ export const LATEX_WORKSHOP_CSS = `
   box-sizing: border-box;
 }
 
-.dsh-lw-root * { box-sizing: border-box; }
+.dsh-lw-root * {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--lw-scroll-thumb) transparent;
+}
+.dsh-lw-root *::-webkit-scrollbar,
+.dsh-lw-settings *::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.dsh-lw-root *::-webkit-scrollbar-track,
+.dsh-lw-settings *::-webkit-scrollbar-track {
+  background: transparent;
+  border: none;
+}
+.dsh-lw-root *::-webkit-scrollbar-thumb,
+.dsh-lw-settings *::-webkit-scrollbar-thumb {
+  background: var(--lw-scroll-thumb, rgba(148, 163, 184, 0.28));
+  border-radius: 999px;
+  border: none;
+}
+.dsh-lw-root *::-webkit-scrollbar-thumb:hover,
+.dsh-lw-settings *::-webkit-scrollbar-thumb:hover {
+  background: var(--lw-scroll-thumb-hover, rgba(148, 163, 184, 0.5));
+}
+.dsh-lw-root *::-webkit-scrollbar-corner,
+.dsh-lw-settings *::-webkit-scrollbar-corner {
+  background: transparent;
+}
 
 [data-ds-dark-theme] .dsh-lw-root,
 [data-ds-dark-theme] .dsh-lw-settings {
@@ -65,15 +129,172 @@ export const LATEX_WORKSHOP_CSS = `
 }
 
 /* ============================================================================
-   3. Sleek Single-Row Workbench Toolbar
+   3. Unified Single-Row Ultra-Compact Top Bar & Animated Split Compile Button
    ============================================================================ */
+.dsh-lw-topbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  height: 36px;
+  padding: 0 8px;
+  border-bottom: 0.5px solid var(--lw-border);
+  background: var(--lw-bg);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 12;
+}
+
+.dsh-lw-inline-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dsh-lw-inline-tabs::-webkit-scrollbar { display: none; }
+
+.dsh-lw-root-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--lw-accent);
+  flex-shrink: 0;
+}
+
+.dsh-lw-select.compact-root {
+  height: 24px;
+  max-width: 140px;
+  padding: 0 18px 0 7px;
+  font-size: 11.5px;
+}
+
+/* Animated Split Compile Button */
+.dsh-lw-compile-split {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.dsh-lw-compile-main {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  min-width: 66px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 7px 0 0 7px;
+  background: var(--lw-accent);
+  color: var(--lw-accent-text);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.24s ease, filter 0.16s ease, transform 0.15s ease;
+}
+.dsh-lw-compile-main:hover:not(:disabled) { filter: brightness(1.08); }
+.dsh-lw-compile-main:disabled { opacity: 0.55; cursor: not-allowed; }
+.dsh-lw-compile-main.building {
+  background: color-mix(in srgb, var(--lw-accent) 82%, var(--lw-bg-layer2));
+}
+.dsh-lw-compile-main.success {
+  background: #16a34a;
+  color: #ffffff;
+}
+.dsh-lw-compile-main.error {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.dsh-lw-compile-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 26px;
+  border: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 0 7px 7px 0;
+  background: var(--lw-accent);
+  color: var(--lw-accent-text);
+  cursor: pointer;
+  transition: filter 0.14s ease, background-color 0.18s ease;
+}
+.dsh-lw-compile-caret:hover { filter: brightness(1.12); }
+.dsh-lw-compile-caret.danger { background: #dc2626; }
+
+@keyframes dshLwSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes dshLwPop {
+  0% { transform: scale(0.6); opacity: 0.2; }
+  65% { transform: scale(1.15); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+.dsh-lw-spin { animation: dshLwSpin 0.9s linear infinite; }
+.dsh-lw-pop { animation: dshLwPop 0.28s ease-out both; }
+
+.dsh-lw-popover-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  min-width: 210px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 10px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.dsh-lw-popover-section {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--lw-fg-tertiary);
+  padding: 4px 8px 2px;
+}
+.dsh-lw-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lw-fg);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dsh-lw-popover-item:hover { background: var(--lw-hover); }
+.dsh-lw-popover-item.active { color: var(--lw-accent); font-weight: 600; }
+.dsh-lw-popover-divider {
+  height: 0.5px;
+  background: var(--lw-border);
+  margin: 4px 4px;
+}
+
 .dsh-lw-toolbar {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
   gap: 6px;
-  min-height: 40px;
-  padding: 5px 12px;
+  min-height: 36px;
+  padding: 4px 10px;
   border-bottom: 0.5px solid var(--lw-border);
   background: var(--lw-bg);
   flex-shrink: 0;
@@ -85,27 +306,27 @@ export const LATEX_WORKSHOP_CSS = `
 .dsh-lw-toolbar-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex-shrink: 0;
 }
 
 .dsh-lw-divider-v {
   width: 1px;
-  height: 16px;
+  height: 14px;
   background: var(--lw-border);
-  margin: 0 2px;
+  margin: 0 1px;
   flex-shrink: 0;
 }
 
-.dsh-lw-spacer { flex: 1; min-width: 8px; }
+.dsh-lw-spacer { flex: 1; min-width: 6px; }
 
 .dsh-lw-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 10px;
+  height: 26px;
+  padding: 0 9px;
   border-radius: 7px;
   border: 0.5px solid transparent;
   background: transparent;
@@ -126,7 +347,7 @@ export const LATEX_WORKSHOP_CSS = `
   cursor: not-allowed;
 }
 .dsh-lw-btn.icon-only {
-  width: 28px;
+  width: 26px;
   padding: 0;
 }
 .dsh-lw-btn.subtle {
@@ -235,7 +456,7 @@ export const LATEX_WORKSHOP_CSS = `
 }
 
 .dsh-lw-rail {
-  width: 242px;
+  width: 232px;
   flex-shrink: 0;
   border-right: 0.5px solid var(--lw-border);
   background: var(--lw-bg);
@@ -246,26 +467,30 @@ export const LATEX_WORKSHOP_CSS = `
 
 .dsh-lw-rail-tabs {
   display: flex;
-  padding: 6px 8px;
+  padding: 5px 6px;
   gap: 2px;
   border-bottom: 0.5px solid var(--lw-border);
 }
 .dsh-lw-rail-tabs button {
+  position: relative;
   flex: 1;
-  height: 26px;
-  padding: 0 4px;
+  min-width: 0;
+  height: 24px;
+  padding: 0 3px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--lw-fg-secondary);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
   font-family: inherit;
   cursor: pointer;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 3px;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 .dsh-lw-rail-tabs button:hover {
   background: var(--lw-hover);
@@ -276,52 +501,73 @@ export const LATEX_WORKSHOP_CSS = `
   color: var(--lw-fg);
   font-weight: 600;
 }
+.dsh-lw-rail-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--lw-danger);
+  flex-shrink: 0;
+}
 
 .dsh-lw-rail-subhead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border-bottom: 0.5px solid var(--lw-border);
-  font-size: 11.5px;
+  font-size: 11px;
+  color: var(--lw-fg-tertiary);
+}
+.dsh-lw-rail-count {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--lw-bg-layer2);
   color: var(--lw-fg-secondary);
 }
 
 .dsh-lw-rail-body {
   flex: 1;
-  overflow: auto;
-  padding: 6px 6px 12px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 6px 14px;
 }
 
-/* Directory Tree matching packages/client/ui-sidebar-files/FilesBody.module.css */
-.dsh-lw-tree-level {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+/* Arrowless Minimalist Directory Tree */
+.dsh-lw-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
-.dsh-lw-tree-level .dsh-lw-tree-level {
-  padding-left: 14px;
+.dsh-lw-tree-children {
+  position: relative;
 }
 .dsh-lw-tree-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   width: 100%;
   min-width: 0;
-  padding: 5px 8px;
+  height: 28px;
+  padding: 0 8px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   background: transparent;
-  color: var(--lw-fg);
+  color: var(--lw-fg-secondary);
   font-size: 12.5px;
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background 0.1s ease;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.dsh-lw-tree-row.dir {
+  color: var(--lw-fg);
+  font-weight: 450;
 }
 .dsh-lw-tree-row:hover {
   background: var(--lw-hover);
+  color: var(--lw-fg);
 }
 .dsh-lw-tree-row.active {
   background: var(--lw-accent-soft);
@@ -331,8 +577,19 @@ export const LATEX_WORKSHOP_CSS = `
 .dsh-lw-tree-icon {
   flex: none;
   color: var(--lw-fg-tertiary);
-  display: inline-flex;
-  align-items: center;
+  transition: color 0.12s ease;
+}
+.dsh-lw-tree-icon.folder {
+  color: var(--lw-fg-secondary);
+}
+.dsh-lw-tree-icon.folder-open {
+  color: var(--lw-accent);
+}
+.dsh-lw-tree-icon.tex {
+  color: color-mix(in srgb, var(--lw-accent) 78%, var(--lw-fg-tertiary));
+}
+.dsh-lw-tree-icon.bib {
+  color: #f59e0b;
 }
 .dsh-lw-tree-row.active .dsh-lw-tree-icon {
   color: var(--lw-accent);
@@ -343,6 +600,11 @@ export const LATEX_WORKSHOP_CSS = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.dsh-lw-tree-row .dsh-lw-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 5px;
 }
 
 .dsh-lw-list-item {
@@ -896,5 +1158,316 @@ export const LATEX_WORKSHOP_CSS = `
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* ============================================================================
+   8. Selection Quote Pill, Floating Toast, AI Progress Orb & History/Diff Modal
+   ============================================================================ */
+.dsh-lw-quote-pill {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 92%, transparent);
+  color: var(--lw-fg);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  backdrop-filter: blur(10px);
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.dsh-lw-quote-pill:hover {
+  background: var(--lw-accent);
+  border-color: var(--lw-accent);
+  color: var(--lw-accent-text);
+}
+
+.dsh-lw-floating-toast {
+  position: absolute;
+  bottom: 38px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 94%, transparent);
+  color: var(--lw-fg);
+  font-size: 12px;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.22);
+  backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+/* Floating AI Dock Orb */
+.dsh-lw-ai-orb {
+  position: absolute;
+  right: 16px;
+  bottom: 40px;
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 38px;
+  min-width: 38px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 88%, transparent);
+  color: var(--lw-fg);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.24);
+  backdrop-filter: blur(14px);
+  transition: transform 0.18s ease, bottom 0.22s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.dsh-lw-ai-orb:not(.running) {
+  padding: 0;
+  width: 38px;
+  justify-content: center;
+}
+.dsh-lw-ai-orb:hover {
+  transform: translateY(-2px);
+  border-color: var(--lw-accent);
+  box-shadow: 0 10px 30px color-mix(in srgb, var(--lw-accent) 26%, rgba(0, 0, 0, 0.28));
+}
+.dsh-lw-ai-orb.open {
+  bottom: 168px;
+  border-color: var(--lw-accent);
+  background: var(--lw-accent);
+  color: var(--lw-accent-text);
+}
+.dsh-lw-ai-orb.running {
+  border-color: color-mix(in srgb, var(--lw-accent) 65%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--lw-accent) 18%, transparent), 0 8px 26px rgba(0, 0, 0, 0.28);
+}
+.dsh-lw-ai-orb-ring {
+  position: absolute;
+  inset: -2px;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+}
+.dsh-lw-ai-orb.running .dsh-lw-ai-orb-ring {
+  opacity: 1;
+  border: 1.5px solid transparent;
+  border-top-color: var(--lw-accent);
+  border-right-color: color-mix(in srgb, var(--lw-accent) 45%, transparent);
+  animation: dshLwSpin 1.4s linear infinite;
+}
+.dsh-lw-ai-orb-core {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.dsh-lw-orb-sparkle {
+  color: var(--lw-accent);
+  animation: dshLwOrbPulse 1.6s ease-in-out infinite;
+}
+.dsh-lw-ai-orb.open .dsh-lw-orb-sparkle {
+  color: var(--lw-accent-text);
+}
+.dsh-lw-ai-orb-label {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.dsh-lw-ai-orb-done {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--lw-success);
+  box-shadow: 0 0 0 2px var(--lw-bg);
+}
+@keyframes dshLwOrbPulse {
+  0%, 100% { opacity: 0.75; transform: scale(0.95); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
+/* History & Diff Modal */
+.dsh-lw-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.dsh-lw-history-modal {
+  width: min(980px, 94%);
+  height: min(640px, 88%);
+  border-radius: 12px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg);
+  color: var(--lw-fg);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dsh-lw-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 0.5px solid var(--lw-border);
+  background: var(--lw-bg-layer1);
+  flex-shrink: 0;
+}
+.dsh-lw-history-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.dsh-lw-history-list {
+  width: 270px;
+  flex-shrink: 0;
+  border-right: 0.5px solid var(--lw-border);
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dsh-lw-history-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 0.5px solid transparent;
+  background: transparent;
+  color: var(--lw-fg);
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.dsh-lw-history-item:hover { background: var(--lw-hover); }
+.dsh-lw-history-item.active {
+  background: var(--lw-accent-soft);
+  border-color: color-mix(in srgb, var(--lw-accent) 35%, transparent);
+}
+.dsh-lw-history-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dsh-lw-history-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--lw-bg-layer2);
+  color: var(--lw-fg-secondary);
+}
+.dsh-lw-history-tag.checkpoint { background: var(--lw-accent-soft); color: var(--lw-accent); }
+.dsh-lw-history-tag.ai-change { background: rgba(168, 85, 247, 0.16); color: #c084fc; }
+.dsh-lw-history-tag.build { background: rgba(34, 197, 94, 0.14); color: #22c55e; }
+.dsh-lw-history-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--lw-fg-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.dsh-lw-history-item-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-history-item-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--lw-fg-tertiary);
+}
+.dsh-lw-history-diff-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dsh-lw-history-diff-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 0.5px solid var(--lw-border);
+  background: var(--lw-bg-layer1);
+  flex-shrink: 0;
+}
+.dsh-lw-diff-view {
+  flex: 1;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 6px 0;
+}
+.dsh-lw-diff-row {
+  display: grid;
+  grid-template-columns: 42px 42px 20px minmax(0, 1fr);
+  padding: 0 10px 0 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dsh-lw-diff-row .ln {
+  text-align: right;
+  padding-right: 8px;
+  color: var(--lw-fg-tertiary);
+  user-select: none;
+  font-size: 11px;
+}
+.dsh-lw-diff-row .sig {
+  text-align: center;
+  user-select: none;
+  font-weight: 600;
+}
+.dsh-lw-diff-row.add {
+  background: rgba(34, 197, 94, 0.13);
+}
+.dsh-lw-diff-row.add .sig { color: #22c55e; }
+.dsh-lw-diff-row.del {
+  background: rgba(239, 68, 68, 0.13);
+}
+.dsh-lw-diff-row.del .sig { color: #ef4444; }
+.dsh-lw-diff-row.ellipsis {
+  color: var(--lw-fg-tertiary);
+  background: var(--lw-bg-layer1);
+  padding-top: 3px;
+  padding-bottom: 3px;
+  font-style: italic;
+}
+.dsh-lw-history-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--lw-fg-tertiary);
+  font-size: 12.5px;
 }
 `

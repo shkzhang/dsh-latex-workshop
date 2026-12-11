@@ -8,7 +8,10 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type {
+  HistorySource,
   LatexDiagnostic,
+  LatexHistoryDiff,
+  LatexHistoryEntry,
   LatexWorkshopConfig,
   OutlineNode,
   ProjectFileEntry,
@@ -21,6 +24,7 @@ import { LatexBuilder, type BuildRunResult, type BuildTarget } from './compile/b
 import { parseMagicComments } from './compile/recipe.js'
 import { buildProjectOutline, collectIncludedTexFiles } from './parse/outline.js'
 import { runLinters } from './extras/tools.js'
+import { LatexHistoryStore } from './history.js'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
 const MAX_RECENT_LOGS = 400
@@ -33,6 +37,7 @@ export type WorkspaceEventListener = (event: WsServerEvent) => void
 export class WorkspaceProject {
   readonly workspace: string
   readonly builder = new LatexBuilder()
+  readonly history: LatexHistoryStore
 
   private rootFile: string | null = null
   private rootLocked = false
@@ -54,6 +59,7 @@ export class WorkspaceProject {
     private readonly emit: WorkspaceEventListener,
   ) {
     this.workspace = path.resolve(workspace)
+    this.history = new LatexHistoryStore(this.workspace)
     this.discoverInitialRoot()
     this.refreshDerivedState()
     this.syncWatcher()
@@ -122,9 +128,14 @@ export class WorkspaceProject {
 
   writeFile(filePath: string, content: string, triggerBuild = false): { path: string; mtimeMs: number } {
     const abs = this.assertInsideWorkspace(filePath)
+    // Capture prior disk version on first edit so diff has a clean baseline
+    if (fs.existsSync(abs) && this.history.list(abs).length === 0) {
+      this.recordHistorySafe(abs, safeRead(abs), 'checkpoint', '初始版本')
+    }
     fs.mkdirSync(path.dirname(abs), { recursive: true })
     fs.writeFileSync(abs, content, 'utf-8')
     const stat = fs.statSync(abs)
+    this.recordHistorySafe(abs, content, 'save')
 
     const config = this.getConfig(this.workspace)
     this.lintDiagnostics = runLinters(abs, this.rootFile, config)
@@ -135,6 +146,56 @@ export class WorkspaceProject {
       this.scheduleAutoBuild(200)
     }
     return { path: abs, mtimeMs: stat.mtimeMs }
+  }
+
+  listHistory(filePath?: string): LatexHistoryEntry[] {
+    if (!filePath) return this.history.list()
+    const abs = this.assertInsideWorkspace(filePath)
+    return this.history.list(abs)
+  }
+
+  createHistoryCheckpoint(filePath?: string, label?: string): LatexHistoryEntry {
+    const target = filePath ? this.assertInsideWorkspace(filePath) : (this.activeFile ?? this.rootFile)
+    if (!target || !fs.existsSync(target)) {
+      throw new Error('No LaTeX file available to snapshot')
+    }
+    const content = fs.readFileSync(target, 'utf-8')
+    const entry = this.history.record(target, content, 'checkpoint', label || '手动快照')
+    if (!entry) {
+      throw new Error('Failed to create history checkpoint')
+    }
+    return entry
+  }
+
+  diffHistory(baseId: string, targetId: string | 'current' = 'current'): LatexHistoryDiff {
+    return this.history.computeDiff(baseId, targetId, file => safeRead(file))
+  }
+
+  restoreHistory(entryId: string): { path: string; content: string; mtimeMs: number } {
+    const entry = this.history.getEntry(entryId)
+    if (!entry) throw new Error(`History snapshot "${entryId}" not found`)
+    const restoredContent = this.history.readEntryContent(entryId)
+    if (restoredContent === null) throw new Error(`History blob missing for "${entryId}"`)
+    const abs = this.assertInsideWorkspace(entry.file)
+    if (fs.existsSync(abs)) {
+      this.recordHistorySafe(abs, safeRead(abs), 'restore-backup', '恢复前自动备份')
+    }
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, restoredContent, 'utf-8')
+    const stat = fs.statSync(abs)
+    this.recordHistorySafe(abs, restoredContent, 'checkpoint', `已恢复至 ${entry.label || entry.id.slice(0, 6)}`)
+    this.refreshOutline()
+    this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return { path: abs, content: restoredContent, mtimeMs: stat.mtimeMs }
+  }
+
+  private recordHistorySafe(filePath: string, content: string, source: HistorySource, label?: string): void {
+    try {
+      this.history.record(filePath, content, source, label)
+    } catch {
+      // History errors must never break file saving or watching.
+    }
   }
 
   async build(options: {
@@ -160,6 +221,12 @@ export class WorkspaceProject {
     }
 
     const config = this.getConfig(this.workspace)
+    // Snapshot root & included .tex files before build if modified externally
+    for (const texFile of collectIncludedTexFiles(this.rootFile)) {
+      if (fs.existsSync(texFile)) {
+        this.recordHistorySafe(texFile, safeRead(texFile), 'build')
+      }
+    }
     const res = await this.builder.build(this.rootFile, config, {
       target: options.target,
       recipeName: options.recipeName,
@@ -553,6 +620,7 @@ export class WorkspaceProject {
       return
     }
 
+    this.recordHistorySafe(abs, safeRead(abs), 'ai-change')
     this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
     this.refreshOutline()
     const config = this.getConfig(this.workspace)
