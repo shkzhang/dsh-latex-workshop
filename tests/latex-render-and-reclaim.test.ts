@@ -218,7 +218,7 @@ describe('PreviewServer KaTeX assets and injected script validity', () => {
       expect(out).toContain('data-dsh-tex="q_0(y)\\prod_{i=1}^t k_y(z_i|x_i)"')
       expect(out).toContain('dsh-tr-loading')
       expect(out).toContain('createTranslationLoadingBlock')
-      expect(out).toContain('prioritizeViewportItems')
+      expect(out).toContain('pickNextTranslationBatch')
 
       const scriptMatch = /<script>\s*([\s\S]*?)<\/script>/.exec(out)
       expect(scriptMatch).not.toBeNull()

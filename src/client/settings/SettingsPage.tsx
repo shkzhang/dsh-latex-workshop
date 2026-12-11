@@ -21,6 +21,7 @@ import {
 import { DEFAULT_CONFIG, PRESET_PROFILES } from '../../shared/defaults.js'
 import type {
   AutoBuildMode,
+  EditorAutoSaveMode,
   LatexRecipeConfig,
   LatexWorkshopConfig,
   PreviewTheme,
@@ -853,6 +854,57 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           <SettingRow label={isZh ? '自动折行' : 'Word Wrap'} desc={isZh ? '长段落自动在视口内折行显示，减少横向滚动。' : 'Wrap long LaTeX lines.'}>
             <ToggleSwitch checked={config['dsh.editor.wordWrap']} onChange={v => setAndSave('dsh.editor.wordWrap', v)} label="Word wrap" />
           </SettingRow>
+
+          <SettingRow
+            label={isZh ? '自动保存模式' : 'Auto Save'}
+            desc={isZh ? '类似 VS Code：编辑停止指定时间后自动保存，或在切换标签 / 失焦时自动保存（不会因高频自动保存刷爆论文版本历史）。' : 'VS Code-style auto-save: save after an idle delay or when editor loses focus.'}
+          >
+            <SegmentedPills<EditorAutoSaveMode>
+              value={config['dsh.editor.autoSave'] ?? 'afterDelay'}
+              options={[
+                { value: 'off', label: isZh ? '关闭' : 'Off' },
+                { value: 'afterDelay', label: isZh ? '延迟自动保存' : 'After Delay' },
+                { value: 'onFocusChange', label: isZh ? '失焦时保存' : 'On Focus Change' },
+              ]}
+              onChange={v => setAndSave('dsh.editor.autoSave', v)}
+            />
+          </SettingRow>
+
+          {(config['dsh.editor.autoSave'] ?? 'afterDelay') === 'afterDelay' ? (
+            <SettingRow
+              label={isZh ? '自动保存延迟 (ms)' : 'Auto Save Delay (ms)'}
+              desc={isZh ? '停止输入后等待多少毫秒自动写入磁盘（范围 200 ~ 60000 ms，默认 1000 ms）。' : 'Idle delay in milliseconds before saving changes (200–60000 ms).'}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <SegmentedPills
+                  value={String(config['dsh.editor.autoSaveDelay'] ?? 1000)}
+                  options={[
+                    { value: '500', label: '500ms' },
+                    { value: '1000', label: '1s' },
+                    { value: '2000', label: '2s' },
+                    { value: '5000', label: '5s' },
+                  ]}
+                  onChange={v => setAndSave('dsh.editor.autoSaveDelay', Number(v))}
+                />
+                <input
+                  type="number"
+                  min={200}
+                  max={60000}
+                  step={100}
+                  className="dsh-lw-input"
+                  style={{ width: 88 }}
+                  value={config['dsh.editor.autoSaveDelay'] ?? 1000}
+                  onChange={e => {
+                    const n = Number(e.target.value)
+                    if (Number.isFinite(n)) {
+                      setAutoSave('dsh.editor.autoSaveDelay', Math.max(200, Math.min(60000, Math.round(n))))
+                    }
+                  }}
+                  onBlur={() => { void persistConfig(latestConfigRef.current) }}
+                />
+              </div>
+            </SettingRow>
+          ) : null}
 
           <SettingRow label={isZh ? '编译前自动保存修改' : 'Auto-Save Before Build'} desc={isZh ? '点击编译时自动保存所有未存盘的 .tex / .bib 标签页。' : 'Save dirty buffers before compiling.'}>
             <ToggleSwitch checked={config['dsh.editor.autoSaveOnBuild']} onChange={v => setAndSave('dsh.editor.autoSaveOnBuild', v)} label="Auto save" />

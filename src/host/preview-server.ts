@@ -1257,6 +1257,11 @@ function buildHtmlPreviewHead(
   let translating = false;
   let translationRunId = 0;
   let translationActive = ${JSON.stringify(translationEnabled)};
+  let translationPending = [];
+  const translationInFlight = new Set();
+  const translationControllers = new Set();
+  let urgentBatchCount = 0;
+  let viewportReprioritizeTimer = null;
   let synctexKeybinding = ${JSON.stringify(synctexKeybinding)};
   let suppressSelectionBarUntil = 0;
 
@@ -1732,92 +1737,100 @@ function buildHtmlPreviewHead(
     return box;
   }
 
-  function prioritizeViewportItems(items) {
+  function pickNextTranslationBatch(batchSize, viewportOnly) {
     const vh = window.innerHeight || 800;
-    const visible = [];
+    const inView = [];
     const below = [];
     const above = [];
-    for (const item of items) {
+    for (const item of translationPending) {
+      if (item.done || translationInFlight.has(item)) continue;
+      if (!item.el || !item.el.isConnected || item.el.dataset.dshTranslated) {
+        item.done = true;
+        continue;
+      }
       const rect = item.el.getBoundingClientRect ? item.el.getBoundingClientRect() : null;
-      if (!rect) {
-        below.push(item);
-      } else if (rect.bottom >= -80 && rect.top <= vh + 500) {
-        visible.push(item);
-      } else if (rect.top > vh + 500) {
-        below.push(item);
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        below.push({ item, dist: Number.MAX_SAFE_INTEGER });
+      } else if (rect.bottom > 0 && rect.top < vh) {
+        inView.push({ item, dist: rect.top });
+      } else if (rect.top >= vh) {
+        below.push({ item, dist: rect.top });
       } else {
-        above.push(item);
+        above.push({ item, dist: Math.abs(rect.bottom) });
       }
     }
-    return [...visible, ...below, ...above];
+    inView.sort((a, b) => a.dist - b.dist);
+    if (inView.length > 0) {
+      return inView.slice(0, batchSize).map(x => x.item);
+    }
+    if (viewportOnly) return [];
+    below.sort((a, b) => a.dist - b.dist);
+    above.sort((a, b) => a.dist - b.dist);
+    return [...below, ...above].slice(0, batchSize).map(x => x.item);
+  }
+
+  function mutatePreservingScrollAbove(el, fn) {
+    const rectBefore = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    const isAbove = Boolean(rectBefore && rectBefore.bottom < 0);
+    const prevHeight = isAbove ? document.documentElement.scrollHeight : 0;
+    const res = fn();
+    if (isAbove) {
+      const delta = document.documentElement.scrollHeight - prevHeight;
+      if (delta !== 0) window.scrollBy(0, delta);
+    }
+    return res;
   }
 
   function removeLoadingPlaceholders() {
     document.querySelectorAll('.dsh-tr-block.dsh-tr-loading').forEach(el => el.remove());
   }
 
-  async function runTranslation() {
-    if (translating || !translationActive) return;
-    const runId = ++translationRunId;
-    translating = true;
+  async function translateBatch(batch, runId) {
+    if (!batch.length || !translationActive || runId !== translationRunId) return false;
+    batch.forEach(item => translationInFlight.add(item));
+    const parts = batch.map(item => item.payload.text);
+    const placeholders = batch.map(item => {
+      const nextEl = item.el.nextElementSibling;
+      if (nextEl && nextEl.classList.contains('dsh-tr-loading')) {
+        return nextEl;
+      }
+      return mutatePreservingScrollAbove(item.el, () => {
+        const ph = createTranslationLoadingBlock(item.el);
+        item.el.insertAdjacentElement('afterend', ph);
+        return ph;
+      });
+    });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (controller) translationControllers.add(controller);
     try {
-      await waitForMathReady();
-      if (!translationActive || runId !== translationRunId) return;
-      const rawTargets = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, li, figcaption'))
-        .filter(el => !el.classList.contains('dsh-tr-block') && !el.dataset.dshTranslated && el.textContent && el.textContent.trim().length > 3);
-      const items = prioritizeViewportItems(
-        rawTargets
-          .map(el => ({ el, payload: extractTranslatablePayload(el) }))
-          .filter(item => item.payload.hasProse),
-      );
-      const batchSize = 4;
-      for (let i = 0; i < items.length; i += batchSize) {
-        if (!translationActive || runId !== translationRunId) break;
-        const batch = items.slice(i, i + batchSize);
-        const parts = batch.map(item => item.payload.text);
-        // Show per-block loading animation right at the exact upcoming render position
-        const placeholders = batch.map(item => {
-          const nextEl = item.el.nextElementSibling;
-          if (nextEl && nextEl.classList.contains('dsh-tr-loading')) {
-            return nextEl;
+      const resp = await fetch('${API_ROUTES.translate}', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parts, workspace: WORKSPACE }),
+        signal: controller ? controller.signal : undefined,
+      });
+      if (!translationActive || runId !== translationRunId || !resp.ok) {
+        placeholders.forEach(ph => ph && ph.remove());
+        return false;
+      }
+      const data = await resp.json();
+      if (!translationActive || runId !== translationRunId) {
+        placeholders.forEach(ph => ph && ph.remove());
+        return false;
+      }
+      const translated = data.translatedParts || [];
+      batch.forEach((item, idx) => {
+        const box = placeholders[idx];
+        const text = translated[idx];
+        item.done = true;
+        if (!text || text === parts[idx]) {
+          if (box && box.isConnected) {
+            mutatePreservingScrollAbove(item.el, () => box.remove());
           }
-          const ph = createTranslationLoadingBlock(item.el);
-          item.el.insertAdjacentElement('afterend', ph);
-          return ph;
-        });
-        let resp;
-        try {
-          resp = await fetch('${API_ROUTES.translate}', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ parts, workspace: WORKSPACE }),
-          });
-        } catch (fetchErr) {
-          placeholders.forEach(ph => ph.remove());
-          throw fetchErr;
+          return;
         }
-        if (!translationActive || runId !== translationRunId) {
-          placeholders.forEach(ph => ph.remove());
-          break;
-        }
-        if (!resp.ok) {
-          placeholders.forEach(ph => ph.remove());
-          break;
-        }
-        const data = await resp.json();
-        if (!translationActive || runId !== translationRunId) {
-          placeholders.forEach(ph => ph.remove());
-          break;
-        }
-        const translated = data.translatedParts || [];
-        batch.forEach((item, idx) => {
-          const box = placeholders[idx];
-          const text = translated[idx];
-          if (!text || text === parts[idx]) {
-            if (box) box.remove();
-            return;
-          }
-          item.el.dataset.dshTranslated = '1';
+        item.el.dataset.dshTranslated = '1';
+        mutatePreservingScrollAbove(item.el, () => {
           const targetBox = box && box.isConnected ? box : document.createElement('div');
           targetBox.className = 'dsh-tr-block dsh-tr-ready';
           targetBox.removeAttribute('aria-busy');
@@ -1833,12 +1846,82 @@ function buildHtmlPreviewHead(
             item.el.insertAdjacentElement('afterend', targetBox);
           }
         });
+      });
+      return true;
+    } catch (err) {
+      placeholders.forEach(ph => ph && ph.remove());
+      if (err && err.name === 'AbortError') return false;
+      console.warn('[dsh-latex-workshop] HTML translation batch error:', err);
+      return false;
+    } finally {
+      if (controller) translationControllers.delete(controller);
+      batch.forEach(item => translationInFlight.delete(item));
+    }
+  }
+
+  async function triggerViewportPriorityBatch(runId) {
+    if (!translationActive || !translating || runId !== translationRunId || urgentBatchCount > 0) return;
+    const urgentBatch = pickNextTranslationBatch(4, true);
+    if (urgentBatch.length === 0) return;
+    urgentBatchCount++;
+    try {
+      await translateBatch(urgentBatch, runId);
+    } finally {
+      urgentBatchCount--;
+      if (translationActive && translating && runId === translationRunId) {
+        const moreVisible = pickNextTranslationBatch(1, true);
+        if (moreVisible.length > 0) {
+          void triggerViewportPriorityBatch(runId);
+        }
+      }
+    }
+  }
+
+  function scheduleViewportReprioritize() {
+    if (!translationActive || !translating) return;
+    if (viewportReprioritizeTimer !== null) clearTimeout(viewportReprioritizeTimer);
+    viewportReprioritizeTimer = setTimeout(() => {
+      viewportReprioritizeTimer = null;
+      if (translationActive && translating) {
+        void triggerViewportPriorityBatch(translationRunId);
+      }
+    }, 120);
+  }
+
+  async function runTranslation() {
+    if (translating || !translationActive) return;
+    const runId = ++translationRunId;
+    translating = true;
+    try {
+      await waitForMathReady();
+      if (!translationActive || runId !== translationRunId) return;
+      const rawTargets = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, li, figcaption'))
+        .filter(el => !el.classList.contains('dsh-tr-block') && !el.dataset.dshTranslated && el.textContent && el.textContent.trim().length > 3);
+      translationPending = rawTargets
+        .map(el => ({ el, payload: extractTranslatablePayload(el), done: false }))
+        .filter(item => item.payload.hasProse);
+      const batchSize = 4;
+      while (translationActive && runId === translationRunId) {
+        const batch = pickNextTranslationBatch(batchSize, false);
+        if (batch.length === 0) {
+          if (translationInFlight.size > 0) {
+            await new Promise(resolve => setTimeout(resolve, 120));
+            continue;
+          }
+          break;
+        }
+        const ok = await translateBatch(batch, runId);
+        if (!ok) {
+          if (!translationActive || runId !== translationRunId) break;
+          // Avoid tight retry loop on server/network failure
+          break;
+        }
       }
     } catch (e) {
       console.warn('[dsh-latex-workshop] HTML translation error:', e);
     } finally {
-      removeLoadingPlaceholders();
       if (runId === translationRunId) {
+        removeLoadingPlaceholders();
         translating = false;
       }
     }
@@ -1847,9 +1930,21 @@ function buildHtmlPreviewHead(
   function clearTranslation() {
     translationRunId++;
     translating = false;
+    urgentBatchCount = 0;
+    if (viewportReprioritizeTimer !== null) {
+      clearTimeout(viewportReprioritizeTimer);
+      viewportReprioritizeTimer = null;
+    }
+    translationControllers.forEach(c => { try { c.abort(); } catch {} });
+    translationControllers.clear();
+    translationInFlight.clear();
+    translationPending = [];
     document.querySelectorAll('.dsh-tr-block').forEach(el => el.remove());
     document.querySelectorAll('[data-dsh-translated]').forEach(el => { delete el.dataset.dshTranslated; });
   }
+
+  window.addEventListener('scroll', scheduleViewportReprioritize, { passive: true });
+  window.addEventListener('resize', scheduleViewportReprioritize, { passive: true });
 
   window.addEventListener('DOMContentLoaded', () => {
     applyTheme(${JSON.stringify(theme)});
@@ -1979,9 +2074,13 @@ function buildHtmlPreviewHead(
       synctexKeybinding = msg.keybinding === 'double-click' ? 'double-click' : 'ctrl-click';
     } else if (msg.type === 'dsh-lw-sync-to-html' && msg.target) {
       syncHtmlToTarget(msg.target);
+      scheduleViewportReprioritize();
     } else if (msg.type === 'dsh-lw-scroll-heading' && msg.title) {
       const match = findHeadingElement(msg.title);
-      if (match) flashSyncedElement(match);
+      if (match) {
+        flashSyncedElement(match);
+        scheduleViewportReprioritize();
+      }
     }
   });
 })();

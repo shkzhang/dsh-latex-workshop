@@ -31,13 +31,15 @@ import { parseMagicComments } from './compile/recipe.js'
 import { buildProjectOutline, collectIncludedTexFiles } from './parse/outline.js'
 import { runLinters } from './extras/tools.js'
 import { LatexAnnotationStore, type AddAnnotationInput } from './annotations.js'
-import { LatexHistoryStore } from './history.js'
+import { LatexHistoryStore, type RecordHistoryOptions } from './history.js'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
 const MAX_RECENT_LOGS = 400
 const MAX_SCANNED_FILES = 500
 const MAX_LINUX_WATCH_DIRS = 32
 const WATCH_DEBOUNCE_MS = 220
+const STAT_POLL_INTERVAL_MS = 2000
+const SELF_WRITE_TTL_MS = 15_000
 
 export type WorkspaceEventListener = (event: WsServerEvent) => void
 
@@ -57,7 +59,11 @@ export class WorkspaceProject {
   private watchers: fs.FSWatcher[] = []
   private watchedDir: string | null = null
   private knownTexFiles = new Set<string>()
+  private knownFileStats = new Map<string, { mtimeMs: number; size: number }>()
+  private lastSelfWrites = new Map<string, { hash: string; mtimeMs: number; size: number; at: number }>()
   private pendingWatchTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private pollTick = 0
   private autoBuildTimer: ReturnType<typeof setTimeout> | null = null
   private lastAutoBuildAt = 0
 
@@ -72,11 +78,14 @@ export class WorkspaceProject {
     this.discoverInitialRoot()
     this.refreshDerivedState()
     this.syncWatcher()
+    this.startStatPoller()
   }
 
   dispose(): void {
     if (this.autoBuildTimer) clearTimeout(this.autoBuildTimer)
     this.autoBuildTimer = null
+    if (this.pollTimer) clearInterval(this.pollTimer)
+    this.pollTimer = null
     for (const timer of this.pendingWatchTimers.values()) clearTimeout(timer)
     this.pendingWatchTimers.clear()
     this.builder.stopAll()
@@ -132,19 +141,35 @@ export class WorkspaceProject {
     const abs = this.assertInsideWorkspace(filePath)
     const content = fs.readFileSync(abs, 'utf-8')
     const stat = fs.statSync(abs)
+    this.knownTexFiles.add(abs)
+    this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
     return { path: abs, content, mtimeMs: stat.mtimeMs }
   }
 
-  writeFile(filePath: string, content: string, triggerBuild = false): { path: string; mtimeMs: number } {
+  writeFile(
+    filePath: string,
+    content: string,
+    triggerBuild = false,
+    options?: { autoSave?: boolean },
+  ): { path: string; mtimeMs: number } {
     const abs = this.assertInsideWorkspace(filePath)
     // Capture prior disk version on first edit so diff has a clean baseline
     if (fs.existsSync(abs) && this.history.list(abs).length === 0) {
-      this.recordHistorySafe(abs, safeRead(abs), 'checkpoint', '初始版本')
+      this.recordHistorySafe(abs, safeRead(abs), 'checkpoint', '初始版本', { force: true })
     }
     fs.mkdirSync(path.dirname(abs), { recursive: true })
     fs.writeFileSync(abs, content, 'utf-8')
     const stat = fs.statSync(abs)
-    this.recordHistorySafe(abs, content, 'save')
+    const contentHash = sha256Text(content)
+    this.knownTexFiles.add(abs)
+    this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
+    this.lastSelfWrites.set(abs, {
+      hash: contentHash,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      at: Date.now(),
+    })
+    this.recordHistorySafe(abs, content, 'save', undefined, { autoSave: Boolean(options?.autoSave) })
     if (this.annotations.relocateForFile(abs, content)) {
       this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
     }
@@ -156,6 +181,8 @@ export class WorkspaceProject {
 
     if (triggerBuild || config['latex.autoBuild.run'] === 'onSave') {
       this.scheduleAutoBuild(200)
+    } else if (config['latex.autoBuild.run'] === 'onFileChange') {
+      this.scheduleAutoBuild(config['latex.autoBuild.interval'] ?? 1000)
     }
     return { path: abs, mtimeMs: stat.mtimeMs }
   }
@@ -195,6 +222,14 @@ export class WorkspaceProject {
     fs.mkdirSync(path.dirname(abs), { recursive: true })
     fs.writeFileSync(abs, restoredContent, 'utf-8')
     const stat = fs.statSync(abs)
+    this.knownTexFiles.add(abs)
+    this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
+    this.lastSelfWrites.set(abs, {
+      hash: sha256Text(restoredContent),
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      at: Date.now(),
+    })
     this.recordHistorySafe(abs, restoredContent, 'checkpoint', `已恢复至 ${entry.label || entry.id.slice(0, 6)}`)
     if (this.annotations.relocateForFile(abs, restoredContent)) {
       this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
@@ -272,9 +307,15 @@ export class WorkspaceProject {
     return this.recentLogs.slice(-n)
   }
 
-  private recordHistorySafe(filePath: string, content: string, source: HistorySource, label?: string): void {
+  private recordHistorySafe(
+    filePath: string,
+    content: string,
+    source: HistorySource,
+    label?: string,
+    options?: RecordHistoryOptions,
+  ): void {
     try {
-      this.history.record(filePath, content, source, label)
+      this.history.record(filePath, content, source, label, options)
     } catch {
       // History errors must never break file saving or watching.
     }
@@ -591,6 +632,11 @@ export class WorkspaceProject {
     if (!fs.existsSync(targetDir)) return
 
     this.knownTexFiles = new Set(this.walkWorkspaceFiles(targetDir).map(f => path.resolve(f)))
+    if (this.activeFile) this.knownTexFiles.add(path.resolve(this.activeFile))
+    if (this.rootFile) this.knownTexFiles.add(path.resolve(this.rootFile))
+    for (const f of this.knownTexFiles) {
+      this.seedFileStat(f)
+    }
     this.watchedDir = targetDir
 
     const onFsEvent = (baseDir: string, filename: string | Buffer | null): void => {
@@ -659,6 +705,75 @@ export class WorkspaceProject {
     return dirs
   }
 
+  private seedFileStat(abs: string): void {
+    try {
+      const stat = fs.statSync(abs)
+      if (stat.isFile()) {
+        this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
+      }
+    } catch {
+      // File may not exist yet.
+    }
+  }
+
+  private startStatPoller(): void {
+    if (this.pollTimer) return
+    this.pollTimer = setInterval(() => {
+      this.pollExternalChangesNow()
+    }, STAT_POLL_INTERVAL_MS)
+    if (typeof this.pollTimer.unref === 'function') {
+      this.pollTimer.unref()
+    }
+  }
+
+  /**
+   * Lightweight stat-based fallback poller so external process edits (CloudDriver/FUSE sync,
+   * atomic temp-file renames, git checkout, CLI scripts, or files outside paperDir) are
+   * always detected promptly even if OS fs.watch misses an event.
+   */
+  pollExternalChangesNow(): void {
+    this.pollTick++
+    // Periodically rescan watchedDir (~10s) to catch newly created external files
+    if (this.pollTick % 5 === 0 && this.watchedDir && fs.existsSync(this.watchedDir)) {
+      const scanned = this.walkWorkspaceFiles(this.watchedDir).map(f => path.resolve(f))
+      for (const f of scanned) {
+        if (!this.knownTexFiles.has(f)) {
+          this.handleWatchedFileEvent(f)
+        }
+      }
+    }
+
+    const candidates = new Set<string>(this.knownTexFiles)
+    if (this.activeFile) candidates.add(path.resolve(this.activeFile))
+    if (this.rootFile) {
+      candidates.add(path.resolve(this.rootFile))
+      for (const inc of collectIncludedTexFiles(this.rootFile)) {
+        candidates.add(path.resolve(inc))
+      }
+    }
+
+    for (const abs of candidates) {
+      let stat: fs.Stats
+      try {
+        stat = fs.statSync(abs)
+        if (!stat.isFile()) continue
+      } catch {
+        if (this.knownTexFiles.has(abs)) {
+          this.handleWatchedFileEvent(abs)
+        }
+        continue
+      }
+      const prev = this.knownFileStats.get(abs)
+      if (!prev) {
+        this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
+        continue
+      }
+      if (Math.abs(prev.mtimeMs - stat.mtimeMs) > 0.5 || prev.size !== stat.size) {
+        this.handleWatchedFileEvent(abs)
+      }
+    }
+  }
+
   private scheduleWatchedFileEvent(abs: string): void {
     const existing = this.pendingWatchTimers.get(abs)
     if (existing) clearTimeout(existing)
@@ -676,6 +791,8 @@ export class WorkspaceProject {
     if (!exists) {
       if (!wasKnown) return
       this.knownTexFiles.delete(abs)
+      this.knownFileStats.delete(abs)
+      this.lastSelfWrites.delete(abs)
       if (this.rootFile && path.resolve(abs) === path.resolve(this.rootFile)) {
         this.rootFile = null
         this.rootLocked = false
@@ -694,6 +811,8 @@ export class WorkspaceProject {
       return
     }
 
+    this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
+
     if (!wasKnown) {
       this.knownTexFiles.add(abs)
       if (!this.rootFile) this.discoverInitialRoot()
@@ -703,6 +822,18 @@ export class WorkspaceProject {
     }
 
     const freshContent = safeRead(abs)
+    const freshHash = sha256Text(freshContent)
+    const selfWrite = this.lastSelfWrites.get(abs)
+    if (selfWrite) {
+      if (selfWrite.hash === freshHash && Date.now() - selfWrite.at < SELF_WRITE_TTL_MS) {
+        // Own writeFile/restoreHistory echo — suppress duplicate ai-change snapshot & false external event
+        return
+      }
+      if (selfWrite.hash !== freshHash || Date.now() - selfWrite.at >= SELF_WRITE_TTL_MS) {
+        this.lastSelfWrites.delete(abs)
+      }
+    }
+
     this.recordHistorySafe(abs, freshContent, 'ai-change')
     if (this.annotations.relocateForFile(abs, freshContent)) {
       this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
@@ -787,6 +918,10 @@ function rootPriorityScore(filePath: string, workspace: string): number {
   const base = path.basename(filePath).toLowerCase()
   const nameBonus = base === 'main.tex' ? 0 : base === 'paper.tex' ? 1 : base === 'thesis.tex' ? 2 : 10
   return depth * 20 + nameBonus
+}
+
+function sha256Text(content: string): string {
+  return crypto.createHash('sha256').update(content, 'utf-8').digest('hex')
 }
 
 function safeRead(filePath: string): string {

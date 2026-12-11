@@ -98,6 +98,25 @@ export function importVsCodeSettings(
   const flatLookup = new Map(engineFlatMap.map(([flat, target, prop]) => [flat, { target, prop }]))
 
   for (const [fullKey, value] of Object.entries(vscodeSettings)) {
+    if (fullKey === 'files.autoSave') {
+      const normalized = value === 'off'
+        ? 'off'
+        : (value === 'onFocusChange' || value === 'onWindowChange')
+          ? 'onFocusChange'
+          : value === 'afterDelay'
+            ? 'afterDelay'
+            : null
+      if (normalized) {
+        next['dsh.editor.autoSave'] = normalized
+        importedKeys.push('dsh.editor.autoSave')
+      }
+      continue
+    }
+    if (fullKey === 'files.autoSaveDelay' && typeof value === 'number' && Number.isFinite(value)) {
+      next['dsh.editor.autoSaveDelay'] = Math.max(200, Math.min(60000, Math.round(value)))
+      importedKeys.push('dsh.editor.autoSaveDelay')
+      continue
+    }
     const key = fullKey.startsWith('latex-workshop.')
       ? fullKey.slice('latex-workshop.'.length)
       : fullKey
@@ -142,6 +161,8 @@ export function exportVsCodeSettings(config: LatexWorkshopConfig): Record<string
   for (const [extraKey, extraVal] of Object.entries(config.extra ?? {})) {
     out[`latex-workshop.${extraKey}`] = extraVal
   }
+  out['files.autoSave'] = config['dsh.editor.autoSave'] ?? 'afterDelay'
+  out['files.autoSaveDelay'] = config['dsh.editor.autoSaveDelay'] ?? 1000
   return out
 }
 

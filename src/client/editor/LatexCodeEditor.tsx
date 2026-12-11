@@ -59,6 +59,7 @@ export interface LatexCodeEditorProps {
   onFocusAnnotation?: (annotationIds: string[]) => void
   onChange: (next: string) => void
   onSave: () => void
+  onBlur?: () => void
   onSyncForward?: (line: number, column: number) => void
   onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
   onAddAnnotation?: (payload: { startLine: number; endLine: number; anchorText: string }) => void
@@ -198,6 +199,7 @@ export function LatexCodeEditor({
   onFocusAnnotation,
   onChange,
   onSave,
+  onBlur,
   onSyncForward,
   onQuoteSelection,
   onAddAnnotation,
@@ -207,6 +209,7 @@ export function LatexCodeEditor({
   const viewRef = useRef<EditorView | null>(null)
   const onChangeRef = useRef(onChange)
   const onSaveRef = useRef(onSave)
+  const onBlurRef = useRef(onBlur)
   const onSyncRef = useRef(onSyncForward)
   const onQuoteRef = useRef(onQuoteSelection)
   const onAnnotateRef = useRef(onAddAnnotation)
@@ -241,6 +244,7 @@ export function LatexCodeEditor({
 
   onChangeRef.current = onChange
   onSaveRef.current = onSave
+  onBlurRef.current = onBlur
   onSyncRef.current = onSyncForward
   onQuoteRef.current = onQuoteSelection
   onAnnotateRef.current = onAddAnnotation
@@ -510,6 +514,10 @@ export function LatexCodeEditor({
             setNoteHover(null)
             return false
           },
+          blur: () => {
+            onBlurRef.current?.()
+            return false
+          },
         }),
         EditorView.updateListener.of(update => {
           if (update.docChanged && !applyingExternal.current) {
@@ -563,9 +571,20 @@ export function LatexCodeEditor({
     if (!view) return
     const cur = view.state.doc.toString()
     if (cur === content) return
+    const prevSel = view.state.selection.main
+    const prevScrollTop = view.scrollDOM.scrollTop
+    const prevScrollLeft = view.scrollDOM.scrollLeft
     applyingExternal.current = true
     try {
-      view.dispatch({ changes: { from: 0, to: cur.length, insert: content } })
+      const nextLen = content.length
+      const nextAnchor = Math.max(0, Math.min(nextLen, prevSel.anchor))
+      const nextHead = Math.max(0, Math.min(nextLen, prevSel.head))
+      view.dispatch({
+        changes: { from: 0, to: cur.length, insert: content },
+        selection: { anchor: nextAnchor, head: nextHead },
+      })
+      view.scrollDOM.scrollTop = prevScrollTop
+      view.scrollDOM.scrollLeft = prevScrollLeft
     } finally {
       applyingExternal.current = false
     }

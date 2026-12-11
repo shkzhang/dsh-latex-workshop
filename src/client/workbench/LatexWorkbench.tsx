@@ -665,6 +665,7 @@ export function LatexWorkbench({
             onFocusAnnotation={handleFocusAnnotationFromEditor}
             onChange={next => store.updateBufferContent(activeFile, next)}
             onSave={() => { void store.saveFile(activeFile, true) }}
+            onBlur={() => { void store.handleEditorBlur(activeFile) }}
             onSyncForward={(line, col) => handleLatexSync(activeFile, line, col)}
             onQuoteSelection={payload => handleQuote(buildEditorQuotePayload(payload))}
             onAddAnnotation={openNoteFromEditor}

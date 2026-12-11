@@ -12,6 +12,78 @@ import type { DiffLine, HistorySource, LatexHistoryDiff, LatexHistoryEntry } fro
 const MAX_AUTO_ENTRIES = 300
 const MAX_DIFF_LINES_FOR_EXACT_LCS = 1600
 
+export interface RecordHistoryOptions {
+  autoSave?: boolean
+  force?: boolean
+  now?: number
+}
+
+export interface SnapshotThrottleInput {
+  source: HistorySource
+  autoSave?: boolean
+  force?: boolean
+  hasPrevious: boolean
+  sameHash: boolean
+  addedLines: number
+  removedLines: number
+  charDelta: number
+  elapsedMs: number
+}
+
+/**
+ * Computes true single-span edit magnitude (characters inserted/deleted after trimming
+ * matching prefix & suffix) so a 1-char typo on a 700-char wrapped LaTeX paragraph
+ * yields ~1 instead of 700, while rewriting or adding a paragraph yields its real size.
+ */
+export function computeTextChangeMagnitude(before: string, after: string): number {
+  if (before === after) return 0
+  let prefix = 0
+  const minLen = Math.min(before.length, after.length)
+  while (prefix < minLen && before.charCodeAt(prefix) === after.charCodeAt(prefix)) {
+    prefix++
+  }
+  let suffix = 0
+  while (
+    suffix < minLen - prefix &&
+    before.charCodeAt(before.length - 1 - suffix) === after.charCodeAt(after.length - 1 - suffix)
+  ) {
+    suffix++
+  }
+  const removedMid = before.length - prefix - suffix
+  const addedMid = after.length - prefix - suffix
+  return Math.max(removedMid, addedMid)
+}
+
+/**
+ * Smart version snapshot policy:
+ * - Prevents auto-save / rapid manual-save / auto-build from flooding paper history.
+ * - Always preserves initial baselines, manual checkpoints, restore backups, and external/AI edits.
+ * - Records editor saves / builds only when edits are substantial OR enough time has elapsed.
+ */
+export function shouldRecordVersionSnapshot(input: SnapshotThrottleInput): boolean {
+  if (input.sameHash && input.source !== 'checkpoint') return false
+  if (!input.hasPrevious || input.force) return true
+  if (
+    input.source === 'checkpoint' ||
+    input.source === 'restore-backup' ||
+    input.source === 'ai-change'
+  ) {
+    return true
+  }
+
+  const changedLines = input.addedLines + input.removedLines
+  if (input.source === 'save' && input.autoSave) {
+    return changedLines >= 15 || input.charDelta >= 500 || input.elapsedMs >= 5 * 60 * 1000
+  }
+  if (input.source === 'save') {
+    return changedLines >= 8 || input.charDelta >= 300 || input.elapsedMs >= 2 * 60 * 1000
+  }
+  if (input.source === 'build') {
+    return changedLines >= 8 || input.charDelta >= 300 || input.elapsedMs >= 3 * 60 * 1000
+  }
+  return true
+}
+
 export class LatexHistoryStore {
   private readonly dir: string
   private readonly blobsDir: string
@@ -35,33 +107,56 @@ export class LatexHistoryStore {
     content: string,
     source: HistorySource,
     label?: string,
+    options?: RecordHistoryOptions,
   ): LatexHistoryEntry | null {
     const abs = path.resolve(filePath)
     const rel = path.relative(this.workspace, abs).split(path.sep).join('/')
     const hash = crypto.createHash('sha256').update(content, 'utf-8').digest('hex')
+    const now = options?.now ?? Date.now()
 
     const prevForFile = this.entries.find(e => e.file === abs)
-    if (prevForFile && prevForFile.hash === hash && source !== 'checkpoint') {
+    const sameHash = Boolean(prevForFile && prevForFile.hash === hash)
+    if (sameHash && source !== 'checkpoint') {
       return null
     }
 
     let added = 0
     let removed = 0
+    let charDelta = 0
     if (prevForFile) {
       const prevContent = this.readBlob(prevForFile.hash) ?? ''
       const stats = countLineDelta(prevContent, content)
       added = stats.added
       removed = stats.removed
+      charDelta = computeTextChangeMagnitude(prevContent, content)
     } else {
       added = content.length === 0 ? 0 : content.split(/\r?\n/).length
+      charDelta = content.length
+    }
+
+    const elapsedMs = prevForFile ? Math.max(0, now - prevForFile.timestamp) : Number.POSITIVE_INFINITY
+    if (
+      !shouldRecordVersionSnapshot({
+        source,
+        autoSave: options?.autoSave,
+        force: options?.force,
+        hasPrevious: Boolean(prevForFile),
+        sameHash,
+        addedLines: added,
+        removedLines: removed,
+        charDelta,
+        elapsedMs,
+      })
+    ) {
+      return null
     }
 
     this.writeBlob(hash, content)
     const entry: LatexHistoryEntry = {
-      id: `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+      id: `${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
       file: abs,
       relativePath: rel,
-      timestamp: Date.now(),
+      timestamp: now,
       source,
       label: label?.trim() || undefined,
       hash,

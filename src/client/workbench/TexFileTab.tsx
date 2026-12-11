@@ -176,6 +176,7 @@ export function TexFileTab({
           jumpTo={state.jumpTarget?.file === filePath ? state.jumpTarget : null}
           onChange={next => store.updateBufferContent(filePath, next)}
           onSave={() => { void store.saveFile(filePath, true) }}
+          onBlur={() => { void store.handleEditorBlur(filePath) }}
           onSyncForward={(line, col) => {
             void store.synctexForward(filePath, line, col)
             onOpenPreviewPane()

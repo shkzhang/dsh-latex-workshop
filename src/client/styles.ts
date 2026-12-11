@@ -35,11 +35,19 @@ export const LATEX_WORKSHOP_CSS = `
   margin-top: calc(-1 * var(--dsh-lw-header-reclaim, 0px)) !important;
   position: relative !important;
 }
+[data-conversation-content]:has([data-dsh-latex-full="true"][data-dsh-latex-reclaimed="true"]) {
+  z-index: 2 !important;
+}
+body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 [data-dsh-latex-reclaim-header="1"] {
   border-bottom-color: transparent !important;
 }
 [data-dsh-latex-full="true"][data-dsh-latex-reclaimed="true"] .dsh-lw-topbar {
   border-top: 0.5px solid var(--lw-border);
+}
+[data-dsh-latex-full="true"] .dsh-lw-topbar,
+[data-dsh-latex-full="true"] .dsh-lw-topbar * {
+  -webkit-app-region: no-drag;
 }
 
 /* Hide composer completely when collapsed */

@@ -21,6 +21,7 @@ export interface VisiblePanes {
 export type PreviewTheme = 'normal' | 'dark' | 'sepia'
 export type SidebarOpenMode = 'native-tabs' | 'workbench-tabs'
 export type AutoBuildMode = 'onFileChange' | 'onSave' | 'never'
+export type EditorAutoSaveMode = 'off' | 'afterDelay' | 'onFocusChange'
 export type TranslationEngineName = 'google' | 'microsoft' | 'ai' | 'dsh'
 
 export interface LatexToolConfig {
@@ -133,6 +134,8 @@ export interface LatexWorkshopConfig {
   'dsh.splitRatio': number
   'dsh.editor.fontSize': number
   'dsh.editor.wordWrap': boolean
+  'dsh.editor.autoSave': EditorAutoSaveMode
+  'dsh.editor.autoSaveDelay': number
   'dsh.editor.autoSaveOnBuild': boolean
   'dsh.editor.synctex.keybinding': 'follow' | 'ctrl-click' | 'double-click'
   'dsh.composer.autoHideOnSend': boolean

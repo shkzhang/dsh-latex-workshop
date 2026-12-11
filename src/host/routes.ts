@@ -255,12 +255,12 @@ async function handleHttp(
   }
 
   if (pathname === API_ROUTES.fileWrite && method === 'POST') {
-    const body = await readJsonBody<{ workspace: string; file: string; content: string; build?: boolean }>(req)
+    const body = await readJsonBody<{ workspace: string; file: string; content: string; build?: boolean; autoSave?: boolean }>(req)
     if (!body.workspace || !body.file || typeof body.content !== 'string') {
       return sendJson(res, 400, { error: 'workspace, file, and content are required' })
     }
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
-    return sendJson(res, 200, proj.writeFile(body.file, body.content, Boolean(body.build)))
+    return sendJson(res, 200, proj.writeFile(body.file, body.content, Boolean(body.build), { autoSave: Boolean(body.autoSave) }))
   }
 
   // Build / Stop / Clean

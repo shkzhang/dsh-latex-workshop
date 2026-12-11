@@ -75,6 +75,15 @@ export interface InlineDiffSession {
 export type PaneKey = 'latex' | 'html' | 'pdf'
 export type PaneWeights = Record<PaneKey, number>
 
+export const MIN_AUTO_SAVE_DELAY_MS = 200
+export const MAX_AUTO_SAVE_DELAY_MS = 60_000
+export const DEFAULT_AUTO_SAVE_DELAY_MS = 1000
+
+export function clampAutoSaveDelay(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : DEFAULT_AUTO_SAVE_DELAY_MS
+  return Math.max(MIN_AUTO_SAVE_DELAY_MS, Math.min(MAX_AUTO_SAVE_DELAY_MS, n))
+}
+
 const DEFAULT_PANE_WEIGHTS: PaneWeights = { latex: 1, html: 1, pdf: 1 }
 
 export function resolveHostWebSocketUrl(wsPath: string): string {
@@ -178,11 +187,11 @@ export const latexApi = {
     const qs = new URLSearchParams({ workspace, file })
     return fetchJson<{ path: string; content: string; mtimeMs: number }>(`${API_ROUTES.fileRead}?${qs.toString()}`)
   },
-  writeFile: (workspace: string, file: string, content: string, build = false) =>
+  writeFile: (workspace: string, file: string, content: string, build = false, autoSave = false) =>
     fetchJson<{ path: string; mtimeMs: number }>(API_ROUTES.fileWrite, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspace, file, content, build }),
+      body: JSON.stringify({ workspace, file, content, build, autoSave }),
     }),
   build: (workspace: string, opts: { target?: 'pdf' | 'html' | 'both'; recipeName?: string; htmlRecipeName?: string; rootFile?: string } = {}) =>
     fetchJson<{ success: boolean; error?: string; durationMs: number; diagnostics: LatexDiagnostic[] }>(API_ROUTES.build, {
@@ -368,6 +377,11 @@ class WorkspaceClientStore {
   private initialized = false
   private toastTimer: ReturnType<typeof setTimeout> | null = null
   private buildFlashTimer: ReturnType<typeof setTimeout> | null = null
+  private autoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private savingFiles = new Set<string>()
+  private resyncInFlight = new Set<string>()
+  private windowListenersAttached = false
+  private wsConnectedOnce = false
 
   constructor(workspace: string) {
     const saved = readPersistedLayout(workspace)
@@ -408,6 +422,7 @@ class WorkspaceClientStore {
 
   subscribe = (listener: Listener): (() => void) => {
     this.listeners.add(listener)
+    this.attachWindowLifecycleListeners()
     if (!this.initialized) {
       this.initialized = true
       void this.bootstrap()
@@ -416,6 +431,28 @@ class WorkspaceClientStore {
     }
     return () => {
       this.listeners.delete(listener)
+    }
+  }
+
+  private attachWindowLifecycleListeners(): void {
+    if (this.windowListenersAttached || typeof window === 'undefined') return
+    this.windowListenersAttached = true
+    window.addEventListener('focus', () => {
+      void this.syncOpenBuffersFromDisk()
+    })
+    window.addEventListener('blur', () => {
+      if ((this.state.config['dsh.editor.autoSave'] ?? 'afterDelay') === 'onFocusChange') {
+        void this.flushAutoSave()
+      }
+    })
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          void this.syncOpenBuffersFromDisk()
+        } else if ((this.state.config['dsh.editor.autoSave'] ?? 'afterDelay') === 'onFocusChange') {
+          void this.flushAutoSave()
+        }
+      })
     }
   }
 
@@ -473,6 +510,14 @@ class WorkspaceClientStore {
   }
 
   async openFile(filePath: string, jumpLine?: number, jumpCol = 0): Promise<void> {
+    const prevActive = this.state.activeFile
+    if (
+      prevActive &&
+      prevActive !== filePath &&
+      (this.state.config['dsh.editor.autoSave'] ?? 'afterDelay') === 'onFocusChange'
+    ) {
+      void this.flushAutoSave(prevActive)
+    }
     const existing = this.state.buffers[filePath]
     this.setState(s => {
       const openFiles = s.openFiles.includes(filePath) ? s.openFiles : [...s.openFiles, filePath]
@@ -524,10 +569,13 @@ class WorkspaceClientStore {
       } catch (err) {
         this.showToast(err instanceof Error ? err.message : String(err), 3500)
       }
+    } else if (!existing.dirty) {
+      void this.syncBufferFromDisk(filePath)
     }
   }
 
   closeFile(filePath: string): void {
+    this.clearAutoSaveTimer(filePath)
     this.setState(s => {
       const openFiles = s.openFiles.filter(f => f !== filePath)
       const nextActive = s.activeFile === filePath ? (openFiles[openFiles.length - 1] ?? null) : s.activeFile
@@ -535,10 +583,77 @@ class WorkspaceClientStore {
     })
   }
 
+  private clearAutoSaveTimer(filePath: string): void {
+    const existing = this.autoSaveTimers.get(filePath)
+    if (existing) {
+      clearTimeout(existing)
+      this.autoSaveTimers.delete(filePath)
+    }
+  }
+
+  private clearAllAutoSaveTimers(): void {
+    for (const timer of this.autoSaveTimers.values()) clearTimeout(timer)
+    this.autoSaveTimers.clear()
+  }
+
+  private scheduleAutoSave(filePath: string): void {
+    const mode = this.state.config['dsh.editor.autoSave'] ?? 'afterDelay'
+    if (mode !== 'afterDelay') {
+      this.clearAutoSaveTimer(filePath)
+      return
+    }
+    const buf = this.state.buffers[filePath]
+    if (!buf || !buf.dirty || buf.externalChanged || buf.loading) {
+      this.clearAutoSaveTimer(filePath)
+      return
+    }
+    this.clearAutoSaveTimer(filePath)
+    const delay = clampAutoSaveDelay(this.state.config['dsh.editor.autoSaveDelay'])
+    const timer = setTimeout(() => {
+      this.autoSaveTimers.delete(filePath)
+      void this.performAutoSave(filePath)
+    }, delay)
+    this.autoSaveTimers.set(filePath, timer)
+  }
+
+  private async performAutoSave(filePath: string): Promise<void> {
+    const buf = this.state.buffers[filePath]
+    if (!buf || !buf.dirty || buf.externalChanged || buf.loading) return
+    if (this.savingFiles.has(filePath)) {
+      if ((this.state.config['dsh.editor.autoSave'] ?? 'afterDelay') === 'afterDelay') {
+        this.scheduleAutoSave(filePath)
+      }
+      return
+    }
+    await this.saveFile(filePath, false, { autoSave: true })
+  }
+
+  async handleEditorBlur(filePath: string): Promise<void> {
+    const mode = this.state.config['dsh.editor.autoSave'] ?? 'afterDelay'
+    if (mode === 'off') return
+    if (mode === 'onFocusChange' || this.autoSaveTimers.has(filePath)) {
+      await this.flushAutoSave(filePath)
+    }
+  }
+
+  async flushAutoSave(filePath?: string): Promise<void> {
+    const targets = filePath ? [filePath] : Object.keys(this.state.buffers)
+    for (const f of targets) {
+      this.clearAutoSaveTimer(f)
+      const buf = this.state.buffers[f]
+      if (!buf || !buf.dirty || buf.externalChanged || buf.loading) continue
+      await this.saveFile(f, false, { autoSave: true })
+    }
+  }
+
   updateBufferContent(filePath: string, content: string): void {
+    let nextDirty = false
+    let hasConflict = false
     this.setState(s => {
       const cur = s.buffers[filePath]
       if (!cur) return s
+      nextDirty = content !== cur.savedContent
+      hasConflict = cur.externalChanged
       return {
         ...s,
         buffers: {
@@ -546,43 +661,72 @@ class WorkspaceClientStore {
           [filePath]: {
             ...cur,
             content,
-            dirty: content !== cur.savedContent,
+            dirty: nextDirty,
           },
         },
       }
     })
+    if (nextDirty && !hasConflict) {
+      this.scheduleAutoSave(filePath)
+    } else {
+      this.clearAutoSaveTimer(filePath)
+    }
   }
 
-  async saveFile(filePath: string, triggerBuild = false): Promise<boolean> {
+  async saveFile(
+    filePath: string,
+    triggerBuild = false,
+    options?: { autoSave?: boolean },
+  ): Promise<boolean> {
+    this.clearAutoSaveTimer(filePath)
     const buf = this.state.buffers[filePath]
     if (!buf) return false
+    if (this.savingFiles.has(filePath)) return false
+    const contentToSave = buf.content
+    this.savingFiles.add(filePath)
     try {
-      const res = await latexApi.writeFile(this.state.workspace, filePath, buf.content, triggerBuild)
+      const res = await latexApi.writeFile(
+        this.state.workspace,
+        filePath,
+        contentToSave,
+        triggerBuild,
+        Boolean(options?.autoSave),
+      )
+      let stillDirty = false
       this.setState(s => {
         const latest = s.buffers[filePath]
         if (!latest) return s
+        stillDirty = latest.content !== contentToSave
         return {
           ...s,
           buffers: {
             ...s.buffers,
             [filePath]: {
               ...latest,
-              savedContent: buf.content,
+              savedContent: contentToSave,
               mtimeMs: res.mtimeMs,
-              dirty: latest.content !== buf.content,
+              dirty: stillDirty,
               externalChanged: false,
             },
           },
         }
       })
+      if (stillDirty && (this.state.config['dsh.editor.autoSave'] ?? 'afterDelay') === 'afterDelay') {
+        this.scheduleAutoSave(filePath)
+      }
       return true
     } catch (err) {
-      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+      if (!options?.autoSave) {
+        this.showToast(err instanceof Error ? err.message : String(err), 3500)
+      }
       return false
+    } finally {
+      this.savingFiles.delete(filePath)
     }
   }
 
   async reloadFileFromDisk(filePath: string): Promise<void> {
+    this.clearAutoSaveTimer(filePath)
     try {
       const res = await latexApi.readFile(this.state.workspace, filePath)
       this.setState(s => ({
@@ -601,6 +745,94 @@ class WorkspaceClientStore {
         },
       }))
     } catch { /* ignore */ }
+  }
+
+  /**
+   * Authoritatively sync a single open buffer against current disk content:
+   * - Clean buffer with newer disk content -> seamlessly reloads in place.
+   * - Dirty buffer with diverged disk content -> flags externalChanged & cancels pending auto-save.
+   * - Identical content -> updates mtime/dirty quietly with zero flicker.
+   */
+  async syncBufferFromDisk(filePath: string): Promise<void> {
+    const existing = this.state.buffers[filePath]
+    if (!existing || existing.loading || this.savingFiles.has(filePath) || this.resyncInFlight.has(filePath)) {
+      return
+    }
+    this.resyncInFlight.add(filePath)
+    try {
+      const res = await latexApi.readFile(this.state.workspace, filePath)
+      const cur = this.state.buffers[filePath]
+      if (!cur || cur.loading) return
+
+      if (res.content === cur.content) {
+        if (cur.mtimeMs !== res.mtimeMs || cur.dirty || cur.externalChanged) {
+          this.setState(s => {
+            const latest = s.buffers[filePath]
+            if (!latest) return s
+            return {
+              ...s,
+              buffers: {
+                ...s.buffers,
+                [filePath]: {
+                  ...latest,
+                  savedContent: res.content,
+                  mtimeMs: res.mtimeMs,
+                  dirty: false,
+                  externalChanged: false,
+                },
+              },
+            }
+          })
+        }
+        return
+      }
+
+      if (!cur.dirty) {
+        this.clearAutoSaveTimer(filePath)
+        this.setState(s => {
+          const latest = s.buffers[filePath]
+          if (!latest || latest.dirty) return s
+          return {
+            ...s,
+            buffers: {
+              ...s.buffers,
+              [filePath]: {
+                ...latest,
+                content: res.content,
+                savedContent: res.content,
+                mtimeMs: res.mtimeMs,
+                dirty: false,
+                externalChanged: false,
+                loading: false,
+              },
+            },
+          }
+        })
+      } else if (res.content !== cur.savedContent) {
+        // Real external modification while local buffer has unsaved edits: cancel auto-save so we never clobber!
+        this.clearAutoSaveTimer(filePath)
+        this.setState(s => {
+          const latest = s.buffers[filePath]
+          if (!latest) return s
+          return {
+            ...s,
+            buffers: {
+              ...s.buffers,
+              [filePath]: { ...latest, externalChanged: true },
+            },
+          }
+        })
+      }
+    } catch {
+      /* ignore transient read errors (e.g. mid-atomic-rename) */
+    } finally {
+      this.resyncInFlight.delete(filePath)
+    }
+  }
+
+  async syncOpenBuffersFromDisk(): Promise<void> {
+    const files = Object.keys(this.state.buffers)
+    await Promise.all(files.map(f => this.syncBufferFromDisk(f)))
   }
 
   dismissExternalChange(filePath: string): void {
@@ -943,6 +1175,12 @@ class WorkspaceClientStore {
       const ws = new WebSocket(url)
       this.ws = ws
 
+      ws.onopen = () => {
+        if (this.wsConnectedOnce) {
+          void this.syncOpenBuffersFromDisk()
+        }
+        this.wsConnectedOnce = true
+      }
       ws.onmessage = ev => {
         try {
           const msg = JSON.parse(String(ev.data)) as WsServerEvent
@@ -986,16 +1224,8 @@ class WorkspaceClientStore {
       return
     }
     if (msg.type === 'file-changed') {
-      const buf = this.state.buffers[msg.file]
-      if (!buf) return
-      if (Math.abs(buf.mtimeMs - msg.mtimeMs) < 50) return
-      if (!buf.dirty) {
-        void this.reloadFileFromDisk(msg.file)
-      } else {
-        this.setState(s => ({
-          ...s,
-          buffers: { ...s.buffers, [msg.file]: { ...buf, externalChanged: true } },
-        }))
+      if (this.state.buffers[msg.file]) {
+        void this.syncBufferFromDisk(msg.file)
       }
       return
     }
@@ -1012,6 +1242,16 @@ class WorkspaceClientStore {
     }
     if (msg.type === 'config-updated') {
       this.setState(s => ({ ...s, config: msg.config }))
+      const mode = msg.config['dsh.editor.autoSave'] ?? 'afterDelay'
+      if (mode !== 'afterDelay') {
+        this.clearAllAutoSaveTimers()
+      } else {
+        for (const [filePath, buf] of Object.entries(this.state.buffers)) {
+          if (buf.dirty && !buf.externalChanged && !buf.loading) {
+            this.scheduleAutoSave(filePath)
+          }
+        }
+      }
       return
     }
     if (msg.type === 'annotations-updated') {
