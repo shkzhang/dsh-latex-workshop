@@ -151,8 +151,12 @@ async function handleHttp(
   const pathname = url.pathname
   const method = (req.method ?? 'GET').toUpperCase()
 
-  // Static PDF.js & viewer assets
-  if (pathname.startsWith(API_ROUTES.viewerAssets) || pathname.startsWith(API_ROUTES.pdfjsAssets)) {
+  // Static PDF.js, viewer, and KaTeX assets
+  if (
+    pathname.startsWith(API_ROUTES.viewerAssets) ||
+    pathname.startsWith(API_ROUTES.pdfjsAssets) ||
+    pathname.startsWith(API_ROUTES.katexAssets)
+  ) {
     if (deps.previewServer.serveViewerAsset(pathname, res)) return
   }
 

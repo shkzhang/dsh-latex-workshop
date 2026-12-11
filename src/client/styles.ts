@@ -27,7 +27,20 @@ export const LATEX_WORKSHOP_CSS = `
 }
 
 /* Keep the DSH conversation header height identical across all tabs (对话 | 轨迹 | 话题 | 画廊 | LaTeX)
-   so switching tabs never shifts header height or clips the tab pills. */
+   so switching tabs never shifts header height or clips the tab pills.
+   When a skin (e.g. dsh-claude-style on macOS) lifts view tabs onto Row 1 while leaving
+   Row 2 empty, pull [data-conversation-content] upward over ONLY that measured dead space
+   without mutating <header> height or [data-dsh-view-tabs-row] layout. */
+[data-conversation-content]:has([data-dsh-latex-full="true"]) {
+  margin-top: calc(-1 * var(--dsh-lw-header-reclaim, 0px)) !important;
+  position: relative !important;
+}
+[data-dsh-latex-reclaim-header="1"] {
+  border-bottom-color: transparent !important;
+}
+[data-dsh-latex-full="true"][data-dsh-latex-reclaimed="true"] .dsh-lw-topbar {
+  border-top: 0.5px solid var(--lw-border);
+}
 
 /* Hide composer completely when collapsed */
 :is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-composer-seat],
@@ -89,6 +102,7 @@ export const LATEX_WORKSHOP_CSS = `
   font-size: var(--dsh-content-font-size-secondary, 13px);
   overflow: hidden;
   box-sizing: border-box;
+  -webkit-app-region: no-drag;
 }
 
 .dsh-lw-root * {
@@ -1920,8 +1934,8 @@ export const LATEX_WORKSHOP_CSS = `
   left: 16px;
   bottom: 42px;
   z-index: 36;
-  width: min(460px, calc(100% - 32px));
-  max-height: 45%;
+  width: min(520px, calc(100% - 32px));
+  max-height: 48%;
   display: flex;
   flex-direction: column;
   border-radius: 10px;
@@ -1944,10 +1958,68 @@ export const LATEX_WORKSHOP_CSS = `
 }
 .dsh-lw-translate-card-body {
   padding: 10px 12px;
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.7;
   overflow-y: auto;
-  white-space: pre-wrap;
   word-break: break-word;
+}
+.dsh-lw-tr-rich {
+  white-space: pre-wrap;
+}
+.dsh-lw-tr-raw {
+  white-space: pre-wrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.dsh-lw-tr-math.inline {
+  display: inline;
+  vertical-align: baseline;
+}
+.dsh-lw-tr-math.display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 6px 0;
+}
+.dsh-lw-tr-math .katex {
+  font-size: 1.04em;
+}
+.dsh-lw-tr-math .katex-display {
+  margin: 4px 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.dsh-lw-tr-math .katex-mathml {
+  position: absolute;
+  clip: rect(1px, 1px, 1px, 1px);
+  padding: 0;
+  border: 0;
+  height: 1px;
+  width: 1px;
+  overflow: hidden;
+}
+.dsh-lw-tr-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--lw-bg-layer2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+}
+.dsh-lw-tr-ref {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--lw-accent-soft);
+  color: var(--lw-accent);
+  font-size: 0.9em;
+  font-weight: 500;
+}
+.dsh-lw-tr-heading {
+  display: inline-block;
+  margin-bottom: 2px;
+  font-size: 1.04em;
 }
 `

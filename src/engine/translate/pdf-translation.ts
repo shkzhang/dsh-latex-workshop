@@ -5,6 +5,7 @@
  * and reassembles both translated LaTeX and clean HTML for PDF overlay popups.
  */
 import * as fs from 'node:fs'
+import { parseLatexRichNodes, type LatexRichNode } from '../../shared/latex-rich-text.js'
 import type { LatexWorkshopConfig, TranslationEngineName } from '../../shared/types.js'
 import type { TranslationService } from './translation.js'
 
@@ -240,21 +241,33 @@ export function renderLatexForDisplay(source: string): string {
 }
 
 export function renderLatexForOverlayHtml(source: string): string {
-  return tokenizeLatex(source)
-    .map(token => {
-      switch (token.kind) {
+  return renderRichNodesToHtml(parseLatexRichNodes(source))
+}
+
+function renderRichNodesToHtml(nodes: LatexRichNode[]): string {
+  return nodes
+    .map(node => {
+      switch (node.type) {
         case 'text':
-          return escapeHtml(token.value)
+          return escapeHtml(node.value)
         case 'math':
-          return `<code class="dsh-pdf-tr-math">${escapeHtml(token.value)}</code>`
-        case 'reference': {
-          const arg = /\{([^}]*)\}/.exec(token.value)?.[1]
-          return arg ? `<span class="dsh-pdf-tr-ref">[${escapeHtml(arg)}]</span>` : ''
-        }
-        case 'syntax':
-          return token.value === '\\\\' ? '<br>' : token.value === '&' || token.value === '~' ? ' ' : ''
-        case 'comment':
-          return ''
+          return `<span class="dsh-pdf-tr-math${node.display ? ' display' : ''}" data-tex="${escapeAttr(node.tex)}" data-display="${node.display ? '1' : '0'}">${escapeHtml(node.raw)}</span>`
+        case 'strong':
+          return `<strong>${renderRichNodesToHtml(node.children)}</strong>`
+        case 'em':
+          return `<em>${renderRichNodesToHtml(node.children)}</em>`
+        case 'underline':
+          return `<u>${renderRichNodesToHtml(node.children)}</u>`
+        case 'smallcaps':
+          return `<span style="font-variant:small-caps">${renderRichNodesToHtml(node.children)}</span>`
+        case 'heading':
+          return `<strong class="dsh-pdf-tr-heading">${renderRichNodesToHtml(node.children)}</strong>`
+        case 'code':
+          return `<code class="dsh-pdf-tr-code">${escapeHtml(node.value)}</code>`
+        case 'ref':
+          return `<span class="dsh-pdf-tr-ref">${node.kind === 'eqref' ? `(${escapeHtml(node.label)})` : `[${escapeHtml(node.label)}]`}</span>`
+        case 'break':
+          return '<br>'
       }
     })
     .join('')
@@ -337,4 +350,8 @@ function findBalanced(source: string, openIdx: number, open: string, close: stri
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function escapeAttr(s: string): string {
+  return escapeHtml(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 }

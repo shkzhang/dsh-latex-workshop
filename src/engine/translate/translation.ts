@@ -252,7 +252,7 @@ export class TranslationService {
 
     const prompt = [
       `Translate the following JSON array of academic LaTeX text fragments from ${sourceLanguage || 'auto'} into ${targetLanguage || 'zh-CN'}.`,
-      'Return ONLY a valid JSON array of strings of the exact same length. Preserve academic terminology and inline placeholders.',
+      'Return ONLY a valid JSON array of strings of the exact same length. Preserve academic terminology, placeholder tokens like [[M0]] / [[R0]], and any LaTeX math ($...$, $$...$$, \\(...\\), \\[...\\]) verbatim without modifying or translating them.',
       JSON.stringify(parts),
     ].join('\n')
 

@@ -43,7 +43,7 @@ export function apply(ctx: Context): void {
     }
     const prompt = [
       `Translate this JSON array of academic LaTeX text fragments from ${sourceLanguage || 'auto'} to ${targetLanguage || 'zh-CN'}.`,
-      'Output ONLY a JSON array of translated strings with the exact same length.',
+      'Output ONLY a JSON array of translated strings with the exact same length. Preserve placeholder tokens like [[M0]] / [[R0]] and LaTeX math ($...$, $$...$$, \\(...\\), \\[...\\]) verbatim.',
       JSON.stringify(parts),
     ].join('\n')
     const fn = llm.complete ?? llm.chat

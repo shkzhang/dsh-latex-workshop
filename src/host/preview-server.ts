@@ -6,6 +6,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { annotateHtmlMathSources } from '../shared/latex-rich-text.js'
 import { API_ROUTES, ROUTE_PREFIX } from '../shared/routes.js'
 
 const MIME_TYPES: Record<string, string> = {
@@ -33,10 +34,12 @@ const MIME_TYPES: Record<string, string> = {
 export class PreviewServer {
   private readonly viewerDir: string
   private readonly pdfjsDir: string
+  private readonly katexDir: string
 
   constructor(pluginRoot: string) {
     this.viewerDir = path.join(pluginRoot, 'assets', 'viewer')
     this.pdfjsDir = path.join(pluginRoot, 'assets', 'pdfjs')
+    this.katexDir = path.join(pluginRoot, 'assets', 'katex')
   }
 
   servePdfStream(req: IncomingMessage, res: ServerResponse, filePath: string): void {
@@ -102,7 +105,7 @@ export class PreviewServer {
       // LaTeX-Workshop's patched viewer.mjs reads global `viewerTrim` inside #setScale() for page-fit/page-width/auto!
       html = html.replace(
         /<script src="build\/pdf\.mjs"/i,
-        `<script>window.viewerTrim = 0;</script>\n<script src="build/pdf.mjs"`,
+        `<link rel="stylesheet" href="${API_ROUTES.katexAssets}/katex.min.css">\n<script defer src="${API_ROUTES.katexAssets}/katex.min.js"></script>\n<script>window.viewerTrim = 0;</script>\n<script src="build/pdf.mjs"`,
       )
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
       res.end(html)
@@ -130,6 +133,13 @@ export class PreviewServer {
       : null
     if (relFromPdfjs) {
       return this.serveStaticFrom(this.pdfjsDir, relFromPdfjs, res)
+    }
+
+    const relFromKatex = reqPath.startsWith(`${API_ROUTES.katexAssets}/`)
+      ? reqPath.slice(`${API_ROUTES.katexAssets}/`.length)
+      : null
+    if (relFromKatex) {
+      return this.serveStaticFrom(this.katexDir, relFromKatex, res)
     }
 
     return false
@@ -165,6 +175,10 @@ export class PreviewServer {
       },
     )
 
+    // Stamp original TeX source on Pandoc <span class="math ..."> nodes before MathJax runs
+    // so HTML bilingual translation can preserve & render math losslessly (even offline).
+    html = annotateHtmlMathSources(html)
+
     const injectedHead = buildHtmlPreviewHead(
       options.theme,
       options.translationEnabled,
@@ -172,7 +186,7 @@ export class PreviewServer {
       options.synctexKeybinding ?? 'ctrl-click',
     )
     if (html.includes('</head>')) {
-      html = html.replace('</head>', `${injectedHead}\n</head>`)
+      html = html.replace('</head>', () => `${injectedHead}\n</head>`)
     } else {
       html = `${injectedHead}\n${html}`
     }
@@ -478,6 +492,27 @@ function injectOverlayStyles() {
       font-family: ui-monospace, SFMono-Regular, monospace;
       font-size: 12px;
     }
+    #dsh-pdf-translate-card .dsh-pdf-tr-math.katex-rendered {
+      background: transparent;
+      padding: 0;
+      border-radius: 0;
+      font-family: inherit;
+      font-size: 1em;
+      color: inherit;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-math.display.katex-rendered {
+      display: block;
+      margin: 6px 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-code {
+      background: #f1f5f9;
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px;
+    }
     #dsh-pdf-translate-card .dsh-pdf-tr-ref {
       color: #2563eb;
       font-weight: 500;
@@ -500,6 +535,14 @@ function injectOverlayStyles() {
     html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card .dsh-pdf-tr-math {
       background: #2b2e38;
       color: #fcd34d;
+    }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card .dsh-pdf-tr-math.katex-rendered {
+      background: transparent;
+      color: inherit;
+    }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card .dsh-pdf-tr-code {
+      background: #2b2e38;
+      color: #e2e8f0;
     }
     /* Ultra-thin borderless theme-aware scrollbars inside PDF.js viewer */
     ::-webkit-scrollbar { width: 5px; height: 5px; }
@@ -620,6 +663,36 @@ function injectOverlayStyles() {
   });
 }
 
+function renderKatexInPdfCard(container, attempt) {
+  if (!container) return;
+  const nodes = container.querySelectorAll('.dsh-pdf-tr-math[data-tex]');
+  if (nodes.length === 0) return;
+  if (!window.katex || typeof window.katex.render !== 'function') {
+    if ((attempt || 0) < 12) {
+      setTimeout(() => renderKatexInPdfCard(container, (attempt || 0) + 1), 120);
+    }
+    return;
+  }
+  nodes.forEach(node => {
+    const tex = node.getAttribute('data-tex') || '';
+    if (!tex) return;
+    const displayMode = node.getAttribute('data-display') === '1';
+    try {
+      window.katex.render(tex, node, {
+        displayMode,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+        maxExpand: 1000,
+        output: 'htmlAndMathml',
+      });
+      node.classList.add('katex-rendered');
+    } catch {
+      // Keep fallback raw LaTeX text if KaTeX cannot render a custom macro.
+    }
+  });
+}
+
 function showTranslationCard(html, meta) {
   const card = document.getElementById('dsh-pdf-translate-card');
   if (!card) return;
@@ -634,6 +707,7 @@ function showTranslationCard(html, meta) {
     </div>
     <div class="body">\${html}</div>
   \`;
+  renderKatexInPdfCard(card.querySelector('.body'), 0);
   const closeBtn = card.querySelector('#dsh-tr-close');
   if (closeBtn) closeBtn.onclick = () => { card.style.display = 'none'; };
 }
@@ -898,6 +972,8 @@ function buildHtmlPreviewHead(
   synctexKeybinding: 'ctrl-click' | 'double-click' = 'ctrl-click',
 ): string {
   return `
+<link rel="stylesheet" href="${API_ROUTES.katexAssets}/katex.min.css">
+<script defer src="${API_ROUTES.katexAssets}/katex.min.js"></script>
 <style id="dsh-lw-html-theme">
   :root {
     --dsh-bg: #ffffff;
@@ -951,6 +1027,25 @@ function buildHtmlPreviewHead(
     border-radius: 0 6px 6px 0;
     font-size: 0.94em;
     color: var(--dsh-fg);
+  }
+  .dsh-tr-block .dsh-tr-math-display,
+  .dsh-tr-block .katex-display,
+  .dsh-tr-block mjx-container[display="true"] {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    margin: 6px 0;
+  }
+  .dsh-tr-block .katex {
+    font-size: 1.02em;
+  }
+  .dsh-tr-block a {
+    color: var(--dsh-tr-border);
+    text-decoration: none;
+  }
+  .dsh-tr-block a:hover {
+    text-decoration: underline;
   }
   .dsh-tr-badge {
     font-size: 10px;
@@ -1221,17 +1316,263 @@ function buildHtmlPreviewHead(
     document.body.classList.add('dsh-theme-' + name);
   }
 
+  function stripMathDelims(raw) {
+    const t = String(raw || '').trim();
+    if (t.startsWith('$$') && t.endsWith('$$') && t.length >= 4) return { tex: t.slice(2, -2).trim(), display: true };
+    if (t.startsWith('\\\\[') && t.endsWith('\\\\]') && t.length >= 4) return { tex: t.slice(2, -2).trim(), display: true };
+    if (t.startsWith('\\\\(') && t.endsWith('\\\\)') && t.length >= 4) return { tex: t.slice(2, -2).trim(), display: false };
+    if (t.startsWith('$') && t.endsWith('$') && t.length >= 2) return { tex: t.slice(1, -1).trim(), display: false };
+    return { tex: t, display: false };
+  }
+
+  function isMathElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'mjx-container' || tag === 'math') return true;
+    if (tag === 'script' && /^math\\/tex/i.test(el.getAttribute('type') || '')) return true;
+    if (el.classList && (
+      el.classList.contains('math') ||
+      el.classList.contains('MathJax') ||
+      el.classList.contains('MathJax_Display') ||
+      el.classList.contains('katex') ||
+      el.classList.contains('katex-display')
+    )) return true;
+    return false;
+  }
+
+  function isPreservedInlineElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'code') return true;
+    if (tag === 'a' && (el.hasAttribute('data-reference') || el.hasAttribute('data-reference-type') || el.classList.contains('citation'))) return true;
+    if (el.classList && el.classList.contains('citation')) return true;
+    return false;
+  }
+
+  function extractTexFromMathElement(el) {
+    let tex = el.getAttribute && el.getAttribute('data-dsh-tex') ? el.getAttribute('data-dsh-tex') : '';
+    let display = Boolean(
+      (el.classList && (el.classList.contains('display') || el.classList.contains('MathJax_Display') || el.classList.contains('katex-display'))) ||
+      el.getAttribute('display') === 'true' ||
+      el.getAttribute('display') === 'block' ||
+      (el.tagName && el.tagName.toLowerCase() === 'script' && /mode\\s*=\\s*display/i.test(el.getAttribute('type') || ''))
+    );
+    if (!tex && el.querySelector) {
+      const ann = el.querySelector('annotation[encoding="application/x-tex"]');
+      if (ann && ann.textContent) tex = ann.textContent.trim();
+    }
+    if (!tex && el.querySelector) {
+      const sc = el.querySelector('script[type^="math/tex"]');
+      if (sc && sc.textContent) {
+        tex = sc.textContent.trim();
+        if (/mode\\s*=\\s*display/i.test(sc.getAttribute('type') || '')) display = true;
+      }
+    }
+    if (!tex && window.MathJax && window.MathJax.startup && window.MathJax.startup.document && typeof window.MathJax.startup.document.getMathItemsWithin === 'function') {
+      try {
+        const items = window.MathJax.startup.document.getMathItemsWithin(el);
+        if (items && items.length > 0 && items[0].math) {
+          tex = String(items[0].math).trim();
+          if (typeof items[0].display === 'boolean') display = items[0].display;
+        }
+      } catch {
+        // Ignore MathJax lookup errors.
+      }
+    }
+    if (!tex) {
+      const raw = (el.textContent || '').trim();
+      if (/^(?:\\$|\\\\\\(|\\\\\\[)/.test(raw)) {
+        const parsed = stripMathDelims(raw);
+        tex = parsed.tex;
+        display = display || parsed.display;
+      }
+    }
+    return { tex, display };
+  }
+
+  function hasRenderedMathVisual(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    if (tag === 'mjx-container') return true;
+    if (el.classList && (el.classList.contains('katex') || el.classList.contains('MathJax'))) return true;
+    return Boolean(el.querySelector && el.querySelector('mjx-container, .katex, .MathJax, svg'));
+  }
+
+  function stripCloneIds(node) {
+    if (!node || node.nodeType !== 1) return node;
+    if (node.hasAttribute && node.hasAttribute('id')) node.removeAttribute('id');
+    if (node.querySelectorAll) {
+      node.querySelectorAll('[id]').forEach(child => child.removeAttribute('id'));
+    }
+    return node;
+  }
+
+  function extractTranslatablePayload(el) {
+    const placeholders = [];
+    let out = '';
+
+    function protectTextNode(rawText) {
+      const re = /\\$\\$([\\s\\S]+?)\\$\\$|\\\\\\[([\\s\\S]+?)\\\\\\]|\\\\\\(([\\s\\S]+?)\\\\\\)|(?<!\\\\)\\$(?!\\s|\\$)([^$\\n]+?)(?<!\\s)\\$(?!\\d|\\$)/g;
+      let last = 0;
+      let m;
+      while ((m = re.exec(rawText)) !== null) {
+        if (m.index > last) out += rawText.slice(last, m.index);
+        const raw = m[0];
+        const parsed = stripMathDelims(raw);
+        const idx = placeholders.length;
+        placeholders.push({ kind: 'math', tex: parsed.tex, display: parsed.display, sourceNode: null });
+        out += '[[M' + idx + ']]';
+        last = m.index + raw.length;
+      }
+      if (last < rawText.length) out += rawText.slice(last);
+    }
+
+    function walk(node) {
+      if (!node) return;
+      if (node.nodeType === 3) {
+        protectTextNode(node.nodeValue || '');
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (node.classList && (node.classList.contains('dsh-tr-block') || node.classList.contains('dsh-tr-badge'))) return;
+      if (isMathElement(node)) {
+        const info = extractTexFromMathElement(node);
+        const idx = placeholders.length;
+        placeholders.push({
+          kind: 'math',
+          tex: info.tex,
+          display: info.display,
+          sourceNode: node,
+        });
+        out += '[[M' + idx + ']]';
+        return;
+      }
+      if (isPreservedInlineElement(node)) {
+        const idx = placeholders.length;
+        placeholders.push({ kind: 'node', sourceNode: node });
+        out += '[[R' + idx + ']]';
+        return;
+      }
+      const tag = node.tagName ? node.tagName.toLowerCase() : '';
+      if (tag === 'script' || tag === 'style') return;
+      for (const child of Array.from(node.childNodes)) {
+        walk(child);
+      }
+    }
+
+    walk(el);
+    const text = out.replace(/\\s+/g, ' ').trim();
+    const proseOnly = text.replace(/\\[\\[[MR]\\d+\\]\\]/g, '').replace(/[\\s\\d.,;:!?()\\[\\]{}+\\-*/=<>|]+/g, '');
+    return { text, placeholders, hasProse: proseOnly.length > 2 };
+  }
+
+  function renderMathSpan(tex, display) {
+    const span = document.createElement('span');
+    span.className = display ? 'dsh-tr-math-display' : 'dsh-tr-math-inline';
+    if (window.katex && typeof window.katex.render === 'function' && tex) {
+      try {
+        window.katex.render(tex, span, {
+          displayMode: Boolean(display),
+          throwOnError: false,
+          strict: 'ignore',
+          trust: false,
+          maxExpand: 1000,
+          output: 'htmlAndMathml',
+        });
+        return { node: span, needsMathJax: false };
+      } catch {
+        // Fall through to MathJax / raw text.
+      }
+    }
+    span.className = display ? 'math display' : 'math inline';
+    span.textContent = display ? '\\\\[' + tex + '\\\\]' : '\\\\(' + tex + '\\\\)';
+    return { node: span, needsMathJax: true };
+  }
+
+  function appendTextWithInlineMath(container, segment) {
+    if (!segment) return false;
+    let needsMathJax = false;
+    const re = /\\$\\$([\\s\\S]+?)\\$\\$|\\\\\\[([\\s\\S]+?)\\\\\\]|\\\\\\(([\\s\\S]+?)\\\\\\)|(?<!\\\\)\\$(?!\\s|\\$)([^$\\n]+?)(?<!\\s)\\$(?!\\d|\\$)/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(segment)) !== null) {
+      if (m.index > last) container.appendChild(document.createTextNode(segment.slice(last, m.index)));
+      const parsed = stripMathDelims(m[0]);
+      const rendered = renderMathSpan(parsed.tex, parsed.display);
+      container.appendChild(rendered.node);
+      if (rendered.needsMathJax) needsMathJax = true;
+      last = m.index + m[0].length;
+    }
+    if (last < segment.length) {
+      container.appendChild(document.createTextNode(segment.slice(last)));
+    }
+    return needsMathJax;
+  }
+
+  function renderTranslatedIntoBlock(box, translatedText, placeholders) {
+    let needsMathJax = false;
+    const tokenRe = /(?:\\[\\s*\\[|【\\s*【|\\[\\s*【|【\\s*\\[)\\s*([MRmr])\\s*_?\\s*(\\d+)\\s*(?:\\]\\s*\\]|】\\s*】|】\\s*\\]|\\]\\s*】)/g;
+    let last = 0;
+    let m;
+    while ((m = tokenRe.exec(translatedText)) !== null) {
+      if (m.index > last) {
+        if (appendTextWithInlineMath(box, translatedText.slice(last, m.index))) needsMathJax = true;
+      }
+      const idx = parseInt(m[2], 10);
+      const ph = idx >= 0 && idx < placeholders.length ? placeholders[idx] : null;
+      if (!ph) {
+        box.appendChild(document.createTextNode(m[0]));
+      } else if (ph.kind === 'node' && ph.sourceNode) {
+        box.appendChild(stripCloneIds(ph.sourceNode.cloneNode(true)));
+      } else if (ph.kind === 'math') {
+        if (ph.sourceNode && hasRenderedMathVisual(ph.sourceNode)) {
+          box.appendChild(stripCloneIds(ph.sourceNode.cloneNode(true)));
+        } else if (ph.tex) {
+          const rendered = renderMathSpan(ph.tex, ph.display);
+          box.appendChild(rendered.node);
+          if (rendered.needsMathJax) needsMathJax = true;
+        } else if (ph.sourceNode) {
+          box.appendChild(stripCloneIds(ph.sourceNode.cloneNode(true)));
+          needsMathJax = true;
+        }
+      }
+      last = m.index + m[0].length;
+    }
+    if (last < translatedText.length) {
+      if (appendTextWithInlineMath(box, translatedText.slice(last))) needsMathJax = true;
+    }
+    if (needsMathJax && window.MathJax && typeof window.MathJax.typesetPromise === 'function') {
+      void window.MathJax.typesetPromise([box]).catch(() => {});
+    }
+  }
+
+  async function waitForMathReady() {
+    const waiters = [];
+    if (window.MathJax && window.MathJax.startup && window.MathJax.startup.promise) {
+      waiters.push(window.MathJax.startup.promise.catch(() => {}));
+    }
+    if (waiters.length === 0) return;
+    await Promise.race([
+      Promise.all(waiters),
+      new Promise(resolve => setTimeout(resolve, 1500)),
+    ]);
+  }
+
   async function runTranslation() {
     if (translating || !translationActive) return;
     translating = true;
     try {
-      const targets = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, li, figcaption'))
+      await waitForMathReady();
+      const rawTargets = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, li, figcaption'))
         .filter(el => !el.classList.contains('dsh-tr-block') && !el.dataset.dshTranslated && el.textContent && el.textContent.trim().length > 3);
+      const items = rawTargets
+        .map(el => ({ el, payload: extractTranslatablePayload(el) }))
+        .filter(item => item.payload.hasProse);
       const batchSize = 6;
-      for (let i = 0; i < targets.length; i += batchSize) {
+      for (let i = 0; i < items.length; i += batchSize) {
         if (!translationActive) break;
-        const batch = targets.slice(i, i + batchSize);
-        const parts = batch.map(el => el.textContent.trim());
+        const batch = items.slice(i, i + batchSize);
+        const parts = batch.map(item => item.payload.text);
         const resp = await fetch('${API_ROUTES.translate}', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1240,20 +1581,20 @@ function buildHtmlPreviewHead(
         if (!resp.ok) break;
         const data = await resp.json();
         const translated = data.translatedParts || [];
-        batch.forEach((el, idx) => {
+        batch.forEach((item, idx) => {
           const text = translated[idx];
           if (!text || text === parts[idx]) return;
-          el.dataset.dshTranslated = '1';
+          item.el.dataset.dshTranslated = '1';
           const box = document.createElement('div');
           box.className = 'dsh-tr-block';
-          box.textContent = text;
+          renderTranslatedIntoBlock(box, text, item.payload.placeholders);
           if (data.fallback) {
             const b = document.createElement('span');
             b.className = 'dsh-tr-badge';
             b.textContent = '[fallback]';
             box.appendChild(b);
           }
-          el.insertAdjacentElement('afterend', box);
+          item.el.insertAdjacentElement('afterend', box);
         });
       }
     } catch (e) {

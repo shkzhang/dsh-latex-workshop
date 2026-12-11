@@ -88,9 +88,15 @@
     "react": ">=18.2.0 <19"
   },
   "peerDependenciesMeta": {
-    "@deepseek-ai/cordis": { "optional": true },
-    "@deepseek-ai/schemastery": { "optional": true },
-    "react": { "optional": true }
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -103,12 +109,14 @@
     "@codemirror/search": "^6.5.10",
     "@codemirror/state": "^6.5.2",
     "@codemirror/view": "^6.36.5",
-    "@lezer/highlight": "^1.2.1",
     "@deepseek-ai/cordis": "4.0.4",
     "@deepseek-ai/schemastery": "3.18.4",
+    "@lezer/highlight": "^1.2.1",
+    "@types/katex": "0.16.8",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "@types/ws": "^8.5.14",
+    "katex": "0.16.47",
     "lucide-react": "^0.511.0",
     "react": "^18.2.0",
     "react-dom": "^18.3.1",

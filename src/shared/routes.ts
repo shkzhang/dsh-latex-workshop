@@ -42,6 +42,7 @@ export const API_ROUTES = {
   htmlAsset: `${ROUTE_PREFIX}/html-asset`,
   viewerAssets: `${ROUTE_PREFIX}/viewer`,
   pdfjsAssets: `${ROUTE_PREFIX}/pdfjs`,
+  katexAssets: `${ROUTE_PREFIX}/katex`,
 } as const
 
 export const TEX_FAMILY_EXTENSIONS = [

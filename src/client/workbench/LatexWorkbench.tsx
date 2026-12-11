@@ -50,7 +50,9 @@ import type {
   ProjectFileEntry,
 } from '../../shared/types.js'
 import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/html-sync.js'
+import { protectLatexForTranslation, restoreLatexAfterTranslation } from '../../shared/latex-rich-text.js'
 import { getWorkspaceStore, latexApi, type PaneKey } from '../api.js'
+import { attachHeaderDeadSpaceReclaim } from '../header-reclaim.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
 import { HtmlPreviewPane, type HtmlAnnotateRequest } from '../preview/HtmlPreviewPane.js'
@@ -59,6 +61,7 @@ import type { LatexQuotePayload } from '../quote-bridge.js'
 import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
 import { HistoryDiffModal } from './HistoryDiffModal.js'
 import { InlineSourceDiffView } from './InlineSourceDiffView.js'
+import { LatexTranslationContent } from './LatexTranslationRenderer.js'
 
 export interface AiWorkStatus {
   running: boolean
@@ -186,6 +189,7 @@ export function LatexWorkbench({
     engine?: string
     fallback?: boolean
     text?: string
+    showRaw?: boolean
     error?: string
   } | null>(null)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
@@ -205,6 +209,12 @@ export function LatexWorkbench({
     store ? store.subscribe : noopSubscribe,
     store ? store.getSnapshot : getNullState,
   )
+
+  const hasWorkbenchRoot = Boolean(workspace && state)
+  useEffect(() => {
+    if (surface !== 'tab' || !hasWorkbenchRoot || !rootRef.current) return
+    return attachHeaderDeadSpaceReclaim(rootRef.current)
+  }, [surface, hasWorkbenchRoot])
 
   useEffect(() => {
     if (store && initialFile) {
@@ -469,14 +479,18 @@ export function LatexWorkbench({
     const lineTag = payload.endLine > payload.startLine ? `L${payload.startLine}-L${payload.endLine}` : `L${payload.startLine}`
     const sourceLabel = `${base}:${lineTag}`
     setTranslateCard({ loading: true, sourceLabel })
-    void latexApi.translateParts(workspace, [payload.text])
+    const { protectedText, placeholders } = protectLatexForTranslation(payload.text)
+    void latexApi.translateParts(workspace, [protectedText])
       .then(res => {
+        const rawOut = res.translatedParts[0] ?? ''
+        const restored = restoreLatexAfterTranslation(rawOut, placeholders)
         setTranslateCard({
           loading: false,
           sourceLabel,
           engine: res.engine,
           fallback: res.fallback,
-          text: res.translatedParts[0] ?? '',
+          text: restored,
+          showRaw: false,
         })
       })
       .catch(err => {
@@ -1436,17 +1450,28 @@ export function LatexWorkbench({
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
               {translateCard.text ? (
-                <button
-                  type="button"
-                  className="dsh-lw-btn subtle"
-                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(translateCard.text ?? '').catch(() => {})
-                    store.showToast(isZh ? '已复制译文' : 'Copied translation', 1500)
-                  }}
-                >
-                  {isZh ? '复制' : 'Copy'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn subtle"
+                    style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                    onClick={() => setTranslateCard(prev => (prev ? { ...prev, showRaw: !prev.showRaw } : null))}
+                    title={isZh ? '切换 LaTeX 渲染 / 源码视图' : 'Toggle rendered / raw LaTeX'}
+                  >
+                    {translateCard.showRaw ? (isZh ? '渲染' : 'Render') : (isZh ? '源码' : 'Raw')}
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn subtle"
+                    style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(translateCard.text ?? '').catch(() => {})
+                      store.showToast(isZh ? '已复制译文' : 'Copied translation', 1500)
+                    }}
+                  >
+                    {isZh ? '复制' : 'Copy'}
+                  </button>
+                </>
               ) : null}
               <button
                 type="button"
@@ -1467,8 +1492,14 @@ export function LatexWorkbench({
               </span>
             ) : translateCard.error ? (
               <span style={{ color: 'var(--lw-danger)' }}>{translateCard.error}</span>
+            ) : translateCard.text ? (
+              translateCard.showRaw ? (
+                <div className="dsh-lw-tr-raw">{translateCard.text}</div>
+              ) : (
+                <LatexTranslationContent text={translateCard.text} />
+              )
             ) : (
-              translateCard.text || (isZh ? '（无译文结果）' : '(Empty translation)')
+              isZh ? '（无译文结果）' : '(Empty translation)'
             )}
           </div>
         </div>
