@@ -41,7 +41,15 @@ import {
   Wand2,
   X,
 } from 'lucide-react'
-import type { LatexAnnotation, OutlineNode, PreviewTheme, ProjectFileEntry } from '../../shared/types.js'
+import type {
+  HtmlSyncAnchor,
+  HtmlSyncTarget,
+  LatexAnnotation,
+  OutlineNode,
+  PreviewTheme,
+  ProjectFileEntry,
+} from '../../shared/types.js'
+import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/html-sync.js'
 import { getWorkspaceStore, latexApi, type PaneKey } from '../api.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
@@ -66,6 +74,7 @@ export interface LatexWorkbenchProps {
   lang: PluginLang
   initialFile?: string
   aiStatus?: AiWorkStatus
+  onFocusComposer?: () => void
   onQuoteToComposer?: (quote: LatexQuotePayload) => boolean
   onOpenExternalFile?: (filePath: string, line?: number) => void
   onOpenFullTab?: () => void
@@ -147,6 +156,7 @@ export function LatexWorkbench({
   lang,
   initialFile,
   aiStatus,
+  onFocusComposer,
   onQuoteToComposer,
   onOpenExternalFile,
   onOpenFullTab,
@@ -180,10 +190,15 @@ export function LatexWorkbench({
   } | null>(null)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
+  const [htmlSyncTarget, setHtmlSyncTarget] = useState<(HtmlSyncTarget & { seq: number }) | null>(null)
+  const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null)
+  const [focusedNoteSeq, setFocusedNoteSeq] = useState(0)
   const [resizingIdx, setResizingIdx] = useState<number | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const panesRef = useRef<HTMLDivElement | null>(null)
   const buildMenuRef = useRef<HTMLDivElement | null>(null)
+  const noteCardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const htmlSyncSeqRef = useRef(0)
 
   const store = workspace ? getWorkspaceStore(workspace) : null
   const state = useSyncExternalStore(
@@ -213,13 +228,91 @@ export function LatexWorkbench({
     [state?.snapshot?.files],
   )
 
+  const syncHtmlFromSource = useCallback(async (file: string, line: number) => {
+    if (!store || !workspace) return
+    const cur = store.getSnapshot()
+    if (!cur.visiblePanes.html) return
+    let content = cur.buffers[file]?.content
+    if (content === undefined) {
+      try {
+        const res = await latexApi.readFile(workspace, file)
+        content = res.content
+      } catch {
+        content = ''
+      }
+    }
+    const target = extractSourceSyncTarget(content, line, file, cur.snapshot?.outline ?? [])
+    setHtmlSyncTarget({ ...target, seq: ++htmlSyncSeqRef.current })
+  }, [store, workspace])
+
+  const handleLatexSync = useCallback((file: string, line: number, column: number) => {
+    if (!store) return
+    const cur = store.getSnapshot()
+    if (cur.visiblePanes.html) {
+      void syncHtmlFromSource(file, line)
+    }
+    if (cur.visiblePanes.pdf) {
+      void store.synctexForward(file, line, column)
+    }
+  }, [store, syncHtmlFromSource])
+
   const handleReverseSync = useCallback((file: string, line: number, column: number) => {
     if (!store) return
-    void store.openFile(file, line, column)
-    if (surface === 'sidebar' && onOpenExternalFile && state?.config['dsh.sidebar.openMode'] === 'native-tabs') {
+    const cur = store.getSnapshot()
+    if (cur.visiblePanes.latex || (surface === 'sidebar' && cur.config['dsh.sidebar.openMode'] === 'native-tabs')) {
+      void store.openFile(file, line, column)
+    }
+    if (surface === 'sidebar' && onOpenExternalFile && cur.config['dsh.sidebar.openMode'] === 'native-tabs') {
       onOpenExternalFile(file, line)
     }
-  }, [store, surface, onOpenExternalFile, state?.config])
+    if (cur.visiblePanes.html) {
+      void syncHtmlFromSource(file, line)
+    }
+  }, [store, surface, onOpenExternalFile, syncHtmlFromSource])
+
+  const handleHtmlSync = useCallback(async (anchor: HtmlSyncAnchor) => {
+    if (!store || !workspace) return
+    const cur = store.getSnapshot()
+    const bufferOverrides: Record<string, string> = {}
+    for (const [fp, buf] of Object.entries(cur.buffers)) {
+      if (buf && typeof buf.content === 'string') {
+        bufferOverrides[fp] = buf.content
+      }
+    }
+
+    let resolved: { file: string; line: number; column: number } | null = null
+    try {
+      const res = await latexApi.syncHtmlToSource(workspace, anchor, bufferOverrides)
+      resolved = { file: res.file, line: res.line, column: res.column ?? 0 }
+    } catch {
+      // Fallback to client-side loaded buffers + outline matching
+      const localFiles = Object.entries(bufferOverrides).map(([file, content]) => ({ file, content }))
+      const localHit = locateHtmlAnchorInFiles(anchor, localFiles, cur.snapshot?.outline ?? [])
+      if (localHit) {
+        resolved = { file: localHit.file, line: localHit.line, column: localHit.column }
+      }
+    }
+
+    if (!resolved) return
+    if (cur.visiblePanes.latex) {
+      void store.openFile(resolved.file, resolved.line, resolved.column)
+    }
+    if (surface === 'sidebar' && onOpenExternalFile && cur.config['dsh.sidebar.openMode'] === 'native-tabs') {
+      onOpenExternalFile(resolved.file, resolved.line)
+    }
+    if (cur.visiblePanes.pdf) {
+      void store.synctexForward(resolved.file, resolved.line, resolved.column)
+    }
+  }, [store, workspace, surface, onOpenExternalFile])
+
+  useEffect(() => {
+    if (!focusedNoteId || !railOpen || railTab !== 'notes') return
+    const raf = requestAnimationFrame(() => {
+      const card = noteCardRefs.current.get(focusedNoteId)
+      card?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [focusedNoteId, focusedNoteSeq, railOpen, railTab, noteFilter])
 
   const handleQuote = useCallback((quote: LatexQuotePayload) => {
     if (!store) return
@@ -473,8 +566,29 @@ export function LatexWorkbench({
   const openAnnotationsCount = state.annotations.filter(a => a.status === 'open').length
   const filteredAnnotations = state.annotations.filter(a => noteFilter === 'all' ? true : a.status === noteFilter)
   const activeFileAnnotations = activeFile ? state.annotations.filter(a => a.file === activeFile) : []
+  const pdfHtmlSyncKeybinding = state.config['view.pdf.synctex.keybinding'] ?? 'ctrl-click'
+  const editorSyncPref = state.config['dsh.editor.synctex.keybinding'] ?? 'follow'
+  const editorSyncKeybinding: 'ctrl-click' | 'double-click' =
+    editorSyncPref === 'follow' ? pdfHtmlSyncKeybinding : editorSyncPref
+
+  const handleFocusAnnotationFromEditor = (ids: string[]): void => {
+    if (!railOpen || railTab !== 'notes' || ids.length === 0) return
+    const visibleHit = ids.find(id => filteredAnnotations.some(a => a.id === id))
+    const targetId = visibleHit ?? ids[0]!
+    if (!visibleHit && noteFilter === 'resolved') {
+      setNoteFilter('open')
+    }
+    setFocusedNoteId(targetId)
+    setFocusedNoteSeq(s => s + 1)
+  }
 
   const jumpToAnnotation = (ann: LatexAnnotation): void => {
+    setFocusedNoteId(ann.id)
+    setFocusedNoteSeq(s => s + 1)
+    if (ann.status !== 'open') {
+      void store.openFile(ann.file, ann.line, 0)
+      return
+    }
     store.triggerAttentionHighlight({
       id: `note-${ann.id}`,
       workspace,
@@ -526,6 +640,7 @@ export function LatexWorkbench({
             content={activeBuf.content}
             fontSize={state.config['dsh.editor.fontSize']}
             wordWrap={state.config['dsh.editor.wordWrap']}
+            syncKeybinding={editorSyncKeybinding}
             diagnostics={activeDiags}
             completions={state.completions}
             jumpTo={state.jumpTarget?.file === activeFile ? state.jumpTarget : null}
@@ -533,9 +648,10 @@ export function LatexWorkbench({
             attentionHighlight={state.attentionHighlight?.file === activeFile ? state.attentionHighlight : null}
             annotations={activeFileAnnotations}
             onDismissAttention={() => store.dismissAttentionHighlight()}
+            onFocusAnnotation={handleFocusAnnotationFromEditor}
             onChange={next => store.updateBufferContent(activeFile, next)}
             onSave={() => { void store.saveFile(activeFile, true) }}
-            onSyncForward={(line, col) => { void store.synctexForward(activeFile, line, col) }}
+            onSyncForward={(line, col) => handleLatexSync(activeFile, line, col)}
             onQuoteSelection={payload => handleQuote(buildEditorQuotePayload(payload))}
             onAddAnnotation={openNoteFromEditor}
             onTranslateSelection={handleTranslateEditorSelection}
@@ -727,7 +843,7 @@ export function LatexWorkbench({
                     onClick={() => {
                       setBuildMenuOpen(false)
                       const line = state.jumpTarget?.file === activeFile ? state.jumpTarget.line : 1
-                      void store.synctexForward(activeFile, line, 0)
+                      handleLatexSync(activeFile, line, 0)
                     }}
                   >
                     <Crosshair size={12} /> <span>{tText(lang, 'synctex')}</span>
@@ -972,7 +1088,14 @@ export function LatexWorkbench({
                       const base = ann.file.split('/').pop() ?? ann.file
                       const lineTag = ann.endLine > ann.line ? `L${ann.line}-L${ann.endLine}` : `L${ann.line}`
                       return (
-                        <div key={ann.id} className={`dsh-lw-note-card ${ann.status === 'resolved' ? 'resolved' : ''}`}>
+                        <div
+                          key={ann.id}
+                          ref={el => {
+                            if (el) noteCardRefs.current.set(ann.id, el)
+                            else noteCardRefs.current.delete(ann.id)
+                          }}
+                          className={`dsh-lw-note-card ${ann.status === 'resolved' ? 'resolved' : ''} ${focusedNoteId === ann.id ? 'focused' : ''}`}
+                        >
                           <div className="dsh-lw-note-card-head">
                             <span className={`dsh-lw-note-author ${ann.author}`}>
                               {ann.author === 'ai' ? <Bot size={10} /> : <User size={10} />}
@@ -1016,7 +1139,12 @@ export function LatexWorkbench({
                               className="dsh-lw-btn icon-only"
                               style={{ width: 22, height: 22 }}
                               title={ann.status === 'open' ? (isZh ? '标记已完成' : 'Resolve') : (isZh ? '重新打开' : 'Reopen')}
-                              onClick={() => { void store.resolveAnnotation(ann.id, ann.status === 'open' ? 'resolved' : 'open') }}
+                              onClick={() => {
+                                if (ann.status === 'open' && focusedNoteId === ann.id) {
+                                  setFocusedNoteId(null)
+                                }
+                                void store.resolveAnnotation(ann.id, ann.status === 'open' ? 'resolved' : 'open')
+                              }}
                             >
                               {ann.status === 'open' ? <CheckCircle2 size={12} /> : <RotateCcw size={12} />}
                             </button>
@@ -1147,11 +1275,14 @@ export function LatexWorkbench({
                         htmlRev={state.htmlRev}
                         theme={state.previewTheme}
                         translationEnabled={state.translationEnabled}
+                        synctexKeybinding={pdfHtmlSyncKeybinding}
                         outline={snap?.outline ?? []}
                         scrollHeading={scrollHeading}
+                        syncToHtml={htmlSyncTarget}
                         lang={lang}
                         onBuildHtml={() => { void triggerBuild('html') }}
                         onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
+                        onHtmlSync={anchor => { void handleHtmlSync(anchor) }}
                         onQuote={handleQuote}
                         onAnnotate={openNoteFromHtml}
                       />
@@ -1164,7 +1295,7 @@ export function LatexWorkbench({
                         pdfRev={state.pdfRev}
                         theme={state.previewTheme}
                         translationEnabled={state.translationEnabled}
-                        synctexKeybinding={state.config['view.pdf.synctex.keybinding']}
+                        synctexKeybinding={pdfHtmlSyncKeybinding}
                         syncForward={state.syncForward}
                         lang={lang}
                         onBuildPdf={() => { void triggerBuild('pdf') }}
@@ -1348,7 +1479,11 @@ export function LatexWorkbench({
         <button
           type="button"
           className={`dsh-lw-ai-orb ${aiStatus?.running ? 'running' : ''} ${state.composerVisible ? 'open' : ''}`}
-          onClick={() => store.toggleComposerVisible()}
+          onClick={() => {
+            const nextOpen = !state.composerVisible
+            store.setComposerVisible(nextOpen)
+            if (nextOpen) onFocusComposer?.()
+          }}
           title={aiStatus?.running
             ? (isZh ? `AI 正在工作中 (${formatElapsed(aiStatus.elapsedSec)}) — 点击展开/收起对话输入框` : `AI working (${formatElapsed(aiStatus.elapsedSec)})`)
             : (isZh ? (state.composerVisible ? '收起对话输入框' : '展开 DSH 对话输入框') : 'Toggle DSH Chat Composer')}

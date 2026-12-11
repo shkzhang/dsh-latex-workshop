@@ -17,6 +17,7 @@ import {
   parseDshFileAddress,
 } from '../shared/routes.js'
 import { getWorkspaceStore } from './api.js'
+import { attachComposerAutoHide, focusActiveComposerElement } from './composer-auto-hide.js'
 import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
 import {
   insertLatexQuoteIntoComposer,
@@ -254,12 +255,50 @@ function ConversationLatexTab(props: {
     ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
     : undefined
   const aiStatus = useSessionAiStatus(props.sessions, props.sessionId)
+
+  useEffect(() => {
+    if (!cwd || !props.sessionId) return
+    const store = getWorkspaceStore(cwd)
+    const sessionFace = props.sessions?.binding?.(props.sessionId)?.session
+    let inputState: ComposerInputLike['state'] | undefined
+    try {
+      if (props.sessions?.scope && props.conversation?.input?.for) {
+        inputState = props.conversation.input.for(props.sessions.scope(props.sessionId))?.state
+      }
+    } catch {
+      inputState = undefined
+    }
+    return attachComposerAutoHide({
+      sessionFace,
+      inputState,
+      isComposerVisible: () => store.getSnapshot().composerVisible,
+      isEnabled: () => store.getSnapshot().config['dsh.composer.autoHideOnSend'] !== false,
+      onHide: () => store.setComposerVisible(false),
+    })
+  }, [cwd, props.sessionId, props.sessions, props.conversation])
+
+  const handleFocusComposer = (): void => {
+    let focusApi: (() => void) | undefined
+    try {
+      if (props.sessionId && props.sessions?.scope && props.conversation?.input?.for) {
+        const facade = props.conversation.input.for(props.sessions.scope(props.sessionId))
+        if (typeof facade?.focus === 'function') {
+          focusApi = () => facade.focus?.()
+        }
+      }
+    } catch {
+      // Fall back to DOM focus inside focusActiveComposerElement.
+    }
+    focusActiveComposerElement(focusApi)
+  }
+
   return (
     <LatexWorkbench
       workspace={cwd}
       surface="tab"
       lang={lang}
       aiStatus={aiStatus}
+      onFocusComposer={handleFocusComposer}
       onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
     />
   )

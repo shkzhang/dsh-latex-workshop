@@ -8,7 +8,7 @@
  * - Open Review Annotation line markers
  */
 import { useEffect, useRef, useState } from 'react'
-import { Languages, MessageSquarePlus, MessageSquareQuote, Sparkles } from 'lucide-react'
+import { Bot, Languages, MessageSquarePlus, MessageSquareQuote, Sparkles, User } from 'lucide-react'
 import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
 import {
   Decoration,
@@ -41,6 +41,7 @@ export interface LatexCodeEditorProps {
   content: string
   fontSize?: number
   wordWrap?: boolean
+  syncKeybinding?: 'ctrl-click' | 'double-click'
   diagnostics: LatexDiagnostic[]
   completions: {
     commands: CompletionEntry[]
@@ -55,6 +56,7 @@ export interface LatexCodeEditorProps {
   attentionHighlight?: EditorAttentionTarget | null
   annotations?: LatexAnnotation[]
   onDismissAttention?: () => void
+  onFocusAnnotation?: (annotationIds: string[]) => void
   onChange: (next: string) => void
   onSave: () => void
   onSyncForward?: (line: number, column: number) => void
@@ -185,6 +187,7 @@ export function LatexCodeEditor({
   content,
   fontSize = 13,
   wordWrap = true,
+  syncKeybinding = 'ctrl-click',
   diagnostics,
   completions,
   jumpTo,
@@ -192,6 +195,7 @@ export function LatexCodeEditor({
   attentionHighlight,
   annotations,
   onDismissAttention,
+  onFocusAnnotation,
   onChange,
   onSave,
   onSyncForward,
@@ -208,15 +212,25 @@ export function LatexCodeEditor({
   const onAnnotateRef = useRef(onAddAnnotation)
   const onTranslateRef = useRef(onTranslateSelection)
   const onDismissAttentionRef = useRef(onDismissAttention)
+  const onFocusAnnotationRef = useRef(onFocusAnnotation)
+  const syncKeybindingRef = useRef(syncKeybinding)
+  const annotationsRef = useRef(annotations)
   const attentionRef = useRef(attentionHighlight)
   const flashingRef = useRef(false)
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const suppressSelectionPopupUntilRef = useRef(0)
   const diagnosticsRef = useRef(diagnostics)
   const completionsRef = useRef(completions)
   const wrapCompartment = useRef(new Compartment())
   const themeCompartment = useRef(new Compartment())
   const applyingExternal = useRef(false)
   const [flashingBanner, setFlashingBanner] = useState(false)
+  const [noteHover, setNoteHover] = useState<{
+    top: number
+    left: number
+    line: number
+    notes: LatexAnnotation[]
+  } | null>(null)
   const [selectionPopup, setSelectionPopup] = useState<{
     top: number
     left: number
@@ -232,6 +246,9 @@ export function LatexCodeEditor({
   onAnnotateRef.current = onAddAnnotation
   onTranslateRef.current = onTranslateSelection
   onDismissAttentionRef.current = onDismissAttention
+  onFocusAnnotationRef.current = onFocusAnnotation
+  syncKeybindingRef.current = syncKeybinding
+  annotationsRef.current = annotations
   attentionRef.current = attentionHighlight
   diagnosticsRef.current = diagnostics
   completionsRef.current = completions
@@ -396,26 +413,101 @@ export function LatexCodeEditor({
         ]),
         EditorView.domEventHandlers({
           click: (event, view) => {
-            // Clicking inside an active AI attention highlight triggers 3-pulse flash & auto-dismiss!
-            const target = attentionRef.current
-            if (target && !flashingRef.current) {
-              const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
-              if (pos !== null) {
-                const clickedLine = view.state.doc.lineAt(pos).number
-                if (clickedLine >= target.line && clickedLine <= target.endLine) {
-                  triggerAttentionFlashAndDismiss()
-                }
-              }
-            }
-
-            if ((event.metaKey || event.ctrlKey) && onSyncRef.current) {
+            const resolveClickedLine = (): { lineNum: number; col: number } | null => {
               const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
               if (pos !== null) {
                 const line = view.state.doc.lineAt(pos)
-                onSyncRef.current(line.number, pos - line.from)
+                return { lineNum: line.number, col: pos - line.from }
+              }
+              try {
+                const block = view.lineBlockAtHeight(event.clientY - view.documentTop)
+                const line = view.state.doc.lineAt(block.from)
+                return { lineNum: line.number, col: 0 }
+              } catch {
+                return null
+              }
+            }
+
+            const loc = resolveClickedLine()
+            if (loc) {
+              // Clicking inside an active AI attention highlight triggers 3-pulse flash & auto-dismiss!
+              const target = attentionRef.current
+              if (target && !flashingRef.current && loc.lineNum >= target.line && loc.lineNum <= target.endLine) {
+                triggerAttentionFlashAndDismiss()
+              }
+
+              // Clicking an open annotated line notifies parent so the Notes sidebar auto-scrolls & focuses it
+              const openAtLine = (annotationsRef.current ?? []).filter(
+                a => a.status === 'open' && loc.lineNum >= a.line && loc.lineNum <= a.endLine,
+              )
+              if (openAtLine.length > 0 && onFocusAnnotationRef.current) {
+                onFocusAnnotationRef.current(openAtLine.map(a => a.id))
+              }
+
+              if (syncKeybindingRef.current === 'ctrl-click' && (event.metaKey || event.ctrlKey) && onSyncRef.current) {
+                onSyncRef.current(loc.lineNum, loc.col)
                 return true
               }
             }
+            return false
+          },
+          dblclick: (event, view) => {
+            if (syncKeybindingRef.current !== 'double-click' || !onSyncRef.current) return false
+            const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
+            if (pos === null) return false
+            const line = view.state.doc.lineAt(pos)
+            suppressSelectionPopupUntilRef.current = Date.now() + 280
+            setSelectionPopup(null)
+            onSyncRef.current(line.number, pos - line.from)
+            return false
+          },
+          mousemove: (event, view) => {
+            const openNotes = (annotationsRef.current ?? []).filter(a => a.status === 'open')
+            if (openNotes.length === 0) {
+              setNoteHover(prev => (prev ? null : prev))
+              return false
+            }
+            const contentRect = view.contentDOM.getBoundingClientRect()
+            const inLeftNoteBar = event.clientX >= contentRect.left - 40 && event.clientX <= contentRect.left + 18
+            if (!inLeftNoteBar) {
+              setNoteHover(prev => (prev ? null : prev))
+              return false
+            }
+            try {
+              const block = view.lineBlockAtHeight(event.clientY - view.documentTop)
+              const lineNum = view.state.doc.lineAt(block.from).number
+              const matched = openNotes.filter(a => lineNum >= a.line && lineNum <= a.endLine)
+              if (matched.length === 0) {
+                setNoteHover(prev => (prev ? null : prev))
+                return false
+              }
+              const wrapRect = container.getBoundingClientRect()
+              const rawTop = event.clientY - wrapRect.top + 14
+              const top = Math.max(8, Math.min(Math.max(8, wrapRect.height - 96), rawTop))
+              const left = Math.max(8, Math.min(Math.max(8, wrapRect.width - 336), contentRect.left - wrapRect.left + 6))
+              setNoteHover(prev => {
+                if (
+                  prev &&
+                  prev.line === lineNum &&
+                  prev.notes.length === matched.length &&
+                  Math.abs(prev.top - top) < 4 &&
+                  Math.abs(prev.left - left) < 4
+                ) {
+                  return prev
+                }
+                return { top, left, line: lineNum, notes: matched }
+              })
+            } catch {
+              setNoteHover(prev => (prev ? null : prev))
+            }
+            return false
+          },
+          mouseleave: () => {
+            setNoteHover(null)
+            return false
+          },
+          scroll: () => {
+            setNoteHover(null)
             return false
           },
         }),
@@ -424,6 +516,10 @@ export function LatexCodeEditor({
             onChangeRef.current(update.state.doc.toString())
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
+            if (Date.now() < suppressSelectionPopupUntilRef.current) {
+              setSelectionPopup(null)
+              return
+            }
             const sel = update.state.selection.main
             if (sel.empty || (!onQuoteRef.current && !onAnnotateRef.current && !onTranslateRef.current)) {
               setSelectionPopup(null)
@@ -548,10 +644,45 @@ export function LatexCodeEditor({
         openNotes.map(a => ({ startLine: a.line, endLine: a.endLine, author: a.author })),
       ),
     })
+    setNoteHover(prev => {
+      if (!prev) return null
+      const stillOpen = openNotes.filter(a => prev.line >= a.line && prev.line <= a.endLine)
+      return stillOpen.length > 0 ? { ...prev, notes: stillOpen } : null
+    })
   }, [annotations, filePath, content])
 
   return (
-    <div ref={hostRef} className="dsh-lw-editor-wrap" style={{ position: 'relative' }}>
+    <div
+      ref={hostRef}
+      className="dsh-lw-editor-wrap"
+      style={{ position: 'relative' }}
+      onMouseLeave={() => setNoteHover(null)}
+    >
+      {noteHover ? (
+        <div
+          className="dsh-lw-note-hover-card"
+          style={{ top: noteHover.top, left: noteHover.left }}
+          role="tooltip"
+        >
+          {noteHover.notes.map(ann => (
+            <div key={ann.id} className="dsh-lw-note-hover-item">
+              <div className="dsh-lw-note-hover-head">
+                <span className={`dsh-lw-note-author ${ann.author}`}>
+                  {ann.author === 'ai' ? <Bot size={10} /> : <User size={10} />}
+                  <span>{ann.author === 'ai' ? 'AI' : '我'}</span>
+                </span>
+                <span className="dsh-lw-note-hover-loc">
+                  L{ann.line}{ann.endLine > ann.line ? `-L${ann.endLine}` : ''}
+                </span>
+              </div>
+              {ann.anchorText ? (
+                <div className="dsh-lw-note-hover-anchor">“{ann.anchorText.slice(0, 120)}”</div>
+              ) : null}
+              <div className="dsh-lw-note-hover-body">{ann.content}</div>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {attentionHighlight ? (
         <button
           type="button"

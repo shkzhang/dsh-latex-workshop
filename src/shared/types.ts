@@ -134,6 +134,8 @@ export interface LatexWorkshopConfig {
   'dsh.editor.fontSize': number
   'dsh.editor.wordWrap': boolean
   'dsh.editor.autoSaveOnBuild': boolean
+  'dsh.editor.synctex.keybinding': 'follow' | 'ctrl-click' | 'double-click'
+  'dsh.composer.autoHideOnSend': boolean
   'dsh.agentTools.enabled': boolean
 
   /** Preserved raw extra latex-workshop.* keys (for full 213-key fidelity) */
@@ -375,6 +377,33 @@ export interface NavigateHighlightPayload {
   view?: 'latex' | 'pdf' | 'html'
   message?: string
   openTab?: boolean
+}
+
+export interface HtmlSyncTarget {
+  file: string
+  line: number
+  heading?: string
+  isHeading?: boolean
+  label?: string
+  lineText?: string
+  paragraphText?: string
+  lineRatio?: number
+}
+
+export interface HtmlSyncAnchor {
+  tagName?: string
+  elementId?: string
+  heading?: string
+  clickedSentence?: string
+  blockText?: string
+  docRatio?: number
+}
+
+export interface HtmlSyncSourceResult {
+  file: string
+  line: number
+  column: number
+  matchedBy: 'label' | 'heading' | 'text' | 'ratio'
 }
 
 export type WsServerEvent =

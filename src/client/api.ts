@@ -11,6 +11,8 @@ import type {
   AnnotationStatus,
   CheckCitesResult,
   CompletionEntry,
+  HtmlSyncAnchor,
+  HtmlSyncSourceResult,
   LatexAnnotation,
   LatexDiagnostic,
   LatexHistoryDiff,
@@ -235,6 +237,16 @@ export const latexApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, page, x, y, pdfFile }),
+    }),
+  syncHtmlToSource: (
+    workspace: string,
+    anchor: HtmlSyncAnchor,
+    bufferOverrides?: Record<string, string>,
+  ) =>
+    fetchJson<HtmlSyncSourceResult>(API_ROUTES.syncHtmlToSource, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, anchor, bufferOverrides }),
     }),
   getCompletions: (workspace: string) => {
     const qs = new URLSearchParams({ workspace })
@@ -818,7 +830,14 @@ class WorkspaceClientStore {
   async resolveAnnotation(id: string, status: AnnotationStatus = 'resolved'): Promise<void> {
     try {
       const res = await latexApi.resolveAnnotation(this.state.workspace, id, status)
-      this.setState(s => ({ ...s, annotations: res.annotations }))
+      this.setState(s => ({
+        ...s,
+        annotations: res.annotations,
+        attentionHighlight:
+          status === 'resolved' && s.attentionHighlight?.id === `note-${id}`
+            ? null
+            : s.attentionHighlight,
+      }))
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 3500)
     }
@@ -827,7 +846,12 @@ class WorkspaceClientStore {
   async deleteAnnotation(id: string): Promise<void> {
     try {
       const res = await latexApi.deleteAnnotation(this.state.workspace, id)
-      this.setState(s => ({ ...s, annotations: res.annotations }))
+      this.setState(s => ({
+        ...s,
+        annotations: res.annotations,
+        attentionHighlight:
+          s.attentionHighlight?.id === `note-${id}` ? null : s.attentionHighlight,
+      }))
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 3500)
     }
@@ -991,7 +1015,18 @@ class WorkspaceClientStore {
       return
     }
     if (msg.type === 'annotations-updated') {
-      this.setState(s => ({ ...s, annotations: msg.annotations }))
+      this.setState(s => {
+        const curHl = s.attentionHighlight
+        let nextHl = curHl
+        if (curHl && curHl.id.startsWith('note-')) {
+          const noteId = curHl.id.slice('note-'.length)
+          const match = msg.annotations.find(a => a.id === noteId)
+          if (!match || match.status !== 'open') {
+            nextHl = null
+          }
+        }
+        return { ...s, annotations: msg.annotations, attentionHighlight: nextHl }
+      })
       return
     }
     if (msg.type === 'navigate-highlight') {

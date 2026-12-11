@@ -266,7 +266,31 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     expect(bridge).toContain('window.viewerTrim')
     expect(bridge).toContain('ResizeObserver')
     expect(bridge).toContain('dsh-lw-pdf-fit')
+    expect(bridge).toContain('dsh-lw-pdf-view-state-changed')
+    expect(bridge).toContain('dsh-lw-synctex-keybinding')
     expect(bridge).toContain('dsh-lw-annotate')
     expect(bridge).toContain("trBtn.textContent = '翻译'")
+
+    // Verify HTML -> LaTeX source reverse sync endpoint (including unsaved buffer overrides)
+    const syncRes = await fetch(`${baseUrl}/dsh-latex-workshop/api/sync/html-to-source`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: tmpWs,
+        anchor: {
+          tagName: 'P',
+          clickedSentence: 'Unsaved freshly edited verification sentence.',
+          blockText: 'Unsaved freshly edited verification sentence.',
+        },
+        bufferOverrides: {
+          [mainTex]: '\\documentclass{article}\n\\begin{document}\nUnsaved freshly edited verification sentence.\n\\end{document}\n',
+        },
+      }),
+    })
+    expect(syncRes.status).toBe(200)
+    const syncData = (await syncRes.json()) as { file: string; line: number; matchedBy: string }
+    expect(syncData.file).toBe(mainTex)
+    expect(syncData.line).toBe(3)
+    expect(syncData.matchedBy).toBe('text')
   })
 })

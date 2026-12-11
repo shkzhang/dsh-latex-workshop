@@ -260,6 +260,8 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'dsh.editor.fontSize': 13,
   'dsh.editor.wordWrap': true,
   'dsh.editor.autoSaveOnBuild': true,
+  'dsh.editor.synctex.keybinding': 'follow',
+  'dsh.composer.autoHideOnSend': true,
   'dsh.agentTools.enabled': true,
 
   extra: {},

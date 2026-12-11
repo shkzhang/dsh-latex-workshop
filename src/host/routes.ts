@@ -9,10 +9,12 @@ import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { API_ROUTES, ROUTE_PREFIX, WS_PATH } from '../shared/routes.js'
 import { exportVsCodeSettings, mergeLatexConfig, redactConfigForClient } from '../shared/config-schema.js'
+import { locateHtmlAnchorInFiles } from '../shared/html-sync.js'
 import type {
   AnnotationAuthor,
   AnnotationCategory,
   AnnotationStatus,
+  HtmlSyncAnchor,
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
   TranslationEngineName,
@@ -184,12 +186,18 @@ async function handleHttp(
       : (rootFile ? getHtmlPath(rootFile, cfg, workspace) : '')
     const theme = url.searchParams.get('theme') ?? cfg['html.theme'] ?? 'normal'
     const translate = url.searchParams.get('translate') === '1' || cfg['html.translation.enabled']
+    const synctexKeybinding = (url.searchParams.get('synctex') === 'double-click'
+      ? 'double-click'
+      : url.searchParams.get('synctex') === 'ctrl-click'
+        ? 'ctrl-click'
+        : cfg['view.pdf.synctex.keybinding']) ?? 'ctrl-click'
     deps.previewServer.serveHtmlPreview(res, {
       htmlPath,
       workspace,
       rootDir: rootFile ? path.dirname(rootFile) : workspace,
       theme,
       translationEnabled: translate,
+      synctexKeybinding,
     })
     return
   }
@@ -356,6 +364,38 @@ async function handleHttp(
     const result = synctexBackward(pdfFile, body.page, body.x, body.y, cfg['synctex.path'])
     if (!result) return sendJson(res, 404, { error: 'SyncTeX backward lookup returned no result' })
     broadcast({ type: 'synctex-backward', workspace: proj.workspace, target: result })
+    return sendJson(res, 200, result)
+  }
+
+  // HTML -> LaTeX source reverse synchronization (supports multi-file projects & unsaved buffer overrides)
+  if (pathname === API_ROUTES.syncHtmlToSource && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      anchor: HtmlSyncAnchor
+      bufferOverrides?: Record<string, string>
+    }>(req)
+    if (!body.workspace || !body.anchor) {
+      return sendJson(res, 400, { error: 'workspace and anchor are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const snap = proj.getSnapshot()
+    const overrides = body.bufferOverrides ?? {}
+    const texCandidates = snap.files
+      .filter(f => /\.(?:tex|ltx|rtex)$/i.test(f.path))
+      .sort((a, b) => (a.isCurrentRoot ? -1 : b.isCurrentRoot ? 1 : a.relativePath.localeCompare(b.relativePath)))
+    const loadedFiles: Array<{ file: string; content: string }> = []
+    for (const f of texCandidates) {
+      try {
+        const content = typeof overrides[f.path] === 'string'
+          ? overrides[f.path]!
+          : fs.readFileSync(f.path, 'utf-8')
+        loadedFiles.push({ file: f.path, content })
+      } catch {
+        // Ignore unreadable file entries.
+      }
+    }
+    const result = locateHtmlAnchorInFiles(body.anchor, loadedFiles, snap.outline)
+    if (!result) return sendJson(res, 404, { error: 'HTML source location lookup returned no result' })
     return sendJson(res, 200, result)
   }
 

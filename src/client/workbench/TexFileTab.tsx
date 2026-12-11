@@ -165,6 +165,12 @@ export function TexFileTab({
           content={buf.content}
           fontSize={state.config['dsh.editor.fontSize']}
           wordWrap={state.config['dsh.editor.wordWrap']}
+          syncKeybinding={
+            (state.config['dsh.editor.synctex.keybinding'] ?? 'follow') === 'follow'
+              ? (state.config['view.pdf.synctex.keybinding'] ?? 'ctrl-click')
+              : (state.config['dsh.editor.synctex.keybinding'] as 'ctrl-click' | 'double-click')
+          }
+          annotations={state.annotations.filter(a => a.file === filePath)}
           diagnostics={fileDiags}
           completions={state.completions}
           jumpTo={state.jumpTarget?.file === filePath ? state.jumpTarget : null}

@@ -210,8 +210,11 @@ export interface ComposerInputLike {
     getSnapshot(): {
       draft?: string
       draftRev?: number
+      phase?: string
       occurrences?: ReadonlyArray<{ length?: number }>
+      queue?: ReadonlyArray<{ id?: string; text?: string }>
     }
+    subscribe?(listener: () => void): () => void
   }
 }
 

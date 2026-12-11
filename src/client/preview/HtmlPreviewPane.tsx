@@ -2,12 +2,13 @@
  * HTML5 live preview pane (Pandoc / make4ht output):
  * - Auto-refreshes when htmlRev bumps
  * - Supports Light / Dark / Sepia theme & live dual-language HTML translation
- * - Clicks on section headings jump back to the matching Outline/TeX file line
+ * - Full 3-way bidirectional sync (LaTeX/PDF -> HTML highlight scroll, HTML gesture -> LaTeX + PDF)
+ * - Live configurable SyncTeX gesture (`ctrl-click` / `double-click`)
  * - Text selection supports Quote-to-Composer (DSH native chip) & Add-Annotation
  */
 import { useEffect, useRef } from 'react'
 import { API_ROUTES } from '../../shared/routes.js'
-import type { OutlineNode, PreviewTheme } from '../../shared/types.js'
+import type { HtmlSyncAnchor, HtmlSyncTarget, OutlineNode, PreviewTheme } from '../../shared/types.js'
 import { tText, type PluginLang } from '../i18n.js'
 import type { LatexQuotePayload } from '../quote-bridge.js'
 
@@ -25,11 +26,14 @@ export interface HtmlPreviewPaneProps {
   htmlRev: number
   theme: PreviewTheme
   translationEnabled: boolean
+  synctexKeybinding: 'ctrl-click' | 'double-click'
   outline: OutlineNode[]
   scrollHeading?: { title: string; seq: number } | null
+  syncToHtml?: (HtmlSyncTarget & { seq: number }) | null
   lang: PluginLang
   onBuildHtml: () => void
   onJumpToSource: (file: string, line: number) => void
+  onHtmlSync?: (anchor: HtmlSyncAnchor) => void
   onQuote?: (quote: LatexQuotePayload) => void
   onAnnotate?: (req: HtmlAnnotateRequest) => void
 }
@@ -41,18 +45,21 @@ export function HtmlPreviewPane({
   htmlRev,
   theme,
   translationEnabled,
+  synctexKeybinding,
   outline,
   scrollHeading,
+  syncToHtml,
   lang,
   onBuildHtml,
   onJumpToSource,
+  onHtmlSync,
   onQuote,
   onAnnotate,
 }: HtmlPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
 
   const src = htmlPath && htmlExists
-    ? `${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(htmlPath)}&theme=${encodeURIComponent(theme)}&translate=${translationEnabled ? '1' : '0'}&v=${htmlRev}`
+    ? `${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(htmlPath)}&theme=${encodeURIComponent(theme)}&translate=${translationEnabled ? '1' : '0'}&synctex=${encodeURIComponent(synctexKeybinding)}&v=${htmlRev}`
     : ''
 
   useEffect(() => {
@@ -67,6 +74,13 @@ export function HtmlPreviewPane({
   }, [translationEnabled])
 
   useEffect(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: 'dsh-lw-synctex-keybinding', keybinding: synctexKeybinding },
+      '*',
+    )
+  }, [synctexKeybinding])
+
+  useEffect(() => {
     if (!scrollHeading?.title) return
     iframeRef.current?.contentWindow?.postMessage(
       { type: 'dsh-lw-scroll-heading', title: scrollHeading.title },
@@ -75,12 +89,39 @@ export function HtmlPreviewPane({
   }, [scrollHeading?.seq])
 
   useEffect(() => {
+    if (!syncToHtml) return
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: 'dsh-lw-sync-to-html', target: syncToHtml },
+      '*',
+    )
+  }, [syncToHtml?.seq])
+
+  useEffect(() => {
     const onMessage = (ev: MessageEvent): void => {
       if (ev.source !== iframeRef.current?.contentWindow) return
-      const msg = ev.data as { type?: string; title?: string; text?: string; heading?: string } | null
+      const msg = ev.data as {
+        type?: string
+        title?: string
+        text?: string
+        heading?: string
+        anchor?: HtmlSyncAnchor
+      } | null
+      if (msg?.type === 'dsh-lw-html-sync-backward' && msg.anchor) {
+        if (onHtmlSync) {
+          onHtmlSync(msg.anchor)
+        } else if (msg.anchor.heading) {
+          const hit = findOutlineByTitle(outline, msg.anchor.heading)
+          if (hit) onJumpToSource(hit.file, hit.line)
+        }
+        return
+      }
       if (msg?.type === 'dsh-lw-html-heading-click' && msg.title) {
-        const hit = findOutlineByTitle(outline, msg.title)
-        if (hit) onJumpToSource(hit.file, hit.line)
+        if (onHtmlSync) {
+          onHtmlSync({ tagName: 'H2', heading: msg.title, blockText: msg.title })
+        } else {
+          const hit = findOutlineByTitle(outline, msg.title)
+          if (hit) onJumpToSource(hit.file, hit.line)
+        }
         return
       }
       if (msg?.type === 'dsh-lw-quote' && msg.text && onQuote) {
@@ -108,7 +149,7 @@ export function HtmlPreviewPane({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [workspace, outline, onJumpToSource, onQuote, onAnnotate])
+  }, [workspace, outline, onJumpToSource, onHtmlSync, onQuote, onAnnotate])
 
   if (!htmlExists || !htmlPath) {
     return (

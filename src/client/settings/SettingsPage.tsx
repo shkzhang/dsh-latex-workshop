@@ -369,6 +369,17 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           <SettingRow
+            label={isZh ? '发送消息后自动收起对话框' : 'Auto-Hide Composer After Sending'}
+            desc={isZh ? '在 LaTeX 工作台发送对话消息后，自动隐藏底部输入框并恢复为右下角悬浮按钮模式。' : 'Automatically collapse the bottom chat composer back to the floating orb button after sending a message.'}
+          >
+            <ToggleSwitch
+              checked={config['dsh.composer.autoHideOnSend'] !== false}
+              onChange={v => setAndSave('dsh.composer.autoHideOnSend', v)}
+              label="Auto-hide composer after send"
+            />
+          </SettingRow>
+
+          <SettingRow
             label={isZh ? '本机工具链检测' : 'Local Toolchain Status'}
             desc={isZh ? '自动探测 TeX Live、Pandoc、SyncTeX 与辅助工具在 PATH 中的可用状态。' : 'Detected TeX Live, Pandoc, SyncTeX, and helper binaries in PATH.'}
             stacked
@@ -588,8 +599,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           <SettingRow
-            label={isZh ? 'PDF 反向 SyncTeX 触发手势' : 'Reverse SyncTeX Gesture'}
-            desc={isZh ? '在 PDF 中定位并跳回对应子 .tex 文件行号的点击方式。' : 'Gesture to jump from PDF back to LaTeX source.'}
+            label={isZh ? '三视图双向同步手势（PDF / HTML）' : 'Sync Gesture (PDF & HTML)'}
+            desc={isZh ? '在 PDF 或 HTML 预览中触发三视图同步的手势（自动同步其余已打开视图）。' : 'Gesture to trigger 3-way sync from PDF or HTML preview.'}
           >
             <SegmentedPills<'ctrl-click' | 'double-click'>
               value={config['view.pdf.synctex.keybinding']}
@@ -598,6 +609,21 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 { value: 'double-click', label: isZh ? '双击' : 'Double-Click' },
               ]}
               onChange={v => setAndSave('view.pdf.synctex.keybinding', v)}
+            />
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'LaTeX 源码同步触发手势' : 'LaTeX Editor Sync Gesture'}
+            desc={isZh ? '在 LaTeX 源码编辑器中触发同步到 PDF / HTML 预览的手势，默认跟随上方配置。' : 'Gesture in LaTeX editor to sync visible HTML & PDF previews.'}
+          >
+            <SegmentedPills<'follow' | 'ctrl-click' | 'double-click'>
+              value={config['dsh.editor.synctex.keybinding'] ?? 'follow'}
+              options={[
+                { value: 'follow', label: isZh ? '跟随上方' : 'Follow Above' },
+                { value: 'ctrl-click', label: 'Ctrl/Cmd + 单击' },
+                { value: 'double-click', label: isZh ? '双击' : 'Double-Click' },
+              ]}
+              onChange={v => setAndSave('dsh.editor.synctex.keybinding', v)}
             />
           </SettingRow>
 

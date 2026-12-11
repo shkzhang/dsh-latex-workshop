@@ -143,6 +143,7 @@ export class PreviewServer {
       rootDir: string
       theme: string
       translationEnabled: boolean
+      synctexKeybinding?: 'ctrl-click' | 'double-click'
     },
   ): void {
     if (!fs.existsSync(options.htmlPath)) {
@@ -164,7 +165,12 @@ export class PreviewServer {
       },
     )
 
-    const injectedHead = buildHtmlPreviewHead(options.theme, options.translationEnabled, options.workspace)
+    const injectedHead = buildHtmlPreviewHead(
+      options.theme,
+      options.translationEnabled,
+      options.workspace,
+      options.synctexKeybinding ?? 'ctrl-click',
+    )
     if (html.includes('</head>')) {
       html = html.replace('</head>', `${injectedHead}\n</head>`)
     } else {
@@ -281,30 +287,70 @@ let currentTheme = params.get('theme') || 'normal';
 let translationMode = params.get('translate') === '1';
 let synctexKeybinding = params.get('synctex') || 'ctrl-click';
 let currentFitMode = params.get('fit') || 'page-fit';
+let currentScaleValue = params.get('scale') || (currentFitMode === 'page-width' ? 'page-width' : 'page-fit');
+const parsedScrollMode = params.has('scrollMode') ? Number(params.get('scrollMode')) : NaN;
+const parsedSpreadMode = params.has('spreadMode') ? Number(params.get('spreadMode')) : NaN;
+const parsedRotation = params.has('rotation') ? Number(params.get('rotation')) : NaN;
+let currentScrollMode = Number.isInteger(parsedScrollMode) && parsedScrollMode >= 0 && parsedScrollMode <= 3 ? parsedScrollMode : null;
+let currentSpreadMode = Number.isInteger(parsedSpreadMode) && parsedSpreadMode >= 0 && parsedSpreadMode <= 2 ? parsedSpreadMode : null;
+let currentRotation = Number.isInteger(parsedRotation) && parsedRotation % 90 === 0 ? ((parsedRotation % 360) + 360) % 360 : null;
 let settingScaleProgrammatically = false;
+let suppressSelectionBarUntil = 0;
 const workspace = params.get('workspace') || '';
 const pdfFilePath = params.get('pdfPath') || '';
+
+function emitPdfViewState() {
+  window.parent.postMessage({
+    type: 'dsh-lw-pdf-view-state-changed',
+    fitMode: currentFitMode,
+    scaleValue: currentScaleValue,
+    scrollMode: currentScrollMode,
+    spreadMode: currentSpreadMode,
+    rotation: currentRotation,
+  }, '*');
+}
+
+function applyLayoutModes(app) {
+  if (!app || !app.pdfViewer) return;
+  settingScaleProgrammatically = true;
+  try {
+    if (currentScrollMode !== null && app.pdfViewer.scrollMode !== currentScrollMode) {
+      app.pdfViewer.scrollMode = currentScrollMode;
+    }
+    if (currentSpreadMode !== null && app.pdfViewer.spreadMode !== currentSpreadMode) {
+      app.pdfViewer.spreadMode = currentSpreadMode;
+    }
+    if (currentRotation !== null && app.pdfViewer.pagesRotation !== currentRotation) {
+      app.pdfViewer.pagesRotation = currentRotation;
+    }
+  } catch (err) {
+    console.warn('[dsh-latex-workshop] Failed to apply saved PDF layout mode:', err);
+  }
+  setTimeout(() => { settingScaleProgrammatically = false; }, 160);
+}
 
 if (window.PDFViewerApplicationOptions) {
   window.PDFViewerApplicationOptions.set('defaultUrl', '');
   window.PDFViewerApplicationOptions.set('workerSrc', './build/pdf.worker.mjs');
 }
 
-function applyFitAndPaint(app, mode, forceRender) {
+function applyFitAndPaint(app, mode, forceRender, explicitScaleValue) {
   if (!app || !app.pdfViewer) return false;
   if (typeof window.viewerTrim !== 'number') window.viewerTrim = 0;
   const container = document.getElementById('viewerContainer');
   if (!container || container.clientWidth < 20 || container.clientHeight < 20) return false;
-  if (mode === 'page-fit' || mode === 'page-width') {
+  const targetScale = explicitScaleValue
+    || ((mode === 'page-fit' || mode === 'page-width') ? mode : '');
+  if (targetScale) {
     settingScaleProgrammatically = true;
     try {
-      app.pdfViewer.currentScaleValue = mode;
+      app.pdfViewer.currentScaleValue = targetScale;
       const scaleSelect = document.getElementById('scaleSelect');
-      if (scaleSelect && scaleSelect.value !== mode) {
-        scaleSelect.value = mode;
+      if (scaleSelect && Array.from(scaleSelect.options).some(o => o.value === targetScale) && scaleSelect.value !== targetScale) {
+        scaleSelect.value = targetScale;
       }
     } catch (err) {
-      console.warn('[dsh-latex-workshop] Failed to apply PDF fit mode:', mode, err);
+      console.warn('[dsh-latex-workshop] Failed to apply PDF scale:', targetScale, err);
     }
     setTimeout(() => { settingScaleProgrammatically = false; }, 160);
   }
@@ -316,8 +362,12 @@ function applyFitAndPaint(app, mode, forceRender) {
 }
 
 function scheduleInitialPaint(app) {
+  applyLayoutModes(app);
+  const targetScale = (currentFitMode === 'page-fit' || currentFitMode === 'page-width')
+    ? currentFitMode
+    : currentScaleValue;
   const kick = (attempt) => {
-    const ok = applyFitAndPaint(app, currentFitMode, true);
+    const ok = applyFitAndPaint(app, currentFitMode, true, targetScale);
     const container = document.getElementById('viewerContainer');
     if (container && ok) {
       container.dispatchEvent(new Event('scroll'));
@@ -516,6 +566,7 @@ function injectOverlayStyles() {
   const hideActions = () => { actionBar.style.display = 'none'; };
   document.addEventListener('mouseup', () => {
     setTimeout(() => {
+      if (Date.now() < suppressSelectionBarUntil) { hideActions(); return; }
       const sel = window.getSelection ? window.getSelection() : null;
       const text = sel ? sel.toString().trim() : '';
       if (!sel || sel.rangeCount === 0 || text.length < 2) { hideActions(); return; }
@@ -675,13 +726,21 @@ async function reloadPdfPreserveScroll(newUrl) {
   const prevLeft = container ? container.scrollLeft : 0;
   const prevScale = (currentFitMode === 'page-fit' || currentFitMode === 'page-width')
     ? currentFitMode
-    : (app.pdfViewer ? app.pdfViewer.currentScaleValue : 'page-fit');
+    : (app.pdfViewer ? app.pdfViewer.currentScaleValue : currentScaleValue || 'page-fit');
+  const prevScrollMode = app.pdfViewer ? app.pdfViewer.scrollMode : currentScrollMode;
+  const prevSpreadMode = app.pdfViewer ? app.pdfViewer.spreadMode : currentSpreadMode;
+  const prevRotation = app.pdfViewer ? app.pdfViewer.pagesRotation : currentRotation;
   currentPdfUrl = newUrl || currentPdfUrl;
   const restore = () => {
-    if (app.pdfViewer && prevScale) {
+    if (app.pdfViewer) {
       settingScaleProgrammatically = true;
-      try { app.pdfViewer.currentScaleValue = prevScale; } catch { /* ignore */ }
-      setTimeout(() => { settingScaleProgrammatically = false; }, 140);
+      try {
+        if (prevScrollMode !== null && prevScrollMode !== undefined) app.pdfViewer.scrollMode = prevScrollMode;
+        if (prevSpreadMode !== null && prevSpreadMode !== undefined) app.pdfViewer.spreadMode = prevSpreadMode;
+        if (prevRotation !== null && prevRotation !== undefined) app.pdfViewer.pagesRotation = prevRotation;
+        if (prevScale) app.pdfViewer.currentScaleValue = prevScale;
+      } catch { /* ignore */ }
+      setTimeout(() => { settingScaleProgrammatically = false; }, 160);
     }
     if (container) {
       container.scrollTop = prevTop;
@@ -713,9 +772,38 @@ function bootViewerBridge() {
         if (settingScaleProgrammatically) return;
         const preset = ev && ev.presetValue;
         const nextMode = (preset === 'page-fit' || preset === 'page-width') ? preset : 'manual';
-        if (nextMode !== currentFitMode) {
-          currentFitMode = nextMode;
+        const nextScale = (typeof preset === 'string' && preset)
+          ? preset
+          : (typeof ev?.scale === 'number' && Number.isFinite(ev.scale) && ev.scale > 0
+            ? String(Number(ev.scale.toFixed(4)))
+            : currentScaleValue);
+        const changed = nextMode !== currentFitMode || nextScale !== currentScaleValue;
+        currentFitMode = nextMode;
+        currentScaleValue = nextScale;
+        if (changed) {
           window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: currentFitMode }, '*');
+          emitPdfViewState();
+        }
+      });
+      app.eventBus.on('scrollmodechanged', ev => {
+        if (settingScaleProgrammatically) return;
+        if (typeof ev?.mode === 'number' && ev.mode !== currentScrollMode) {
+          currentScrollMode = ev.mode;
+          emitPdfViewState();
+        }
+      });
+      app.eventBus.on('spreadmodechanged', ev => {
+        if (settingScaleProgrammatically) return;
+        if (typeof ev?.mode === 'number' && ev.mode !== currentSpreadMode) {
+          currentSpreadMode = ev.mode;
+          emitPdfViewState();
+        }
+      });
+      app.eventBus.on('rotationchanging', ev => {
+        if (settingScaleProgrammatically) return;
+        if (typeof ev?.pagesRotation === 'number' && ev.pagesRotation !== currentRotation) {
+          currentRotation = ev.pagesRotation;
+          emitPdfViewState();
         }
       });
       const container = document.getElementById('viewerContainer');
@@ -725,7 +813,9 @@ function bootViewerBridge() {
           if (resizeRaf) cancelAnimationFrame(resizeRaf);
           resizeRaf = requestAnimationFrame(() => {
             resizeRaf = 0;
-            applyFitAndPaint(app, currentFitMode, true);
+            if (currentFitMode === 'page-fit' || currentFitMode === 'page-width') {
+              applyFitAndPaint(app, currentFitMode, true);
+            }
           });
         });
         ro.observe(container);
@@ -755,6 +845,9 @@ function bootViewerBridge() {
           const coords = getPdfCoordsFromEvent(ev);
           if (!coords) return;
           if (synctexKeybinding === 'double-click') {
+            suppressSelectionBarUntil = Date.now() + 280;
+            const bar = document.getElementById('dsh-pdf-action-bar');
+            if (bar) bar.style.display = 'none';
             window.parent.postMessage({ type: 'dsh-lw-synctex-backward', ...coords }, '*');
           }
         });
@@ -782,19 +875,28 @@ window.addEventListener('message', ev => {
       const card = document.getElementById('dsh-pdf-translate-card');
       if (card) card.style.display = 'none';
     }
+  } else if (msg.type === 'dsh-lw-synctex-keybinding') {
+    synctexKeybinding = msg.keybinding === 'double-click' ? 'double-click' : 'ctrl-click';
   } else if (msg.type === 'dsh-lw-synctex-forward') {
     handleSyncHighlight(msg);
   } else if (msg.type === 'dsh-lw-pdf-fit') {
     const mode = msg.mode === 'page-width' ? 'page-width' : 'page-fit';
     currentFitMode = mode;
-    applyFitAndPaint(window.PDFViewerApplication, mode, true);
+    currentScaleValue = mode;
+    applyFitAndPaint(window.PDFViewerApplication, mode, true, mode);
     window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: currentFitMode }, '*');
+    emitPdfViewState();
   }
 });
 `
 }
 
-function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, workspace: string): string {
+function buildHtmlPreviewHead(
+  theme: string,
+  translationEnabled: boolean,
+  workspace: string,
+  synctexKeybinding: 'ctrl-click' | 'double-click' = 'ctrl-click',
+): string {
   return `
 <style id="dsh-lw-html-theme">
   :root {
@@ -895,12 +997,221 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
   }
   #dsh-html-action-bar button:hover { background: #4c6ef5; color: #fff; }
   #dsh-html-action-bar .sep { width: 1px; height: 14px; background: rgba(148, 163, 184, 0.28); }
+  .dsh-lw-html-sync-flash {
+    border-radius: 6px;
+    animation: dshLwHtmlSyncPulse 1.5s ease-out;
+  }
+  @keyframes dshLwHtmlSyncPulse {
+    0% { background: rgba(76, 110, 245, 0.28); box-shadow: 0 0 0 3px rgba(76, 110, 245, 0.32); }
+    45% { background: rgba(76, 110, 245, 0.16); box-shadow: 0 0 0 2px rgba(76, 110, 245, 0.2); }
+    100% { background: transparent; box-shadow: 0 0 0 0 transparent; }
+  }
 </style>
 <script>
 (function() {
   const WORKSPACE = ${JSON.stringify(workspace)};
   let translating = false;
   let translationActive = ${JSON.stringify(translationEnabled)};
+  let synctexKeybinding = ${JSON.stringify(synctexKeybinding)};
+  let suppressSelectionBarUntil = 0;
+
+  function normSync(str) {
+    return String(str || '')
+      .toLowerCase()
+      .normalize('NFKC')
+      .replace(/[^\\p{L}\\p{N}\\s]+/gu, ' ')
+      .replace(/\\s+/g, ' ')
+      .trim();
+  }
+
+  function cleanElementText(el) {
+    if (!el) return '';
+    const clone = el.cloneNode(true);
+    if (clone.querySelectorAll) {
+      clone.querySelectorAll('.dsh-tr-block, .dsh-tr-badge').forEach(n => n.remove());
+    }
+    return (clone.textContent || '').replace(/\\s+/g, ' ').trim();
+  }
+
+  function scoreSyncText(queryRaw, candidateRaw) {
+    const q = normSync(queryRaw);
+    const c = normSync(candidateRaw);
+    if (!q || !c) return 0;
+    if (q === c) return 1.0;
+    const qc = q.replace(/\\s+/g, '');
+    const cc = c.replace(/\\s+/g, '');
+    const shorter = qc.length <= cc.length ? qc : cc;
+    const longer = qc.length > cc.length ? qc : cc;
+    if (shorter.length >= 8 && longer.includes(shorter)) {
+      return 0.86 + 0.12 * (shorter.length / Math.max(1, longer.length));
+    }
+    const qw = new Set(q.split(' ').filter(w => w.length >= 2));
+    const cw = new Set(c.split(' ').filter(w => w.length >= 2));
+    let wCommon = 0;
+    qw.forEach(w => { if (cw.has(w)) wCommon++; });
+    const wDice = (qw.size + cw.size) ? (2 * wCommon) / (qw.size + cw.size) : 0;
+    const wContain = qw.size >= 3 ? wCommon / qw.size : 0;
+
+    const toBi = (s) => {
+      const set = new Set();
+      if (s.length < 2) { if (s) set.add(s); return set; }
+      for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2));
+      return set;
+    };
+    const qb = toBi(qc);
+    const cb = toBi(cc);
+    let bCommon = 0;
+    qb.forEach(b => { if (cb.has(b)) bCommon++; });
+    const bDice = (qb.size + cb.size) ? (2 * bCommon) / (qb.size + cb.size) : 0;
+    const bContain = qb.size >= 6 ? bCommon / qb.size : 0;
+
+    return Math.min(0.85, Math.max(wDice * 0.65 + bDice * 0.35, wContain * 0.78, bContain * 0.74));
+  }
+
+  function flashSyncedElement(el) {
+    if (!el || typeof el.scrollIntoView !== 'function') return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('dsh-lw-html-sync-flash');
+    void el.offsetWidth;
+    el.classList.add('dsh-lw-html-sync-flash');
+    setTimeout(() => { el.classList.remove('dsh-lw-html-sync-flash'); }, 1550);
+  }
+
+  function findHeadingElement(title) {
+    if (!title) return null;
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    let best = null;
+    let bestScore = 0;
+    for (const h of headings) {
+      const s = scoreSyncText(title, cleanElementText(h));
+      if (s > bestScore) {
+        bestScore = s;
+        best = h;
+      }
+    }
+    return bestScore >= 0.45 ? best : null;
+  }
+
+  function collectBlocksInSection(headingEl) {
+    const allBlocks = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6, p, li, figcaption, td, th, blockquote, pre, dt, dd'))
+      .filter(el => !el.classList.contains('dsh-tr-block') && !el.closest('.dsh-tr-block'));
+    if (!headingEl) return allBlocks;
+    const idx = allBlocks.indexOf(headingEl);
+    if (idx < 0) return allBlocks;
+    const level = parseInt(headingEl.tagName.slice(1), 10) || 6;
+    const scoped = [headingEl];
+    for (let i = idx + 1; i < allBlocks.length; i++) {
+      const el = allBlocks[i];
+      if (/^H[1-6]$/.test(el.tagName)) {
+        const nextLevel = parseInt(el.tagName.slice(1), 10) || 6;
+        if (nextLevel <= level) break;
+      }
+      scoped.push(el);
+    }
+    return scoped;
+  }
+
+  function syncHtmlToTarget(target) {
+    if (!target || typeof target !== 'object') return;
+    // 1. Exact ID / label match
+    if (target.label) {
+      const byId = document.getElementById(target.label);
+      if (byId) { flashSyncedElement(byId); return; }
+      const normLbl = String(target.label).toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (normLbl.length >= 4) {
+        const loose = Array.from(document.querySelectorAll('[id]')).find(
+          el => String(el.id || '').toLowerCase().replace(/[^a-z0-9]+/g, '') === normLbl,
+        );
+        if (loose) { flashSyncedElement(loose); return; }
+      }
+    }
+
+    const headingEl = target.heading ? findHeadingElement(target.heading) : null;
+    // 2. Direct heading line
+    if (target.isHeading && headingEl) {
+      flashSyncedElement(headingEl);
+      return;
+    }
+
+    // 3. Best matching block in section scope, then full document
+    const queries = [];
+    if (target.lineText && String(target.lineText).trim().length >= 4) queries.push(String(target.lineText).trim());
+    if (target.paragraphText && String(target.paragraphText).trim().length >= 4 && target.paragraphText !== target.lineText) {
+      queries.push(String(target.paragraphText).trim());
+    }
+
+    const pickBest = (elements) => {
+      let best = null;
+      let bestScore = 0;
+      for (const el of elements) {
+        const txt = cleanElementText(el);
+        if (txt.length < 3) continue;
+        let score = 0;
+        for (let i = 0; i < queries.length; i++) {
+          const w = i === 0 ? 1.0 : 0.94;
+          const s = scoreSyncText(queries[i], txt) * w;
+          if (s > score) score = s;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          best = el;
+        }
+      }
+      return best ? { el: best, score: bestScore } : null;
+    };
+
+    if (queries.length > 0) {
+      if (headingEl) {
+        const scopedHit = pickBest(collectBlocksInSection(headingEl));
+        if (scopedHit && scopedHit.score >= 0.34) {
+          flashSyncedElement(scopedHit.el);
+          return;
+        }
+      }
+      const globalHit = pickBest(collectBlocksInSection(null));
+      if (globalHit && globalHit.score >= 0.4) {
+        flashSyncedElement(globalHit.el);
+        return;
+      }
+    }
+
+    // 4. Fallback to heading or proportional scroll
+    if (headingEl) {
+      flashSyncedElement(headingEl);
+      return;
+    }
+    if (typeof target.lineRatio === 'number' && Number.isFinite(target.lineRatio)) {
+      const ratio = Math.max(0, Math.min(1, target.lineRatio));
+      const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      window.scrollTo({ top: Math.round(maxScroll * ratio), behavior: 'smooth' });
+    }
+  }
+
+  function extractSentenceAtClick(ev, blockEl) {
+    try {
+      let node = null;
+      let offset = 0;
+      if (document.caretPositionFromPoint) {
+        const pos = document.caretPositionFromPoint(ev.clientX, ev.clientY);
+        if (pos) { node = pos.offsetNode; offset = pos.offset; }
+      } else if (document.caretRangeFromPoint) {
+        const range = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+        if (range) { node = range.startContainer; offset = range.startOffset; }
+      }
+      if (node && node.nodeType === 3 && node.textContent && (!blockEl || blockEl.contains(node))) {
+        const full = node.textContent;
+        const left = full.slice(0, offset);
+        const right = full.slice(offset);
+        const lBoundary = Math.max(left.lastIndexOf('.'), left.lastIndexOf('!'), left.lastIndexOf('?'), left.lastIndexOf('。'), left.lastIndexOf('！'), left.lastIndexOf('？'));
+        const rMatch = /[.!?。！？]/.exec(right);
+        const start = lBoundary >= 0 ? lBoundary + 1 : Math.max(0, offset - 70);
+        const end = rMatch ? offset + rMatch.index + 1 : Math.min(full.length, offset + 90);
+        const sentence = full.slice(start, end).replace(/\\s+/g, ' ').trim();
+        if (sentence.length >= 6) return sentence.slice(0, 220);
+      }
+    } catch { /* ignore */ }
+    return '';
+  }
 
   function applyTheme(t) {
     const name = t || 'normal';
@@ -976,18 +1287,52 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
     const hideActions = () => { actionBar.style.display = 'none'; };
     const nearestHeading = (node) => {
       let el = node && node.nodeType === 1 ? node : node?.parentElement;
-      while (el && el !== document.body) {
+      if (el && /^H[1-6]$/.test(el.tagName)) return cleanElementText(el);
+      const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+      let best = '';
+      for (const h of headings) {
+        if (!el) break;
+        const rel = h.compareDocumentPosition(el);
+        if (rel & Node.DOCUMENT_POSITION_FOLLOWING) {
+          best = cleanElementText(h);
+        } else {
+          break;
+        }
+      }
+      return best;
+    };
+    const emitHtmlSyncAnchor = (ev) => {
+      let el = ev.target && ev.target.closest
+        ? ev.target.closest('.dsh-tr-block, h1, h2, h3, h4, h5, h6, p, li, figcaption, td, th, blockquote, pre, dt, dd')
+        : null;
+      if (el && el.classList.contains('dsh-tr-block')) {
         let prev = el.previousElementSibling;
-        while (prev) {
-          if (/^H[1-4]$/.test(prev.tagName)) return prev.textContent.trim();
+        while (prev && prev.classList.contains('dsh-tr-block')) {
           prev = prev.previousElementSibling;
         }
-        el = el.parentElement;
+        if (prev) el = prev;
       }
-      return '';
+      if (!el) return false;
+      const blockText = cleanElementText(el).slice(0, 380);
+      const clickedSentence = el.contains(ev.target) ? extractSentenceAtClick(ev, el) : '';
+      const idEl = el.id ? el : (el.closest ? el.closest('[id]') : null);
+      const rect = el.getBoundingClientRect();
+      const docHeight = Math.max(1, document.documentElement.scrollHeight);
+      const docRatio = Math.max(0, Math.min(1, (window.scrollY + rect.top) / docHeight));
+      const anchor = {
+        tagName: el.tagName,
+        elementId: idEl ? idEl.id : undefined,
+        heading: nearestHeading(el) || undefined,
+        clickedSentence: clickedSentence || undefined,
+        blockText: blockText || undefined,
+        docRatio,
+      };
+      window.parent.postMessage({ type: 'dsh-lw-html-sync-backward', anchor }, '*');
+      return true;
     };
     document.addEventListener('mouseup', () => {
       setTimeout(() => {
+        if (Date.now() < suppressSelectionBarUntil) { hideActions(); return; }
         const sel = window.getSelection ? window.getSelection() : null;
         const text = sel ? sel.toString().trim() : '';
         if (!sel || sel.rangeCount === 0 || text.length < 2) { hideActions(); return; }
@@ -1017,9 +1362,23 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
       hideActions();
     });
     document.body.addEventListener('click', ev => {
+      if (actionBar.contains(ev.target)) return;
+      if (synctexKeybinding === 'ctrl-click' && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault();
+        emitHtmlSyncAnchor(ev);
+        return;
+      }
       const heading = ev.target && ev.target.closest ? ev.target.closest('h1, h2, h3, h4') : null;
-      if (heading) {
-        window.parent.postMessage({ type: 'dsh-lw-html-heading-click', title: heading.textContent.trim() }, '*');
+      if (heading && !ev.ctrlKey && !ev.metaKey && synctexKeybinding !== 'double-click') {
+        window.parent.postMessage({ type: 'dsh-lw-html-heading-click', title: cleanElementText(heading) }, '*');
+      }
+    });
+    document.body.addEventListener('dblclick', ev => {
+      if (actionBar.contains(ev.target)) return;
+      if (synctexKeybinding === 'double-click') {
+        suppressSelectionBarUntil = Date.now() + 280;
+        hideActions();
+        emitHtmlSyncAnchor(ev);
       }
     });
   });
@@ -1033,10 +1392,13 @@ function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, worksp
       translationActive = Boolean(msg.enabled);
       if (translationActive) void runTranslation();
       else clearTranslation();
+    } else if (msg.type === 'dsh-lw-synctex-keybinding') {
+      synctexKeybinding = msg.keybinding === 'double-click' ? 'double-click' : 'ctrl-click';
+    } else if (msg.type === 'dsh-lw-sync-to-html' && msg.target) {
+      syncHtmlToTarget(msg.target);
     } else if (msg.type === 'dsh-lw-scroll-heading' && msg.title) {
-      const needle = String(msg.title).toLowerCase();
-      const match = Array.from(document.querySelectorAll('h1, h2, h3, h4')).find(h => h.textContent.toLowerCase().includes(needle));
-      if (match) match.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const match = findHeadingElement(msg.title);
+      if (match) flashSyncedElement(match);
     }
   });
 })();

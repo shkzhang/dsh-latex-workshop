@@ -20,6 +20,7 @@ export const API_ROUTES = {
   texdoc: `${ROUTE_PREFIX}/api/texdoc`,
   synctexForward: `${ROUTE_PREFIX}/api/synctex/forward`,
   synctexBackward: `${ROUTE_PREFIX}/api/synctex/backward`,
+  syncHtmlToSource: `${ROUTE_PREFIX}/api/sync/html-to-source`,
   completions: `${ROUTE_PREFIX}/api/completions`,
   translate: `${ROUTE_PREFIX}/api/translate`,
   translateTest: `${ROUTE_PREFIX}/api/translate/test`,

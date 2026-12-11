@@ -875,12 +875,69 @@ export const LATEX_WORKSHOP_CSS = `
 
 /* Open review annotation subtle line stripe */
 .dsh-lw-editor-wrap .cm-dsh-note-line.cm-dsh-note-ai {
-  box-shadow: inset 2px 0 0 var(--lw-accent);
+  box-shadow: inset 3px 0 0 var(--lw-accent);
   background: color-mix(in srgb, var(--lw-accent) 7%, transparent);
 }
 .dsh-lw-editor-wrap .cm-dsh-note-line.cm-dsh-note-user {
-  box-shadow: inset 2px 0 0 var(--lw-warn);
+  box-shadow: inset 3px 0 0 var(--lw-warn);
   background: color-mix(in srgb, var(--lw-warn) 7%, transparent);
+}
+
+/* Floating annotation hover popover below the left note stripe */
+.dsh-lw-note-hover-card {
+  position: absolute;
+  z-index: 34;
+  width: min(324px, calc(100% - 20px));
+  max-height: 220px;
+  overflow: hidden;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 96%, transparent);
+  color: var(--lw-fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(12px);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dsh-lw-note-hover-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dsh-lw-note-hover-item + .dsh-lw-note-hover-item {
+  padding-top: 7px;
+  border-top: 0.5px solid var(--lw-border);
+}
+.dsh-lw-note-hover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dsh-lw-note-hover-loc {
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--lw-fg-tertiary);
+}
+.dsh-lw-note-hover-anchor {
+  font-size: 11px;
+  color: var(--lw-fg-secondary);
+  font-style: italic;
+  border-left: 2px solid var(--lw-border-strong);
+  padding-left: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-note-hover-body {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--lw-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* Dual-action floating selection bar inside CodeMirror */
@@ -1759,6 +1816,11 @@ export const LATEX_WORKSHOP_CSS = `
 }
 .dsh-lw-note-card.resolved {
   opacity: 0.62;
+}
+.dsh-lw-note-card.focused {
+  border-color: var(--lw-accent);
+  background: color-mix(in srgb, var(--lw-accent) 11%, var(--lw-bg-layer1));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--lw-accent) 22%, transparent);
 }
 .dsh-lw-note-card-head {
   display: flex;
