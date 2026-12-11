@@ -1,0 +1,670 @@
+/**
+ * Serves PDF.js viewer, PDF byte streams (with Range support), HTML5 previews
+ * (with injected live reload + bilingual translation + theme CSS), and static assets
+ * directly on DSH's same-origin `ctx.webServer`.
+ */
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { API_ROUTES, ROUTE_PREFIX } from '../shared/routes.js'
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.wasm': 'application/wasm',
+  '.ftl': 'text/plain; charset=utf-8',
+  '.bcmap': 'application/octet-stream',
+  '.pfb': 'application/octet-stream',
+  '.ttf': 'font/ttf',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+}
+
+export class PreviewServer {
+  private readonly viewerDir: string
+  private readonly pdfjsDir: string
+
+  constructor(pluginRoot: string) {
+    this.viewerDir = path.join(pluginRoot, 'assets', 'viewer')
+    this.pdfjsDir = path.join(pluginRoot, 'assets', 'pdfjs')
+  }
+
+  servePdfStream(req: IncomingMessage, res: ServerResponse, filePath: string): void {
+    if (!fs.existsSync(filePath)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('PDF not found')
+      return
+    }
+    const stat = fs.statSync(filePath)
+    const range = req.headers.range
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range)
+      if (m) {
+        const start = m[1] ? parseInt(m[1], 10) : 0
+        const end = m[2] ? parseInt(m[2], 10) : stat.size - 1
+        if (start >= stat.size || end >= stat.size || start > end) {
+          res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` })
+          res.end()
+          return
+        }
+        res.writeHead(206, {
+          'Content-Type': 'application/pdf',
+          'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(end - start + 1),
+          'Cache-Control': 'no-store',
+        })
+        fs.createReadStream(filePath, { start, end }).pipe(res)
+        return
+      }
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(stat.size),
+      'Cache-Control': 'no-store',
+    })
+    fs.createReadStream(filePath).pipe(res)
+  }
+
+  serveViewerAsset(reqPath: string, res: ServerResponse): boolean {
+    // 1. DSH custom bridge script replacing LaTeX-Workshop's VS Code viewer script
+    if (reqPath === `${ROUTE_PREFIX}/viewer/out/viewer/latexworkshop.js`) {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' })
+      res.end(buildPdfViewerBridgeScript())
+      return true
+    }
+
+    // 2. Modified viewer.html with DSH-safe CSP and paths
+    if (reqPath === API_ROUTES.viewerHtml) {
+      const rawHtmlPath = path.join(this.viewerDir, 'viewer.html')
+      if (!fs.existsSync(rawHtmlPath)) {
+        res.writeHead(404)
+        res.end('PDF.js viewer.html missing')
+        return true
+      }
+      let html = fs.readFileSync(rawHtmlPath, 'utf-8')
+      // Relax CSP slightly for same-origin iframe / inline styles / API calls
+      html = html.replace(
+        /<meta http-equiv="Content-Security-Policy"[^>]*>/i,
+        `<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; img-src 'self' data: blob:; connect-src 'self' ws: wss: http: https:;">`,
+      )
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' })
+      res.end(html)
+      return true
+    }
+
+    // 3. PDF.js build / cmaps / standard_fonts / wasm requested relative to /viewer/
+    const relFromViewer = reqPath.startsWith(`${ROUTE_PREFIX}/viewer/`)
+      ? reqPath.slice(`${ROUTE_PREFIX}/viewer/`.length)
+      : null
+    if (relFromViewer) {
+      if (
+        relFromViewer.startsWith('build/') ||
+        relFromViewer.startsWith('cmaps/') ||
+        relFromViewer.startsWith('standard_fonts/') ||
+        relFromViewer.startsWith('wasm/')
+      ) {
+        return this.serveStaticFrom(this.pdfjsDir, relFromViewer, res)
+      }
+      return this.serveStaticFrom(this.viewerDir, relFromViewer, res)
+    }
+
+    const relFromPdfjs = reqPath.startsWith(`${ROUTE_PREFIX}/pdfjs/`)
+      ? reqPath.slice(`${ROUTE_PREFIX}/pdfjs/`.length)
+      : null
+    if (relFromPdfjs) {
+      return this.serveStaticFrom(this.pdfjsDir, relFromPdfjs, res)
+    }
+
+    return false
+  }
+
+  serveHtmlPreview(
+    res: ServerResponse,
+    options: {
+      htmlPath: string
+      workspace: string
+      rootDir: string
+      theme: string
+      translationEnabled: boolean
+    },
+  ): void {
+    if (!fs.existsSync(options.htmlPath)) {
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><html><body style="font-family:system-ui;padding:24px;color:#64748b;">HTML output not found yet. Click <b>Build HTML</b> to generate preview.</body></html>`)
+      return
+    }
+
+    const htmlDir = path.dirname(options.htmlPath)
+    let html = fs.readFileSync(options.htmlPath, 'utf-8')
+
+    // Rewrite relative src/href on images/stylesheets to go through htmlAsset endpoint
+    const assetBase = `${API_ROUTES.htmlAsset}?dir=${encodeURIComponent(htmlDir)}&root=${encodeURIComponent(options.rootDir)}&file=`
+    html = html.replace(
+      /(<(?:img|source|embed)\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi,
+      (match, prefix: string, quote: string, url: string) => {
+        if (/^(https?:|data:|blob:|\/dsh-latex-workshop\/)/i.test(url)) return match
+        return `${prefix}${quote}${assetBase}${encodeURIComponent(url)}${quote}`
+      },
+    )
+
+    const injectedHead = buildHtmlPreviewHead(options.theme, options.translationEnabled, options.workspace)
+    if (html.includes('</head>')) {
+      html = html.replace('</head>', `${injectedHead}\n</head>`)
+    } else {
+      html = `${injectedHead}\n${html}`
+    }
+
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+    res.end(html)
+  }
+
+  serveHtmlAsset(
+    res: ServerResponse,
+    query: URLSearchParams,
+  ): void {
+    const fileParam = query.get('file') ?? ''
+    const dirParam = query.get('dir') ?? ''
+    const rootParam = query.get('root') ?? ''
+    if (!fileParam) {
+      res.writeHead(400)
+      res.end('Missing file parameter')
+      return
+    }
+    const cleanFile = fileParam.split(/[?#]/)[0] ?? fileParam
+    const candidates = [
+      dirParam ? path.resolve(dirParam, cleanFile) : null,
+      rootParam ? path.resolve(rootParam, cleanFile) : null,
+    ].filter((c): c is string => Boolean(c))
+
+    // Enforce containment within dirParam or rootParam
+    const found = candidates.find(candidate => {
+      const allowed = [dirParam, rootParam].filter(Boolean).some(base => {
+        const rel = path.relative(path.resolve(base), candidate)
+        return !rel.startsWith('..') && !path.isAbsolute(rel)
+      })
+      return allowed && fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+    })
+
+    if (!found) {
+      res.writeHead(404)
+      res.end('Asset not found')
+      return
+    }
+    const ext = path.extname(found).toLowerCase()
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    })
+    fs.createReadStream(found).pipe(res)
+  }
+
+  private serveStaticFrom(baseDir: string, relPath: string, res: ServerResponse): boolean {
+    const safeRel = path.posix.normalize('/' + relPath).slice(1)
+    const full = path.resolve(baseDir, safeRel)
+    const check = path.relative(path.resolve(baseDir), full)
+    if (check.startsWith('..') || path.isAbsolute(check)) {
+      res.writeHead(403)
+      res.end('Forbidden')
+      return true
+    }
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      res.writeHead(404)
+      res.end('Not found')
+      return true
+    }
+    const ext = path.extname(full).toLowerCase()
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
+      'Cache-Control': 'public, max-age=300',
+    })
+    fs.createReadStream(full).pipe(res)
+    return true
+  }
+}
+
+/**
+ * Injected ES module replacing `out/viewer/latexworkshop.js` inside PDF.js viewer.html.
+ * Connects PDF.js to the parent DSH React pane via window.postMessage:
+ * - Preserves scroll position & zoom on live PDF reload
+ * - Applies light / dark / sepia theme
+ * - Renders pulsing SyncTeX forward highlight boxes
+ * - Handles Ctrl/Cmd+Click & Double-Click backward SyncTeX
+ * - Provides interactive PDF Translation Overlay popup (Alt+Click or toggle mode)
+ */
+function buildPdfViewerBridgeScript(): string {
+  return `
+import './viewer.mjs';
+
+const params = new URLSearchParams(window.location.search);
+let currentPdfUrl = params.get('file') || '';
+let currentTheme = params.get('theme') || 'normal';
+let translationMode = params.get('translate') === '1';
+let synctexKeybinding = params.get('synctex') || 'ctrl-click';
+const workspace = params.get('workspace') || '';
+const pdfFilePath = params.get('pdfPath') || '';
+
+function applyTheme(theme) {
+  currentTheme = theme || 'normal';
+  const viewer = document.getElementById('viewer');
+  const outer = document.getElementById('outerContainer');
+  if (!viewer || !outer) return;
+  viewer.style.filter = '';
+  outer.style.background = '';
+  if (currentTheme === 'dark') {
+    viewer.style.filter = 'invert(0.88) hue-rotate(180deg) contrast(0.95)';
+    outer.style.background = '#18181b';
+  } else if (currentTheme === 'sepia') {
+    viewer.style.filter = 'sepia(0.28) contrast(0.96)';
+    outer.style.background = '#f4ecd8';
+  }
+}
+
+function injectOverlayStyles() {
+  if (document.getElementById('dsh-lw-pdf-style')) return;
+  const style = document.createElement('style');
+  style.id = 'dsh-lw-pdf-style';
+  style.textContent = \`
+    .dsh-synctex-box {
+      position: absolute;
+      border: 2px solid #f59e0b;
+      background: rgba(245, 158, 11, 0.22);
+      border-radius: 4px;
+      pointer-events: none;
+      z-index: 40;
+      animation: dshSyncPulse 1.8s ease-out forwards;
+    }
+    @keyframes dshSyncPulse {
+      0% { opacity: 1; transform: scale(1.03); }
+      75% { opacity: 0.85; transform: scale(1); }
+      100% { opacity: 0; }
+    }
+    #dsh-pdf-translate-card {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      max-width: 440px;
+      max-height: 50vh;
+      overflow: auto;
+      z-index: 9999;
+      background: #ffffff;
+      color: #18181b;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+      padding: 12px 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.55;
+      display: none;
+    }
+    #dsh-pdf-translate-card .hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      font-weight: 600;
+      font-size: 12px;
+      color: #334155;
+      border-bottom: 1px solid #e2e8f0;
+      padding-bottom: 6px;
+    }
+    #dsh-pdf-translate-card button {
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #334155;
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-math {
+      background: #f1f5f9;
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-family: ui-monospace, SFMono-Regular, monospace;
+      font-size: 12px;
+    }
+    #dsh-pdf-translate-card .dsh-pdf-tr-ref {
+      color: #2563eb;
+      font-weight: 500;
+    }
+  \`;
+  document.head.appendChild(style);
+  const card = document.createElement('div');
+  card.id = 'dsh-pdf-translate-card';
+  document.body.appendChild(card);
+}
+
+function showTranslationCard(html, meta) {
+  const card = document.getElementById('dsh-pdf-translate-card');
+  if (!card) return;
+  card.style.display = 'block';
+  card.innerHTML = \`
+    <div class="hdr">
+      <span>PDF 翻译浮层 · \${meta || ''}</span>
+      <span>
+        <button id="dsh-tr-jump" type="button">跳至源码</button>
+        <button id="dsh-tr-close" type="button">关闭</button>
+      </span>
+    </div>
+    <div class="body">\${html}</div>
+  \`;
+  const closeBtn = card.querySelector('#dsh-tr-close');
+  if (closeBtn) closeBtn.onclick = () => { card.style.display = 'none'; };
+}
+
+function getPdfCoordsFromEvent(ev) {
+  const pageEl = ev.target && ev.target.closest ? ev.target.closest('.page') : null;
+  if (!pageEl) return null;
+  const pageNum = parseInt(pageEl.getAttribute('data-page-number') || '0', 10);
+  if (!pageNum) return null;
+  const app = window.PDFViewerApplication;
+  const pageView = app && app.pdfViewer && app.pdfViewer.getPageView(pageNum - 1);
+  if (!pageView || !pageView.viewport) return null;
+  const rect = pageEl.getBoundingClientRect();
+  const px = ev.clientX - rect.left;
+  const py = ev.clientY - rect.top;
+  const pdfPoint = pageView.viewport.convertToPdfPoint(px, py);
+  const pageHeight = pageView.viewport.viewBox[3] - pageView.viewport.viewBox[1];
+  // SyncTeX uses top-left origin in TeX points
+  return { page: pageNum, x: pdfPoint[0], y: pageHeight - pdfPoint[1] };
+}
+
+async function triggerPdfTranslate(coords, selectedText) {
+  if (!workspace || !pdfFilePath) return;
+  showTranslationCard('<span style="color:#64748b">正在通过 SyncTeX 定位并翻译当前段落…</span>', '加载中');
+  try {
+    const resp = await fetch('${API_ROUTES.translatePdf}', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace,
+        pdfFile: pdfFilePath,
+        page: coords.page,
+        x: coords.x,
+        y: coords.y,
+        selectedText: selectedText || '',
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) {
+      showTranslationCard('<span style="color:#dc2626">' + (data.error || '翻译失败') + '</span>', '失败');
+      return;
+    }
+    const meta = (data.engine || '') + (data.fallback ? ' (回退)' : '') + ' · L' + data.startLine + '-' + data.endLine;
+    showTranslationCard(data.translationHtml || data.translationText || '', meta);
+    const jumpBtn = document.getElementById('dsh-tr-jump');
+    if (jumpBtn) {
+      jumpBtn.onclick = () => {
+        window.parent.postMessage({
+          type: 'dsh-lw-synctex-backward-resolved',
+          file: data.sourceFile,
+          line: data.startLine,
+          column: 0,
+        }, '*');
+      };
+    }
+  } catch (err) {
+    showTranslationCard('<span style="color:#dc2626">' + String(err) + '</span>', '错误');
+  }
+}
+
+function handleSyncHighlight(msg) {
+  const app = window.PDFViewerApplication;
+  if (!app || !app.pdfViewer) return;
+  const pageNum = Math.max(1, Number(msg.page || 1));
+  app.pdfViewer.currentPageNumber = pageNum;
+  setTimeout(() => {
+    const pageView = app.pdfViewer.getPageView(pageNum - 1);
+    if (!pageView || !pageView.div || !pageView.viewport) return;
+    const pageHeight = pageView.viewport.viewBox[3] - pageView.viewport.viewBox[1];
+    const pdfX = Number(msg.x || 72);
+    const pdfY = pageHeight - Number(msg.y || 100);
+    const [vx, vy] = pageView.viewport.convertToViewportPoint(pdfX, pdfY);
+    const box = document.createElement('div');
+    box.className = 'dsh-synctex-box';
+    box.style.left = Math.max(4, vx - 12) + 'px';
+    box.style.top = Math.max(4, vy - 12) + 'px';
+    box.style.width = '220px';
+    box.style.height = '26px';
+    pageView.div.appendChild(box);
+    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => box.remove(), 2000);
+  }, 160);
+}
+
+async function reloadPdfPreserveScroll(newUrl) {
+  const app = window.PDFViewerApplication;
+  if (!app) return;
+  const container = document.getElementById('viewerContainer');
+  const prevTop = container ? container.scrollTop : 0;
+  const prevLeft = container ? container.scrollLeft : 0;
+  const prevScale = app.pdfViewer ? app.pdfViewer.currentScaleValue : 'page-width';
+  currentPdfUrl = newUrl || currentPdfUrl;
+  await app.open({ url: currentPdfUrl });
+  const restore = () => {
+    if (app.pdfViewer && prevScale) app.pdfViewer.currentScaleValue = prevScale;
+    if (container) {
+      container.scrollTop = prevTop;
+      container.scrollLeft = prevLeft;
+    }
+    applyTheme(currentTheme);
+  };
+  app.eventBus.on('pagesinit', restore, { once: true });
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  injectOverlayStyles();
+  const waitApp = setInterval(() => {
+    const app = window.PDFViewerApplication;
+    if (!app || !app.initializedPromise) return;
+    clearInterval(waitApp);
+    app.initializedPromise.then(() => {
+      applyTheme(currentTheme);
+      if (currentPdfUrl) {
+        app.open({ url: currentPdfUrl }).catch(() => {});
+      }
+      const viewerEl = document.getElementById('viewer');
+      if (viewerEl) {
+        viewerEl.addEventListener('click', ev => {
+          const coords = getPdfCoordsFromEvent(ev);
+          if (!coords) return;
+          if (ev.altKey || translationMode) {
+            const sel = window.getSelection ? window.getSelection().toString() : '';
+            void triggerPdfTranslate(coords, sel);
+            return;
+          }
+          if (synctexKeybinding === 'ctrl-click' && (ev.ctrlKey || ev.metaKey)) {
+            window.parent.postMessage({ type: 'dsh-lw-synctex-backward', ...coords }, '*');
+          }
+        });
+        viewerEl.addEventListener('dblclick', ev => {
+          const coords = getPdfCoordsFromEvent(ev);
+          if (!coords) return;
+          if (synctexKeybinding === 'double-click') {
+            window.parent.postMessage({ type: 'dsh-lw-synctex-backward', ...coords }, '*');
+          }
+        });
+      }
+    });
+  }, 50);
+});
+
+window.addEventListener('message', ev => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'dsh-lw-reload-pdf') {
+    void reloadPdfPreserveScroll(msg.url);
+  } else if (msg.type === 'dsh-lw-theme') {
+    applyTheme(msg.theme);
+  } else if (msg.type === 'dsh-lw-translation-mode') {
+    translationMode = Boolean(msg.enabled);
+    if (!translationMode) {
+      const card = document.getElementById('dsh-pdf-translate-card');
+      if (card) card.style.display = 'none';
+    }
+  } else if (msg.type === 'dsh-lw-synctex-forward') {
+    handleSyncHighlight(msg);
+  }
+});
+`
+}
+
+function buildHtmlPreviewHead(theme: string, translationEnabled: boolean, workspace: string): string {
+  return `
+<style id="dsh-lw-html-theme">
+  :root {
+    --dsh-bg: #ffffff;
+    --dsh-fg: #1e293b;
+    --dsh-muted: #64748b;
+    --dsh-border: #e2e8f0;
+    --dsh-tr-bg: #f8fafc;
+    --dsh-tr-border: #3b82f6;
+  }
+  body.dsh-theme-dark {
+    --dsh-bg: #18181b;
+    --dsh-fg: #e4e4e7;
+    --dsh-muted: #a1a1aa;
+    --dsh-border: #27272a;
+    --dsh-tr-bg: #27272a;
+    --dsh-tr-border: #60a5fa;
+  }
+  body.dsh-theme-sepia {
+    --dsh-bg: #f8f2e4;
+    --dsh-fg: #3c2f23;
+    --dsh-muted: #786652;
+    --dsh-border: #e4d8be;
+    --dsh-tr-bg: #efe6d2;
+    --dsh-tr-border: #b45309;
+  }
+  body {
+    background: var(--dsh-bg);
+    color: var(--dsh-fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Serif SC", Georgia, serif;
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 24px 28px 64px;
+    line-height: 1.72;
+  }
+  img, figure { max-width: 100%; height: auto; }
+  figure { margin: 20px auto; text-align: center; }
+  figcaption { color: var(--dsh-muted); font-size: 0.9em; margin-top: 8px; }
+  pre, code { background: var(--dsh-tr-bg); border-radius: 4px; padding: 2px 5px; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  th, td { border: 1px solid var(--dsh-border); padding: 6px 10px; }
+  .dsh-tr-block {
+    margin: 6px 0 14px;
+    padding: 8px 12px;
+    background: var(--dsh-tr-bg);
+    border-left: 3px solid var(--dsh-tr-border);
+    border-radius: 0 6px 6px 0;
+    font-size: 0.94em;
+    color: var(--dsh-fg);
+  }
+  .dsh-tr-badge {
+    font-size: 10px;
+    color: var(--dsh-muted);
+    margin-left: 6px;
+  }
+  h1, h2, h3, h4 { cursor: pointer; }
+</style>
+<script>
+(function() {
+  const WORKSPACE = ${JSON.stringify(workspace)};
+  let translating = false;
+  let translationActive = ${JSON.stringify(translationEnabled)};
+
+  function applyTheme(t) {
+    document.body.classList.remove('dsh-theme-normal', 'dsh-theme-dark', 'dsh-theme-sepia');
+    document.body.classList.add('dsh-theme-' + (t || 'normal'));
+  }
+
+  async function runTranslation() {
+    if (translating || !translationActive) return;
+    translating = true;
+    try {
+      const targets = Array.from(document.querySelectorAll('h1, h2, h3, h4, p, li, figcaption'))
+        .filter(el => !el.classList.contains('dsh-tr-block') && !el.dataset.dshTranslated && el.textContent && el.textContent.trim().length > 3);
+      const batchSize = 6;
+      for (let i = 0; i < targets.length; i += batchSize) {
+        if (!translationActive) break;
+        const batch = targets.slice(i, i + batchSize);
+        const parts = batch.map(el => el.textContent.trim());
+        const resp = await fetch('${API_ROUTES.translate}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parts, workspace: WORKSPACE }),
+        });
+        if (!resp.ok) break;
+        const data = await resp.json();
+        const translated = data.translatedParts || [];
+        batch.forEach((el, idx) => {
+          const text = translated[idx];
+          if (!text || text === parts[idx]) return;
+          el.dataset.dshTranslated = '1';
+          const box = document.createElement('div');
+          box.className = 'dsh-tr-block';
+          box.textContent = text;
+          if (data.fallback) {
+            const b = document.createElement('span');
+            b.className = 'dsh-tr-badge';
+            b.textContent = '[fallback]';
+            box.appendChild(b);
+          }
+          el.insertAdjacentElement('afterend', box);
+        });
+      }
+    } catch (e) {
+      console.warn('[dsh-latex-workshop] HTML translation error:', e);
+    } finally {
+      translating = false;
+    }
+  }
+
+  function clearTranslation() {
+    document.querySelectorAll('.dsh-tr-block').forEach(el => el.remove());
+    document.querySelectorAll('[data-dsh-translated]').forEach(el => { delete el.dataset.dshTranslated; });
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    applyTheme(${JSON.stringify(theme)});
+    if (translationActive) void runTranslation();
+    document.body.addEventListener('click', ev => {
+      const heading = ev.target && ev.target.closest ? ev.target.closest('h1, h2, h3, h4') : null;
+      if (heading) {
+        window.parent.postMessage({ type: 'dsh-lw-html-heading-click', title: heading.textContent.trim() }, '*');
+      }
+    });
+  });
+
+  window.addEventListener('message', ev => {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'dsh-lw-theme') {
+      applyTheme(msg.theme);
+    } else if (msg.type === 'dsh-lw-translation-mode') {
+      translationActive = Boolean(msg.enabled);
+      if (translationActive) void runTranslation();
+      else clearTranslation();
+    } else if (msg.type === 'dsh-lw-scroll-heading' && msg.title) {
+      const needle = String(msg.title).toLowerCase();
+      const match = Array.from(document.querySelectorAll('h1, h2, h3, h4')).find(h => h.textContent.toLowerCase().includes(needle));
+      if (match) match.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  });
+})();
+</script>`
+}

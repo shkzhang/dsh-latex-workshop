@@ -1,0 +1,341 @@
+/**
+ * CodeMirror 6 LaTeX editor with:
+ * - Custom LaTeX StreamLanguage highlighting (commands, math, comments, braces, sections)
+ * - Context-aware autocomplete (\cmd, \begin{env}, \ref{lbl}, \cite{key}, \usepackage{pkg}, \input{file})
+ * - Inline diagnostics squiggles & hover tooltips from LaTeX/BibTeX/ChkTeX/DuplicateLabel
+ * - Cmd/Ctrl+S save & Cmd/Ctrl+Click (or Alt+J) SyncTeX forward jump
+ */
+import { useEffect, useRef } from 'react'
+import { EditorState, Compartment } from '@codemirror/state'
+import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection } from '@codemirror/view'
+import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
+import { StreamLanguage, syntaxHighlighting, defaultHighlightStyle, bracketMatching, foldGutter } from '@codemirror/language'
+import { autocompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
+import { linter, lintGutter, type Diagnostic as CmDiagnostic } from '@codemirror/lint'
+import type { CompletionEntry, LatexDiagnostic } from '../../shared/types.js'
+
+export interface LatexCodeEditorProps {
+  filePath: string
+  content: string
+  fontSize?: number
+  wordWrap?: boolean
+  diagnostics: LatexDiagnostic[]
+  completions: {
+    commands: CompletionEntry[]
+    environments: CompletionEntry[]
+    packages: CompletionEntry[]
+    references: CompletionEntry[]
+    citations: CompletionEntry[]
+    files: CompletionEntry[]
+  }
+  jumpTo?: { line: number; column: number; seq: number } | null
+  insertSnippet?: { text: string; seq: number } | null
+  onChange: (next: string) => void
+  onSave: () => void
+  onSyncForward?: (line: number, column: number) => void
+}
+
+const latexStreamLanguage = StreamLanguage.define<{ inMath: boolean }>({
+  startState: () => ({ inMath: false }),
+  token(stream, state) {
+    if (stream.match(/^%.*/)) return 'comment'
+    if (stream.match(/^\$\$/)) {
+      state.inMath = !state.inMath
+      return 'string'
+    }
+    if (stream.match(/^\$/)) {
+      state.inMath = !state.inMath
+      return 'string'
+    }
+    if (stream.match(/^\\(?:section|subsection|subsubsection|chapter|part|title|author)\*?\b/)) {
+      return 'heading'
+    }
+    if (stream.match(/^\\(?:begin|end)\b/)) {
+      return 'keyword'
+    }
+    if (stream.match(/^\\(?:usepackage|documentclass|input|include|subfile|bibliography|addbibresource|cite[a-z]*|ref|eqref|autoref|cref|label)\b/)) {
+      return 'atom'
+    }
+    if (stream.match(/^\\[a-zA-Z@]+\*?/)) {
+      return 'tagName'
+    }
+    if (stream.match(/^\\./)) {
+      return 'escape'
+    }
+    if (stream.match(/^[{}[\]]/)) {
+      return 'bracket'
+    }
+    if (stream.match(/^[&~^_]/)) {
+      return 'operator'
+    }
+    stream.next()
+    return state.inMath ? 'number' : null
+  },
+})
+
+export function LatexCodeEditor({
+  filePath,
+  content,
+  fontSize = 13,
+  wordWrap = true,
+  diagnostics,
+  completions,
+  jumpTo,
+  insertSnippet,
+  onChange,
+  onSave,
+  onSyncForward,
+}: LatexCodeEditorProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const viewRef = useRef<EditorView | null>(null)
+  const onChangeRef = useRef(onChange)
+  const onSaveRef = useRef(onSave)
+  const onSyncRef = useRef(onSyncForward)
+  const diagnosticsRef = useRef(diagnostics)
+  const completionsRef = useRef(completions)
+  const wrapCompartment = useRef(new Compartment())
+  const themeCompartment = useRef(new Compartment())
+  const applyingExternal = useRef(false)
+
+  onChangeRef.current = onChange
+  onSaveRef.current = onSave
+  onSyncRef.current = onSyncForward
+  diagnosticsRef.current = diagnostics
+  completionsRef.current = completions
+
+  useEffect(() => {
+    const container = hostRef.current
+    if (!container) return
+
+    const completionSource = (ctx: CompletionContext): CompletionResult | null => {
+      const line = ctx.state.doc.lineAt(ctx.pos)
+      const before = line.text.slice(0, ctx.pos - line.from)
+      const cat = completionsRef.current
+
+      // \ref{...} / \eqref{...} / \cref{...}
+      const refMatch = /\\(?:[a-zA-Z]*ref)\{([^}]*)$/.exec(before)
+      if (refMatch) {
+        return {
+          from: ctx.pos - refMatch[1]!.length,
+          options: cat.references.map(e => ({ label: e.label, detail: e.detail, type: 'variable' })),
+        }
+      }
+      // \cite{...} / \citep{...} / \citet{...}
+      const citeMatch = /\\(?:[a-zA-Z]*cite[a-zA-Z]*)\{(?:[^},]*,)*\s*([^},]*)$/.exec(before)
+      if (citeMatch) {
+        return {
+          from: ctx.pos - citeMatch[1]!.length,
+          options: cat.citations.map(e => ({ label: e.label, detail: e.detail, info: e.documentation, type: 'constant' })),
+        }
+      }
+      // \begin{...}
+      const envMatch = /\\begin\{([^}]*)$/.exec(before)
+      if (envMatch) {
+        return {
+          from: ctx.pos - envMatch[1]!.length,
+          options: cat.environments.map(e => ({ label: e.label, detail: e.detail, type: 'class' })),
+        }
+      }
+      // \usepackage{...}
+      const pkgMatch = /\\usepackage(?:\[[^\]]*\])?\{(?:[^},]*,)*\s*([^},]*)$/.exec(before)
+      if (pkgMatch) {
+        return {
+          from: ctx.pos - pkgMatch[1]!.length,
+          options: cat.packages.map(e => ({ label: e.label, detail: e.detail, type: 'namespace' })),
+        }
+      }
+      // \input{...} / \include{...}
+      const inpMatch = /\\(?:input|include|subfile)\{([^}]*)$/.exec(before)
+      if (inpMatch) {
+        return {
+          from: ctx.pos - inpMatch[1]!.length,
+          options: cat.files.map(e => ({ label: e.label, apply: e.insertText, detail: e.detail, type: 'text' })),
+        }
+      }
+      // General \command
+      const cmdMatch = /\\[a-zA-Z@]*$/.exec(before)
+      if (cmdMatch && (cmdMatch[0].length >= 2 || ctx.explicit)) {
+        return {
+          from: ctx.pos - cmdMatch[0].length,
+          options: cat.commands.slice(0, 400).map(e => ({
+            label: e.label,
+            apply: e.insertText,
+            detail: e.detail,
+            info: e.documentation,
+            type: 'function',
+          })),
+        }
+      }
+      return null
+    }
+
+    const diagLinter = linter(view => {
+      const list = diagnosticsRef.current
+      const cmList: CmDiagnostic[] = []
+      for (const d of list) {
+        const lineNum = Math.max(1, Math.min(view.state.doc.lines, d.line))
+        const lineObj = view.state.doc.line(lineNum)
+        cmList.push({
+          from: lineObj.from,
+          to: lineObj.to,
+          severity: d.severity === 'error' ? 'error' : d.severity === 'warning' ? 'warning' : 'info',
+          source: d.source,
+          message: d.message,
+        })
+      }
+      return cmList
+    }, { delay: 300 })
+
+    const state = EditorState.create({
+      doc: content,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        drawSelection(),
+        history(),
+        foldGutter(),
+        bracketMatching(),
+        highlightSelectionMatches(),
+        latexStreamLanguage,
+        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        autocompletion({ override: [completionSource] }),
+        lintGutter(),
+        diagLinter,
+        wrapCompartment.current.of(wordWrap ? EditorView.lineWrapping : []),
+        themeCompartment.current.of(buildEditorTheme(fontSize)),
+        keymap.of([
+          {
+            key: 'Mod-s',
+            run: () => {
+              onSaveRef.current()
+              return true
+            },
+          },
+          {
+            key: 'Mod-Alt-j',
+            run: view => {
+              const pos = view.state.selection.main.head
+              const line = view.state.doc.lineAt(pos)
+              onSyncRef.current?.(line.number, pos - line.from)
+              return true
+            },
+          },
+          indentWithTab,
+          ...defaultKeymap,
+          ...historyKeymap,
+          ...searchKeymap,
+        ]),
+        EditorView.domEventHandlers({
+          click: (ev, view) => {
+            if (ev.metaKey || ev.ctrlKey) {
+              const pos = view.posAtCoords({ x: ev.clientX, y: ev.clientY })
+              if (pos !== null) {
+                const line = view.state.doc.lineAt(pos)
+                onSyncRef.current?.(line.number, pos - line.from)
+              }
+            }
+            return false
+          },
+        }),
+        EditorView.updateListener.of(update => {
+          if (update.docChanged && !applyingExternal.current) {
+            onChangeRef.current(update.state.doc.toString())
+          }
+        }),
+      ],
+    })
+
+    const view = new EditorView({ state, parent: container })
+    viewRef.current = view
+
+    return () => {
+      view.destroy()
+      viewRef.current = null
+    }
+    // Recreate editor cleanly when switching filePath so undo history stays per-file
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filePath])
+
+  // Sync external content updates (e.g. reload from disk, formatter, Agent edits)
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    const cur = view.state.doc.toString()
+    if (cur === content) return
+    applyingExternal.current = true
+    try {
+      view.dispatch({
+        changes: { from: 0, to: cur.length, insert: content },
+      })
+    } finally {
+      applyingExternal.current = false
+    }
+  }, [content])
+
+  // Update fontSize & wordWrap dynamically
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    view.dispatch({
+      effects: [
+        wrapCompartment.current.reconfigure(wordWrap ? EditorView.lineWrapping : []),
+        themeCompartment.current.reconfigure(buildEditorTheme(fontSize)),
+      ],
+    })
+  }, [fontSize, wordWrap])
+
+  // Jump to line on SyncTeX backward / Outline / Diagnostic click
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view || !jumpTo) return
+    const lineNum = Math.max(1, Math.min(view.state.doc.lines, jumpTo.line))
+    const lineObj = view.state.doc.line(lineNum)
+    const pos = Math.min(lineObj.to, lineObj.from + Math.max(0, jumpTo.column))
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: 'center' }),
+    })
+    view.focus()
+  }, [jumpTo?.seq])
+
+  // Insert snippet or math symbol at cursor
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view || !insertSnippet) return
+    const sel = view.state.selection.main
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: insertSnippet.text },
+      selection: { anchor: sel.from + insertSnippet.text.length },
+    })
+    view.focus()
+  }, [insertSnippet?.seq])
+
+  return <div ref={hostRef} className="dsh-lw-editor-wrap" />
+}
+
+function buildEditorTheme(fontSize: number) {
+  return EditorView.theme({
+    '&': {
+      height: '100%',
+      fontSize: `${fontSize}px`,
+      backgroundColor: 'var(--lw-bg)',
+      color: 'var(--lw-fg)',
+    },
+    '.cm-gutters': {
+      backgroundColor: 'var(--lw-bg-subtle)',
+      color: 'var(--lw-fg-muted)',
+      borderRight: '1px solid var(--lw-border)',
+    },
+    '.cm-activeLine': {
+      backgroundColor: 'rgba(59, 130, 246, 0.08)',
+    },
+    '.cm-activeLineGutter': {
+      backgroundColor: 'rgba(59, 130, 246, 0.14)',
+    },
+    '.cm-cursor': {
+      borderLeftColor: 'var(--lw-accent)',
+    },
+  })
+}

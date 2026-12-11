@@ -1,0 +1,143 @@
+import * as fs from 'node:fs'
+import * as http from 'node:http'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import WebSocket from 'ws'
+import { API_ROUTES, WS_PATH } from '../src/shared/routes.js'
+import { CompletionCatalog } from '../src/engine/completion/catalog.js'
+import { TranslationService } from '../src/engine/translate/translation.js'
+import { WorkspaceManager } from '../src/engine/workspace-manager.js'
+import { LatexConfigStore } from '../src/host/config-store.js'
+import { PreviewServer } from '../src/host/preview-server.js'
+import { mountHostRoutes } from '../src/host/routes.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const PLUGIN_ROOT = path.resolve(__dirname, '..')
+
+describe('Host HTTP & WebSocket routes end-to-end', () => {
+  let server: http.Server
+  let baseUrl: string
+  let wsBaseUrl: string
+  let tmpHome: string
+  let tmpWs: string
+  let disposeRoutes: () => void
+  let wsManager: WorkspaceManager
+
+  beforeAll(async () => {
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-home-'))
+    tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-ws-'))
+    fs.writeFileSync(path.join(tmpWs, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nHello\\label{sec:intro}\n\\end{document}\n')
+
+    const configStore = new LatexConfigStore(tmpHome)
+    const previewServer = new PreviewServer(PLUGIN_ROOT)
+    const completionCatalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
+    const translationService = new TranslationService()
+
+    const prefixHandlers = new Map<string, (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>>()
+    const upgradeHandlers = new Map<string, (req: http.IncomingMessage, socket: any, head: Buffer) => void | Promise<void>>()
+
+    let broadcastFn: any = () => {}
+    wsManager = new WorkspaceManager(ws => configStore.getConfig(ws), ev => broadcastFn(ev))
+
+    const mounted = mountHostRoutes({
+      webServer: {
+        register: route => {
+          prefixHandlers.set(route.path, route.handler)
+          return () => { prefixHandlers.delete(route.path) }
+        },
+        registerUpgrade: route => {
+          upgradeHandlers.set(route.path, route.handler)
+          return () => { upgradeHandlers.delete(route.path) }
+        },
+      },
+      workspaceManager: wsManager,
+      configStore,
+      previewServer,
+      translationService,
+      completionCatalog,
+    })
+    broadcastFn = mounted.broadcast
+    disposeRoutes = mounted.dispose
+
+    server = http.createServer(async (req, res) => {
+      const p = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      for (const [prefix, handler] of prefixHandlers) {
+        if (p === prefix || p.startsWith(prefix + '/')) {
+          await handler(req, res)
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    server.on('upgrade', (req, socket, head) => {
+      const p = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      const handler = upgradeHandlers.get(p)
+      if (handler) void handler(req, socket, head)
+      else socket.destroy()
+    })
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address() as { port: number }
+    baseUrl = `http://127.0.0.1:${addr.port}`
+    wsBaseUrl = `ws://127.0.0.1:${addr.port}`
+  })
+
+  afterAll(async () => {
+    disposeRoutes()
+    wsManager.disposeAll()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+    fs.rmSync(tmpWs, { recursive: true, force: true })
+  })
+
+  it('serves env check, config CRUD, project snapshot, file read/write, and completions', async () => {
+    const envRes = await fetch(`${baseUrl}${API_ROUTES.envCheck}`).then(r => r.json()) as { tools: unknown[] }
+    expect(envRes.tools.length).toBeGreaterThan(10)
+
+    const projRes = await fetch(`${baseUrl}${API_ROUTES.project}?workspace=${encodeURIComponent(tmpWs)}`).then(r => r.json()) as { rootFile: string; outline: Array<{ label: string }> }
+    expect(projRes.rootFile).toContain('main.tex')
+    expect(projRes.outline[0]?.label).toBe('Intro')
+
+    const readRes = await fetch(`${baseUrl}${API_ROUTES.fileRead}?workspace=${encodeURIComponent(tmpWs)}&file=${encodeURIComponent(path.join(tmpWs, 'main.tex'))}`).then(r => r.json()) as { content: string }
+    expect(readRes.content).toContain('\\section{Intro}')
+
+    const compRes = await fetch(`${baseUrl}${API_ROUTES.completions}?workspace=${encodeURIComponent(tmpWs)}`).then(r => r.json()) as { commands: unknown[]; references: Array<{ label: string }> }
+    expect(compRes.commands.length).toBeGreaterThan(50)
+    expect(compRes.references.some(r => r.label === 'sec:intro')).toBe(true)
+
+    const saveCfg = await fetch(`${baseUrl}${API_ROUTES.config}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'global', patch: { 'dsh.sidebar.openMode': 'workbench-tabs' } }),
+    }).then(r => r.json()) as { config: Record<string, unknown> }
+    expect(saveCfg.config['dsh.sidebar.openMode']).toBe('workbench-tabs')
+  })
+
+  it('serves PDF.js viewer HTML, custom DSH bridge script, and pdf.mjs', async () => {
+    const html = await fetch(`${baseUrl}${API_ROUTES.viewerHtml}`).then(r => r.text())
+    expect(html).toContain('PDF.js viewer')
+    const bridge = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/out/viewer/latexworkshop.js`).then(r => r.text())
+    expect(bridge).toContain('dsh-lw-reload-pdf')
+    const pdfjs = await fetch(`${baseUrl}/dsh-latex-workshop/viewer/build/pdf.mjs`)
+    expect(pdfjs.status).toBe(200)
+  })
+
+  it('streams initial workspace snapshot over WebSocket upgrade', async () => {
+    const msg = await new Promise<any>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}${WS_PATH}?workspace=${encodeURIComponent(tmpWs)}`)
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'subscribe', workspace: tmpWs }))
+      })
+      ws.on('message', data => {
+        ws.close()
+        resolve(JSON.parse(data.toString('utf-8')))
+      })
+      ws.on('error', reject)
+    })
+    expect(msg.type).toBe('snapshot')
+    expect(msg.snapshot.rootFile).toContain('main.tex')
+  })
+})

@@ -1,0 +1,644 @@
+/**
+ * Client HTTP + WebSocket API and shared per-workspace reactive store (`WorkspaceClientStore`).
+ * Synchronizes multi-file buffers, activeFile, rootFile, viewMode, splitRatio, build status,
+ * diagnostics, and SyncTeX jumps across Right Sidebar tabs and the Conversation View tab.
+ */
+import { API_ROUTES, WS_PATH } from '../shared/routes.js'
+import { DEFAULT_CONFIG } from '../shared/defaults.js'
+import type {
+  CheckCitesResult,
+  CompletionEntry,
+  LatexDiagnostic,
+  LatexWorkshopConfig,
+  PreviewTheme,
+  SyncTexBackwardResult,
+  SyncTexForwardResult,
+  ToolEnvCheck,
+  TranslationEngineName,
+  ViewMode,
+  WordCountResult,
+  WorkspaceProjectSnapshot,
+  WsServerEvent,
+} from '../shared/types.js'
+
+export interface OpenFileBuffer {
+  path: string
+  content: string
+  savedContent: string
+  mtimeMs: number
+  dirty: boolean
+  externalChanged: boolean
+  loading: boolean
+}
+
+export interface JumpTarget {
+  file: string
+  line: number
+  column: number
+  seq: number
+}
+
+export interface SyncForwardEvent {
+  pdfFile: string
+  page: number
+  x: number
+  y: number
+  seq: number
+}
+
+export interface WorkspaceUiState {
+  workspace: string
+  snapshot: WorkspaceProjectSnapshot | null
+  config: LatexWorkshopConfig
+  openFiles: string[]
+  buffers: Record<string, OpenFileBuffer>
+  activeFile: string | null
+  viewMode: ViewMode
+  splitRatio: number
+  previewTheme: PreviewTheme
+  translationEnabled: boolean
+  pdfRev: number
+  htmlRev: number
+  logs: string[]
+  jumpTarget: JumpTarget | null
+  syncForward: SyncForwardEvent | null
+  completions: {
+    commands: CompletionEntry[]
+    environments: CompletionEntry[]
+    packages: CompletionEntry[]
+    symbols: CompletionEntry[]
+    snippets: CompletionEntry[]
+    references: CompletionEntry[]
+    citations: CompletionEntry[]
+    files: CompletionEntry[]
+  }
+  wordcount: WordCountResult | null
+  checkcites: CheckCitesResult | null
+  toast: string | null
+  loading: boolean
+}
+
+type Listener = () => void
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init)
+  const data = (await resp.json().catch(() => ({}))) as T & { error?: string }
+  if (!resp.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`)
+  }
+  return data
+}
+
+export const latexApi = {
+  getProject: (workspace: string, activeFile?: string) => {
+    const qs = new URLSearchParams({ workspace })
+    if (activeFile) qs.set('activeFile', activeFile)
+    return fetchJson<WorkspaceProjectSnapshot>(`${API_ROUTES.project}?${qs.toString()}`)
+  },
+  setActiveFile: (workspace: string, activeFile: string) =>
+    fetchJson<WorkspaceProjectSnapshot>(API_ROUTES.project, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, activeFile }),
+    }),
+  setRootFile: (workspace: string, rootFile: string | null, locked = true) =>
+    fetchJson<WorkspaceProjectSnapshot>(API_ROUTES.rootSet, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, rootFile, locked }),
+    }),
+  readFile: (workspace: string, file: string) => {
+    const qs = new URLSearchParams({ workspace, file })
+    return fetchJson<{ path: string; content: string; mtimeMs: number }>(`${API_ROUTES.fileRead}?${qs.toString()}`)
+  },
+  writeFile: (workspace: string, file: string, content: string, build = false) =>
+    fetchJson<{ path: string; mtimeMs: number }>(API_ROUTES.fileWrite, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, file, content, build }),
+    }),
+  build: (workspace: string, opts: { target?: 'pdf' | 'html' | 'both'; recipeName?: string; htmlRecipeName?: string; rootFile?: string } = {}) =>
+    fetchJson<{ success: boolean; error?: string; durationMs: number; diagnostics: LatexDiagnostic[] }>(API_ROUTES.build, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, ...opts }),
+    }),
+  stop: (workspace: string) =>
+    fetchJson<{ ok: boolean }>(API_ROUTES.stop, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace }),
+    }),
+  clean: (workspace: string) =>
+    fetchJson<{ removed: string[]; method: string }>(API_ROUTES.clean, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace }),
+    }),
+  lint: (workspace: string, file?: string) =>
+    fetchJson<{ diagnostics: LatexDiagnostic[] }>(API_ROUTES.lint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, file }),
+    }),
+  format: (workspace: string, file: string, content: string) =>
+    fetchJson<{ formatted: string; formatter: string; changed: boolean }>(API_ROUTES.format, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, file, content }),
+    }),
+  wordcount: (workspace: string) =>
+    fetchJson<WordCountResult>(API_ROUTES.wordcount, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace }),
+    }),
+  checkcites: (workspace: string) =>
+    fetchJson<CheckCitesResult>(API_ROUTES.checkcites, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace }),
+    }),
+  synctexForward: (workspace: string, file: string, line: number, column = 0) =>
+    fetchJson<SyncTexForwardResult>(API_ROUTES.synctexForward, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, file, line, column }),
+    }),
+  synctexBackward: (workspace: string, page: number, x: number, y: number, pdfFile?: string) =>
+    fetchJson<SyncTexBackwardResult>(API_ROUTES.synctexBackward, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, page, x, y, pdfFile }),
+    }),
+  getCompletions: (workspace: string) => {
+    const qs = new URLSearchParams({ workspace })
+    return fetchJson<WorkspaceUiState['completions']>(`${API_ROUTES.completions}?${qs.toString()}`)
+  },
+  getConfig: (workspace?: string) => {
+    const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''
+    return fetchJson<{ config: LatexWorkshopConfig; scope: string }>(`${API_ROUTES.config}${qs}`)
+  },
+  exportVsCodeConfig: (workspace?: string) => {
+    const qs = new URLSearchParams({ format: 'vscode' })
+    if (workspace) qs.set('workspace', workspace)
+    return fetchJson<Record<string, unknown>>(`${API_ROUTES.config}?${qs.toString()}`)
+  },
+  saveConfig: (patch: Partial<LatexWorkshopConfig>, scope: 'global' | 'workspace' = 'global', workspace?: string) =>
+    fetchJson<{ config: LatexWorkshopConfig }>(API_ROUTES.config, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope, workspace, patch }),
+    }),
+  importVsCodeConfig: (settings: Record<string, unknown>, workspace?: string) =>
+    fetchJson<{ config: LatexWorkshopConfig; importedKeys: string[] }>(API_ROUTES.configImport, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ settings, workspace }),
+    }),
+  testTranslation: (engine: TranslationEngineName, isFallback = false, configOverride?: Partial<LatexWorkshopConfig>, workspace?: string) =>
+    fetchJson<{ ok: boolean; sample?: string; latencyMs: number; error?: string }>(API_ROUTES.translateTest, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine, isFallback, configOverride, workspace }),
+    }),
+  envCheck: () => fetchJson<{ tools: ToolEnvCheck[] }>(API_ROUTES.envCheck),
+}
+
+class WorkspaceClientStore {
+  private state: WorkspaceUiState
+  private listeners = new Set<Listener>()
+  private ws: WebSocket | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private seq = 1
+  private initialized = false
+  private toastTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(workspace: string) {
+    const saved = readPersistedLayout(workspace)
+    this.state = {
+      workspace,
+      snapshot: null,
+      config: structuredClone(DEFAULT_CONFIG),
+      openFiles: [],
+      buffers: {},
+      activeFile: null,
+      viewMode: saved?.viewMode ?? 'latex-pdf',
+      splitRatio: saved?.splitRatio ?? 0.5,
+      previewTheme: saved?.previewTheme ?? 'normal',
+      translationEnabled: saved?.translationEnabled ?? false,
+      pdfRev: 1,
+      htmlRev: 1,
+      logs: [],
+      jumpTarget: null,
+      syncForward: null,
+      completions: { commands: [], environments: [], packages: [], symbols: [], snippets: [], references: [], citations: [], files: [] },
+      wordcount: null,
+      checkcites: null,
+      toast: null,
+      loading: true,
+    }
+  }
+
+  getSnapshot = (): WorkspaceUiState => this.state
+
+  subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener)
+    if (!this.initialized) {
+      this.initialized = true
+      void this.bootstrap()
+    }
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  private emit(): void {
+    for (const l of this.listeners) l()
+  }
+
+  private setState(updater: (prev: WorkspaceUiState) => WorkspaceUiState): void {
+    this.state = updater(this.state)
+    this.emit()
+  }
+
+  showToast(msg: string, ms = 2600): void {
+    if (this.toastTimer) clearTimeout(this.toastTimer)
+    this.setState(s => ({ ...s, toast: msg }))
+    this.toastTimer = setTimeout(() => {
+      this.setState(s => ({ ...s, toast: null }))
+    }, ms)
+  }
+
+  async bootstrap(): Promise<void> {
+    this.connectWs()
+    try {
+      const [cfgRes, snap, comps] = await Promise.all([
+        latexApi.getConfig(this.state.workspace),
+        latexApi.getProject(this.state.workspace),
+        latexApi.getCompletions(this.state.workspace).catch(() => this.state.completions),
+      ])
+      this.setState(s => ({
+        ...s,
+        config: cfgRes.config,
+        snapshot: snap,
+        logs: snap.recentLogs,
+        completions: comps,
+        loading: false,
+      }))
+      const initialFile = this.state.activeFile ?? snap.activeFile ?? snap.rootFile ?? snap.files[0]?.path ?? null
+      if (initialFile) {
+        await this.openFile(initialFile)
+      }
+    } catch (err) {
+      this.setState(s => ({ ...s, loading: false }))
+      this.showToast(err instanceof Error ? err.message : String(err), 4000)
+    }
+  }
+
+  async openFile(filePath: string, jumpLine?: number, jumpCol = 0): Promise<void> {
+    const existing = this.state.buffers[filePath]
+    this.setState(s => {
+      const openFiles = s.openFiles.includes(filePath) ? s.openFiles : [...s.openFiles, filePath]
+      const jumpTarget = jumpLine ? { file: filePath, line: jumpLine, column: jumpCol, seq: ++this.seq } : s.jumpTarget
+      return {
+        ...s,
+        openFiles,
+        activeFile: filePath,
+        jumpTarget,
+        buffers: existing
+          ? s.buffers
+          : {
+              ...s.buffers,
+              [filePath]: {
+                path: filePath,
+                content: '',
+                savedContent: '',
+                mtimeMs: 0,
+                dirty: false,
+                externalChanged: false,
+                loading: true,
+              },
+            },
+      }
+    })
+
+    // Inform Host so activeFile & auto-root resolution stay in sync
+    latexApi.setActiveFile(this.state.workspace, filePath)
+      .then(snap => this.setState(s => ({ ...s, snapshot: snap })))
+      .catch(() => {})
+
+    if (!existing || existing.loading) {
+      try {
+        const res = await latexApi.readFile(this.state.workspace, filePath)
+        this.setState(s => ({
+          ...s,
+          buffers: {
+            ...s.buffers,
+            [filePath]: {
+              path: filePath,
+              content: res.content,
+              savedContent: res.content,
+              mtimeMs: res.mtimeMs,
+              dirty: false,
+              externalChanged: false,
+              loading: false,
+            },
+          },
+        }))
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : String(err), 3500)
+      }
+    }
+  }
+
+  closeFile(filePath: string): void {
+    this.setState(s => {
+      const openFiles = s.openFiles.filter(f => f !== filePath)
+      const nextActive = s.activeFile === filePath ? (openFiles[openFiles.length - 1] ?? null) : s.activeFile
+      return { ...s, openFiles, activeFile: nextActive }
+    })
+  }
+
+  updateBufferContent(filePath: string, content: string): void {
+    this.setState(s => {
+      const cur = s.buffers[filePath]
+      if (!cur) return s
+      return {
+        ...s,
+        buffers: {
+          ...s.buffers,
+          [filePath]: {
+            ...cur,
+            content,
+            dirty: content !== cur.savedContent,
+          },
+        },
+      }
+    })
+  }
+
+  async saveFile(filePath: string, triggerBuild = false): Promise<boolean> {
+    const buf = this.state.buffers[filePath]
+    if (!buf) return false
+    try {
+      const res = await latexApi.writeFile(this.state.workspace, filePath, buf.content, triggerBuild)
+      this.setState(s => {
+        const latest = s.buffers[filePath]
+        if (!latest) return s
+        return {
+          ...s,
+          buffers: {
+            ...s.buffers,
+            [filePath]: {
+              ...latest,
+              savedContent: buf.content,
+              mtimeMs: res.mtimeMs,
+              dirty: latest.content !== buf.content,
+              externalChanged: false,
+            },
+          },
+        }
+      })
+      return true
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+      return false
+    }
+  }
+
+  async reloadFileFromDisk(filePath: string): Promise<void> {
+    try {
+      const res = await latexApi.readFile(this.state.workspace, filePath)
+      this.setState(s => ({
+        ...s,
+        buffers: {
+          ...s.buffers,
+          [filePath]: {
+            path: filePath,
+            content: res.content,
+            savedContent: res.content,
+            mtimeMs: res.mtimeMs,
+            dirty: false,
+            externalChanged: false,
+            loading: false,
+          },
+        },
+      }))
+    } catch { /* ignore */ }
+  }
+
+  dismissExternalChange(filePath: string): void {
+    this.setState(s => {
+      const cur = s.buffers[filePath]
+      if (!cur) return s
+      return { ...s, buffers: { ...s.buffers, [filePath]: { ...cur, externalChanged: false } } }
+    })
+  }
+
+  async build(target?: 'pdf' | 'html' | 'both', recipeName?: string): Promise<void> {
+    if (this.state.config['dsh.editor.autoSaveOnBuild']) {
+      for (const f of this.state.openFiles) {
+        if (this.state.buffers[f]?.dirty) {
+          await this.saveFile(f, false)
+        }
+      }
+    }
+    try {
+      const res = await latexApi.build(this.state.workspace, { target, recipeName })
+      if (!res.success && res.error) {
+        this.showToast(res.error, 4000)
+      }
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 4000)
+    }
+  }
+
+  async stopBuild(): Promise<void> {
+    await latexApi.stop(this.state.workspace).catch(() => {})
+  }
+
+  async setRootFile(rootFile: string | null, locked = true): Promise<void> {
+    const snap = await latexApi.setRootFile(this.state.workspace, rootFile, locked)
+    this.setState(s => ({ ...s, snapshot: snap }))
+  }
+
+  async formatFile(filePath: string): Promise<void> {
+    const buf = this.state.buffers[filePath]
+    if (!buf) return
+    const res = await latexApi.format(this.state.workspace, filePath, buf.content)
+    if (res.changed) {
+      this.updateBufferContent(filePath, res.formatted)
+      this.showToast(`Formatted via ${res.formatter}`)
+    } else {
+      this.showToast(`No changes (${res.formatter})`)
+    }
+  }
+
+  async runClean(): Promise<void> {
+    const res = await latexApi.clean(this.state.workspace)
+    this.showToast(`Cleaned ${res.removed.length} file(s)`)
+  }
+
+  async runWordCount(): Promise<void> {
+    const res = await latexApi.wordcount(this.state.workspace)
+    this.setState(s => ({ ...s, wordcount: res }))
+  }
+
+  async runCheckCites(): Promise<void> {
+    const res = await latexApi.checkcites(this.state.workspace)
+    this.setState(s => ({ ...s, checkcites: res }))
+  }
+
+  async synctexForward(file: string, line: number, column = 0): Promise<void> {
+    try {
+      const target = await latexApi.synctexForward(this.state.workspace, file, line, column)
+      this.setState(s => ({
+        ...s,
+        syncForward: { pdfFile: target.pdfFile, page: target.page, x: target.x, y: target.y, seq: ++this.seq },
+      }))
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3000)
+    }
+  }
+
+  setViewMode(viewMode: ViewMode): void {
+    this.setState(s => ({ ...s, viewMode }))
+    this.persistLayout()
+  }
+
+  setSplitRatio(splitRatio: number): void {
+    const clamped = Math.max(0.2, Math.min(0.8, splitRatio))
+    this.setState(s => ({ ...s, splitRatio: clamped }))
+    this.persistLayout()
+  }
+
+  setPreviewTheme(previewTheme: PreviewTheme): void {
+    this.setState(s => ({ ...s, previewTheme }))
+    this.persistLayout()
+  }
+
+  setTranslationEnabled(translationEnabled: boolean): void {
+    this.setState(s => ({ ...s, translationEnabled }))
+    this.persistLayout()
+  }
+
+  private persistLayout(): void {
+    try {
+      localStorage.setItem(layoutStorageKey(this.state.workspace), JSON.stringify({
+        viewMode: this.state.viewMode,
+        splitRatio: this.state.splitRatio,
+        previewTheme: this.state.previewTheme,
+        translationEnabled: this.state.translationEnabled,
+      }))
+    } catch { /* ignore */ }
+  }
+
+  private connectWs(): void {
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return
+    try {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const url = `${proto}//${window.location.host}${WS_PATH}?workspace=${encodeURIComponent(this.state.workspace)}`
+      const ws = new WebSocket(url)
+      this.ws = ws
+
+      ws.onmessage = ev => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as WsServerEvent
+          this.handleWsEvent(msg)
+        } catch { /* ignore */ }
+      }
+      ws.onclose = () => {
+        if (this.ws === ws) this.ws = null
+        if (this.listeners.size > 0) {
+          this.reconnectTimer = setTimeout(() => this.connectWs(), 2500)
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  private handleWsEvent(msg: WsServerEvent): void {
+    if (msg.type === 'snapshot') {
+      this.setState(s => ({ ...s, snapshot: msg.snapshot, logs: msg.snapshot.recentLogs }))
+      return
+    }
+    if (msg.type === 'log') {
+      this.setState(s => ({ ...s, logs: [...s.logs.slice(-399), msg.line] }))
+      return
+    }
+    if (msg.type === 'build-status') {
+      this.setState(s => ({
+        ...s,
+        snapshot: s.snapshot ? { ...s.snapshot, build: msg.build } : s.snapshot,
+      }))
+      return
+    }
+    if (msg.type === 'pdf-updated') {
+      this.setState(s => ({ ...s, pdfRev: s.pdfRev + 1 }))
+      return
+    }
+    if (msg.type === 'html-updated') {
+      this.setState(s => ({ ...s, htmlRev: s.htmlRev + 1 }))
+      return
+    }
+    if (msg.type === 'file-changed') {
+      const buf = this.state.buffers[msg.file]
+      if (!buf) return
+      if (Math.abs(buf.mtimeMs - msg.mtimeMs) < 50) return
+      if (!buf.dirty) {
+        // Auto-reload seamlessly when Agent edited the file and user has no unsaved edits
+        void this.reloadFileFromDisk(msg.file)
+      } else {
+        this.setState(s => ({
+          ...s,
+          buffers: { ...s.buffers, [msg.file]: { ...buf, externalChanged: true } },
+        }))
+      }
+      return
+    }
+    if (msg.type === 'synctex-forward') {
+      this.setState(s => ({
+        ...s,
+        syncForward: { ...msg.target, seq: ++this.seq },
+      }))
+      return
+    }
+    if (msg.type === 'synctex-backward') {
+      void this.openFile(msg.target.file, msg.target.line, msg.target.column)
+      return
+    }
+    if (msg.type === 'config-updated') {
+      this.setState(s => ({ ...s, config: msg.config }))
+    }
+  }
+}
+
+const stores = new Map<string, WorkspaceClientStore>()
+
+export function getWorkspaceStore(workspace: string): WorkspaceClientStore {
+  const key = workspace.replace(/\/+$/, '')
+  let store = stores.get(key)
+  if (!store) {
+    store = new WorkspaceClientStore(key)
+    stores.set(key, store)
+  }
+  return store
+}
+
+function layoutStorageKey(workspace: string): string {
+  return `dsh-latex-workshop:layout:${workspace}`
+}
+
+function readPersistedLayout(workspace: string): Partial<{
+  viewMode: ViewMode
+  splitRatio: number
+  previewTheme: PreviewTheme
+  translationEnabled: boolean
+}> | null {
+  try {
+    const raw = localStorage.getItem(layoutStorageKey(workspace))
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}

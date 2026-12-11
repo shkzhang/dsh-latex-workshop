@@ -1,0 +1,481 @@
+/**
+ * Per-workspace LaTeX project manager:
+ * - Auto-discovers root .tex files (%! TeX root, \subfiles, \documentclass, inclusion graph)
+ * - Tracks multi-file editing (activeFile vs rootFile + rootLocked)
+ * - Watches workspace .tex/.bib/.cls/.sty files via chokidar with debounced auto-build
+ * - Coordinates LatexBuilder, Outline, Diagnostics, Linters, and event listeners
+ */
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import chokidar, { type FSWatcher } from 'chokidar'
+import type {
+  LatexDiagnostic,
+  LatexWorkshopConfig,
+  OutlineNode,
+  ProjectFileEntry,
+  WorkspaceProjectSnapshot,
+  WsServerEvent,
+} from '../shared/types.js'
+import { isTexFamilyPath } from '../shared/routes.js'
+import { LatexBuilder, type BuildRunResult, type BuildTarget } from './compile/builder.js'
+import { parseMagicComments } from './compile/recipe.js'
+import { buildProjectOutline, collectIncludedTexFiles } from './parse/outline.js'
+import { runLinters } from './extras/tools.js'
+
+const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
+const MAX_RECENT_LOGS = 400
+const MAX_SCANNED_FILES = 500
+
+export type WorkspaceEventListener = (event: WsServerEvent) => void
+
+export class WorkspaceProject {
+  readonly workspace: string
+  readonly builder = new LatexBuilder()
+
+  private rootFile: string | null = null
+  private rootLocked = false
+  private activeFile: string | null = null
+  private buildDiagnostics: LatexDiagnostic[] = []
+  private lintDiagnostics: LatexDiagnostic[] = []
+  private outline: OutlineNode[] = []
+  private recentLogs: string[] = []
+  private watcher: FSWatcher | null = null
+  private autoBuildTimer: ReturnType<typeof setTimeout> | null = null
+  private lastAutoBuildAt = 0
+
+  constructor(
+    workspace: string,
+    private readonly getConfig: (workspace: string) => LatexWorkshopConfig,
+    private readonly emit: WorkspaceEventListener,
+  ) {
+    this.workspace = path.resolve(workspace)
+    this.discoverInitialRoot()
+    this.refreshDerivedState()
+    this.startWatcher()
+  }
+
+  dispose(): void {
+    if (this.autoBuildTimer) clearTimeout(this.autoBuildTimer)
+    this.builder.stopAll()
+    void this.watcher?.close()
+    this.watcher = null
+  }
+
+  getRootFile(): string | null {
+    return this.rootFile
+  }
+
+  getActiveFile(): string | null {
+    return this.activeFile
+  }
+
+  setRootFile(filePath: string | null, locked = true): WorkspaceProjectSnapshot {
+    if (filePath === null) {
+      this.rootLocked = false
+      this.discoverInitialRoot()
+    } else {
+      const abs = this.assertInsideWorkspace(filePath)
+      this.rootFile = abs
+      this.rootLocked = locked
+    }
+    this.refreshDerivedState()
+    const snap = this.getSnapshot()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: snap })
+    return snap
+  }
+
+  setActiveFile(filePath: string): WorkspaceProjectSnapshot {
+    const abs = this.assertInsideWorkspace(filePath)
+    this.activeFile = abs
+    if (!this.rootLocked) {
+      const detected = this.resolveRootForFile(abs)
+      if (detected) {
+        this.rootFile = detected
+      }
+    }
+    this.refreshDerivedState()
+    const snap = this.getSnapshot()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: snap })
+    return snap
+  }
+
+  readFile(filePath: string): { path: string; content: string; mtimeMs: number } {
+    const abs = this.assertInsideWorkspace(filePath)
+    const content = fs.readFileSync(abs, 'utf-8')
+    const stat = fs.statSync(abs)
+    return { path: abs, content, mtimeMs: stat.mtimeMs }
+  }
+
+  writeFile(filePath: string, content: string, triggerBuild = false): { path: string; mtimeMs: number } {
+    const abs = this.assertInsideWorkspace(filePath)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, content, 'utf-8')
+    const stat = fs.statSync(abs)
+
+    const config = this.getConfig(this.workspace)
+    this.lintDiagnostics = runLinters(abs, this.rootFile, config)
+    this.refreshOutline()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+
+    if (triggerBuild || config['latex.autoBuild.run'] === 'onSave') {
+      this.scheduleAutoBuild(200)
+    }
+    return { path: abs, mtimeMs: stat.mtimeMs }
+  }
+
+  async build(options: {
+    target?: BuildTarget
+    recipeName?: string
+    htmlRecipeName?: string
+    rootFile?: string
+  } = {}): Promise<BuildRunResult> {
+    if (options.rootFile) {
+      this.rootFile = this.assertInsideWorkspace(options.rootFile)
+    }
+    if (!this.rootFile) {
+      this.discoverInitialRoot()
+    }
+    if (!this.rootFile) {
+      return {
+        success: false,
+        target: options.target ?? 'pdf',
+        diagnostics: [],
+        error: 'No LaTeX root file found in workspace.',
+        durationMs: 0,
+      }
+    }
+
+    const config = this.getConfig(this.workspace)
+    const res = await this.builder.build(this.rootFile, config, {
+      target: options.target,
+      recipeName: options.recipeName,
+      htmlRecipeName: options.htmlRecipeName,
+      workspaceDir: this.workspace,
+      callbacks: {
+        onLog: (line, channel) => {
+          this.appendLog(line)
+          this.emit({ type: 'log', workspace: this.workspace, line, channel })
+        },
+        onStateChange: build => {
+          this.emit({ type: 'build-status', workspace: this.workspace, build })
+        },
+        onDiagnostics: diagnostics => {
+          this.buildDiagnostics = diagnostics
+        },
+        onPdfUpdated: (pdfPath, mtimeMs) => {
+          this.emit({ type: 'pdf-updated', workspace: this.workspace, pdfPath, mtimeMs })
+        },
+        onHtmlUpdated: (htmlPath, mtimeMs) => {
+          this.emit({ type: 'html-updated', workspace: this.workspace, htmlPath, mtimeMs })
+        },
+      },
+    })
+
+    if (this.activeFile) {
+      this.lintDiagnostics = runLinters(this.activeFile, this.rootFile, config)
+    }
+    this.refreshDerivedState()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return res
+  }
+
+  stopBuild(): void {
+    this.builder.stopAll()
+  }
+
+  runLintNow(filePath?: string): LatexDiagnostic[] {
+    const target = filePath ? this.assertInsideWorkspace(filePath) : (this.activeFile ?? this.rootFile)
+    if (!target) return []
+    const config = this.getConfig(this.workspace)
+    this.lintDiagnostics = runLinters(target, this.rootFile, config)
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return this.getAllDiagnostics()
+  }
+
+  getAllDiagnostics(): LatexDiagnostic[] {
+    return [...this.buildDiagnostics, ...this.lintDiagnostics]
+  }
+
+  getSnapshot(): WorkspaceProjectSnapshot {
+    const config = this.getConfig(this.workspace)
+    const build = this.builder.refreshArtifacts(this.rootFile, config, this.workspace)
+    const files = this.scanProjectFiles()
+    return {
+      workspace: this.workspace,
+      rootFile: this.rootFile,
+      rootLocked: this.rootLocked,
+      activeFile: this.activeFile,
+      files,
+      build,
+      diagnostics: this.getAllDiagnostics(),
+      outline: this.outline,
+      recentLogs: [...this.recentLogs],
+    }
+  }
+
+  assertInsideWorkspace(filePath: string): string {
+    const abs = path.isAbsolute(filePath) ? path.resolve(filePath) : path.resolve(this.workspace, filePath)
+    const rel = path.relative(this.workspace, abs)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`Path "${filePath}" is outside workspace "${this.workspace}"`)
+    }
+    return abs
+  }
+
+  private discoverInitialRoot(): void {
+    const candidates = this.findRootCandidates()
+    if (candidates.length === 0) {
+      this.rootFile = null
+      return
+    }
+    // Prefer root-level main.tex / paper.tex / thesis.tex, else shallowest root candidate
+    candidates.sort((a, b) => {
+      const aScore = rootPriorityScore(a, this.workspace)
+      const bScore = rootPriorityScore(b, this.workspace)
+      return aScore - bScore
+    })
+    this.rootFile = candidates[0]!
+    if (!this.activeFile) this.activeFile = this.rootFile
+  }
+
+  private resolveRootForFile(filePath: string): string | null {
+    // 1. Magic comment %! TeX root = ...
+    const magic = parseMagicComments(filePath)
+    if (magic.root) {
+      const candidate = path.resolve(path.dirname(filePath), magic.root)
+      if (fs.existsSync(candidate)) return candidate
+    }
+
+    // 2. If the file itself has \documentclass (and is not a subfile pointing elsewhere)
+    const content = safeRead(filePath)
+    const subfileMatch = /\\documentclass(?:\[([^\]]+)\])?\{subfiles\}/.exec(content)
+    if (subfileMatch?.[1]) {
+      const parentCandidate = path.resolve(path.dirname(filePath), subfileMatch[1].trim())
+      const withExt = parentCandidate.endsWith('.tex') ? parentCandidate : `${parentCandidate}.tex`
+      if (fs.existsSync(withExt)) return withExt
+    }
+    if (/\\documentclass\b/.test(content) && /\\begin\{document\}/.test(content)) {
+      return filePath
+    }
+
+    // 3. Check if any root candidate in the workspace includes this file
+    const absTarget = path.resolve(filePath)
+    const candidates = this.findRootCandidates()
+    for (const candidate of candidates) {
+      const included = collectIncludedTexFiles(candidate)
+      if (included.has(absTarget)) {
+        return candidate
+      }
+    }
+
+    // 4. Nearest ancestor directory with a root candidate
+    let dir = path.dirname(absTarget)
+    while (dir.startsWith(this.workspace)) {
+      const inDir = candidates.find(c => path.dirname(c) === dir)
+      if (inDir) return inDir
+      const parent = path.dirname(dir)
+      if (parent === dir) break
+      dir = parent
+    }
+
+    return this.rootFile ?? candidates[0] ?? null
+  }
+
+  private findRootCandidates(): string[] {
+    const texFiles = this.walkWorkspaceFiles().filter(f => f.toLowerCase().endsWith('.tex'))
+    const roots: string[] = []
+    for (const f of texFiles) {
+      const text = safeRead(f)
+      if (/\\documentclass\b/.test(text) && !/\\documentclass(?:\[[^\]]*\])?\{subfiles\}/.test(text)) {
+        roots.push(f)
+      }
+    }
+    return roots
+  }
+
+  private scanProjectFiles(): ProjectFileEntry[] {
+    const allFiles = this.walkWorkspaceFiles()
+    const includedSet = this.rootFile ? collectIncludedTexFiles(this.rootFile) : new Set<string>()
+    const diags = this.getAllDiagnostics()
+    const diagCounts = new Map<string, { errors: number; warnings: number }>()
+    for (const d of diags) {
+      const key = path.resolve(d.file)
+      const cur = diagCounts.get(key) ?? { errors: 0, warnings: 0 }
+      if (d.severity === 'error') cur.errors++
+      else if (d.severity === 'warning') cur.warnings++
+      diagCounts.set(key, cur)
+    }
+
+    return allFiles.map(abs => {
+      const text = abs.toLowerCase().endsWith('.tex') ? safeRead(abs) : ''
+      const isRootCandidate = abs.toLowerCase().endsWith('.tex')
+        && /\\documentclass\b/.test(text)
+        && !/\\documentclass(?:\[[^\]]*\])?\{subfiles\}/.test(text)
+      const counts = diagCounts.get(abs) ?? { errors: 0, warnings: 0 }
+      let mtimeMs = 0
+      try { mtimeMs = fs.statSync(abs).mtimeMs } catch { /* ignore */ }
+      return {
+        path: abs,
+        relativePath: path.relative(this.workspace, abs).split(path.sep).join('/'),
+        name: path.basename(abs),
+        ext: path.extname(abs).toLowerCase(),
+        isRootCandidate,
+        isCurrentRoot: this.rootFile !== null && path.resolve(this.rootFile) === abs,
+        includedByRoot: includedSet.has(abs),
+        errorCount: counts.errors,
+        warningCount: counts.warnings,
+        mtimeMs,
+      }
+    })
+  }
+
+  private walkWorkspaceFiles(): string[] {
+    const results: string[] = []
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 6 || results.length >= MAX_SCANNED_FILES) return
+      let entries: fs.Dirent[]
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        if (results.length >= MAX_SCANNED_FILES) return
+        if (entry.name.startsWith('.') && entry.name !== '.dsh-latex.json') continue
+        if (IGNORED_DIRS.has(entry.name)) continue
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(full, depth + 1)
+        } else if (entry.isFile() && isTexFamilyPath(entry.name)) {
+          results.push(full)
+        }
+      }
+    }
+    walk(this.workspace, 0)
+    results.sort((a, b) => a.localeCompare(b))
+    return results
+  }
+
+  private refreshDerivedState(): void {
+    const config = this.getConfig(this.workspace)
+    this.builder.refreshArtifacts(this.rootFile, config, this.workspace)
+    this.refreshOutline()
+  }
+
+  private refreshOutline(): void {
+    if (!this.rootFile || !fs.existsSync(this.rootFile)) {
+      this.outline = []
+      return
+    }
+    const config = this.getConfig(this.workspace)
+    this.outline = buildProjectOutline(this.rootFile, {
+      includeFloats: config['view.outline.floats.enabled'],
+    })
+  }
+
+  private startWatcher(): void {
+    try {
+      this.watcher = chokidar.watch(this.workspace, {
+        ignored: [
+          /(^|[/\\])\.(?!dsh-latex\.json)/,
+          /node_modules/,
+          /\.output/,
+          /_lw_pdf_images/,
+        ],
+        ignoreInitial: true,
+        depth: 6,
+        awaitWriteFinish: { stabilityThreshold: 250, pollInterval: 80 },
+      })
+
+      this.watcher.on('change', changedPath => {
+        const abs = path.resolve(changedPath)
+        if (!isTexFamilyPath(abs)) return
+        let mtimeMs = Date.now()
+        try { mtimeMs = fs.statSync(abs).mtimeMs } catch { /* ignore */ }
+        this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs })
+        this.refreshOutline()
+        const config = this.getConfig(this.workspace)
+        if (config['latex.autoBuild.run'] === 'onFileChange') {
+          this.scheduleAutoBuild(config['latex.autoBuild.interval'] ?? 1000)
+        }
+      })
+
+      this.watcher.on('add', addedPath => {
+        if (!isTexFamilyPath(addedPath)) return
+        if (!this.rootFile) this.discoverInitialRoot()
+        this.refreshDerivedState()
+        this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+      })
+
+      this.watcher.on('unlink', removedPath => {
+        if (!isTexFamilyPath(removedPath)) return
+        if (this.rootFile && path.resolve(removedPath) === path.resolve(this.rootFile)) {
+          this.rootFile = null
+          this.rootLocked = false
+          this.discoverInitialRoot()
+        }
+        this.refreshDerivedState()
+        this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+      })
+    } catch {
+      // Watcher failure should never crash the plugin.
+    }
+  }
+
+  private scheduleAutoBuild(delayMs: number): void {
+    if (this.autoBuildTimer) clearTimeout(this.autoBuildTimer)
+    const wait = Math.max(200, delayMs)
+    this.autoBuildTimer = setTimeout(() => {
+      this.autoBuildTimer = null
+      const now = Date.now()
+      if (now - this.lastAutoBuildAt < 500) return
+      this.lastAutoBuildAt = now
+      void this.build()
+    }, wait)
+  }
+
+  private appendLog(line: string): void {
+    this.recentLogs.push(line)
+    if (this.recentLogs.length > MAX_RECENT_LOGS) {
+      this.recentLogs.splice(0, this.recentLogs.length - MAX_RECENT_LOGS)
+    }
+  }
+}
+
+export class WorkspaceManager {
+  private readonly projects = new Map<string, WorkspaceProject>()
+
+  constructor(
+    private readonly getConfig: (workspace: string) => LatexWorkshopConfig,
+    private readonly emit: WorkspaceEventListener,
+  ) {}
+
+  getOrCreate(workspace: string): WorkspaceProject {
+    const abs = path.resolve(workspace)
+    let project = this.projects.get(abs)
+    if (!project) {
+      project = new WorkspaceProject(abs, this.getConfig, this.emit)
+      this.projects.set(abs, project)
+    }
+    return project
+  }
+
+  disposeAll(): void {
+    for (const proj of this.projects.values()) {
+      proj.dispose()
+    }
+    this.projects.clear()
+  }
+}
+
+function rootPriorityScore(filePath: string, workspace: string): number {
+  const rel = path.relative(workspace, filePath)
+  const depth = rel.split(path.sep).length
+  const base = path.basename(filePath).toLowerCase()
+  const nameBonus = base === 'main.tex' ? 0 : base === 'paper.tex' ? 1 : base === 'thesis.tex' ? 2 : 10
+  return depth * 20 + nameBonus
+}
+
+function safeRead(filePath: string): string {
+  try {
+    return fs.readFileSync(filePath, 'utf-8')
+  } catch {
+    return ''
+  }
+}

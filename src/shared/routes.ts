@@ -1,0 +1,122 @@
+/**
+ * Shared HTTP & WebSocket route constants and DSH `dsh-resource://` file address helpers.
+ */
+
+export const ROUTE_PREFIX = '/dsh-latex-workshop'
+export const WS_PATH = `${ROUTE_PREFIX}/ws`
+
+export const API_ROUTES = {
+  project: `${ROUTE_PREFIX}/api/project`,
+  fileRead: `${ROUTE_PREFIX}/api/file/read`,
+  fileWrite: `${ROUTE_PREFIX}/api/file/write`,
+  rootSet: `${ROUTE_PREFIX}/api/root`,
+  build: `${ROUTE_PREFIX}/api/build`,
+  stop: `${ROUTE_PREFIX}/api/stop`,
+  clean: `${ROUTE_PREFIX}/api/clean`,
+  lint: `${ROUTE_PREFIX}/api/lint`,
+  format: `${ROUTE_PREFIX}/api/format`,
+  wordcount: `${ROUTE_PREFIX}/api/wordcount`,
+  checkcites: `${ROUTE_PREFIX}/api/checkcites`,
+  texdoc: `${ROUTE_PREFIX}/api/texdoc`,
+  synctexForward: `${ROUTE_PREFIX}/api/synctex/forward`,
+  synctexBackward: `${ROUTE_PREFIX}/api/synctex/backward`,
+  completions: `${ROUTE_PREFIX}/api/completions`,
+  translate: `${ROUTE_PREFIX}/api/translate`,
+  translateTest: `${ROUTE_PREFIX}/api/translate/test`,
+  translatePdf: `${ROUTE_PREFIX}/api/translate/pdf`,
+  config: `${ROUTE_PREFIX}/api/config`,
+  configImport: `${ROUTE_PREFIX}/api/config/import`,
+  envCheck: `${ROUTE_PREFIX}/api/env`,
+  viewerHtml: `${ROUTE_PREFIX}/viewer/viewer.html`,
+  pdfStream: `${ROUTE_PREFIX}/pdf`,
+  htmlPreview: `${ROUTE_PREFIX}/html`,
+  htmlAsset: `${ROUTE_PREFIX}/html-asset`,
+  viewerAssets: `${ROUTE_PREFIX}/viewer`,
+  pdfjsAssets: `${ROUTE_PREFIX}/pdfjs`,
+} as const
+
+export const TEX_FAMILY_EXTENSIONS = [
+  '.tex', '.ltx', '.bib', '.cls', '.sty', '.dtx', '.ins', '.rnw', '.rtex', '.snw', '.bbx', '.cbx', '.bst',
+] as const
+
+export const TEX_FAMILY_PATTERNS = TEX_FAMILY_EXTENSIONS.map(ext => `*${ext}`)
+
+export function isTexFamilyPath(filePath: string): boolean {
+  const lower = filePath.toLowerCase()
+  return TEX_FAMILY_EXTENSIONS.some(ext => lower.endsWith(ext))
+}
+
+const FILE_ADDRESS_PREFIX = 'dsh-resource://file/'
+
+function encodeSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(/%3A/gi, ':')
+}
+
+export function buildSessionFileAddress(sessionId: string, cwd: string | undefined, filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/')
+  let target = normalized
+  if (cwd) {
+    const root = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (normalized.startsWith(`${root}/`)) {
+      target = normalized.slice(root.length + 1)
+    }
+  }
+  const clean = target.replace(/^(?:\.\/)+/, '')
+  return `${FILE_ADDRESS_PREFIX}session/${encodeSegment(sessionId)}/${clean.split('/').map(encodeSegment).join('/')}`
+}
+
+export interface ParsedDshFileAddress {
+  scope: 'session' | 'absolute'
+  sessionId?: string
+  path: string
+}
+
+export function parseDshFileAddress(address: string): ParsedDshFileAddress | undefined {
+  try {
+    if (!address.startsWith(FILE_ADDRESS_PREFIX)) return undefined
+    const end = address.search(/[?#]/)
+    const body = address.slice(FILE_ADDRESS_PREFIX.length, end === -1 ? undefined : end)
+    const [scope, ...rest] = body.split('/')
+    if (scope === 'session') {
+      const [id, ...segments] = rest
+      if (!id || segments.length === 0) return undefined
+      return {
+        scope: 'session',
+        sessionId: decodeURIComponent(id),
+        path: segments.map(decodeURIComponent).join('/'),
+      }
+    }
+    if (scope === 'absolute') {
+      if (rest.length === 0 || rest[0] === '') return undefined
+      const decoded = rest.map(decodeURIComponent).join('/')
+      return {
+        scope: 'absolute',
+        path: /^[A-Za-z]:\//.test(decoded) ? decoded : `/${decoded}`,
+      }
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function resolveFileFromAddress(address: string, cwd: string | undefined): string | undefined {
+  const parsed = parseDshFileAddress(address)
+  if (!parsed) return undefined
+  if (parsed.path.startsWith('/') || /^[A-Za-z]:\//.test(parsed.path)) {
+    return parsed.path
+  }
+  if (!cwd) return undefined
+  return `${cwd.replace(/\/+$/, '')}/${parsed.path.replace(/^\/+/, '')}`
+}
+
+export function basenameOfAddress(address: string): string {
+  const clean = address.split(/[?#]/)[0] ?? address
+  const idx = clean.lastIndexOf('/')
+  const name = idx >= 0 ? clean.slice(idx + 1) : clean
+  try {
+    return decodeURIComponent(name) || address
+  } catch {
+    return name || address
+  }
+}

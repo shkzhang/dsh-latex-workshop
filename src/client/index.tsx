@@ -1,0 +1,263 @@
+/**
+ * Browser client entry point for `dsh-latex-workshop`.
+ * Registers all official DSH 0.2.x extension seats without touching DSH core:
+ * 1. `conversation.view` ("LaTeX" tab beside 对话 | 轨迹 | 话题 | 画廊)
+ * 2. `sidebarRightTabs` + `sidebar.right.pane.tab` (1) Resource tab for *.tex/*.bib/*.cls/*.sty
+ *    at `priority: 'extension'` so clicking files in DSH 「文件」 tree opens them live!
+ * 3. `sidebarRightTabs` + `sidebar.right.pane.tab` (2) Dedicated "LaTeX 预览" page tab
+ * 4. `settings.section` + `plugins.bundle.config` (7-tab visual Settings Center)
+ * 5. `tool.call.toolview` (rich chat result cards for latex_build / latex_diagnostics / latex_wordcount)
+ */
+import { useEffect, useState } from 'react'
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  TEX_FAMILY_PATTERNS,
+  basenameOfAddress,
+  buildSessionFileAddress,
+  parseDshFileAddress,
+} from '../shared/routes.js'
+import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
+import { SettingsPage, type CredentialsRemoteLike } from './settings/SettingsPage.js'
+import { LATEX_WORKSHOP_CSS } from './styles.js'
+import { LatexToolCard } from './tool-cards/LatexToolCard.js'
+import { LatexWorkbench } from './workbench/LatexWorkbench.js'
+import { TexFileTab } from './workbench/TexFileTab.js'
+
+declare const __DSH_LATEX_BUILD_TS__: string
+if (typeof __DSH_LATEX_BUILD_TS__ !== 'undefined') {
+  console.info(`[dsh-latex-workshop] client bundle ${__DSH_LATEX_BUILD_TS__}`)
+}
+
+const SIDEBAR_WORKBENCH_ID = 'dsh-latex-workshop/workbench'
+const SIDEBAR_WORKBENCH_KIND = 'latex-workbench'
+const SIDEBAR_TEX_EDITOR_ID = 'dsh-latex-workshop/tex-editor'
+const SIDEBAR_TEX_EDITOR_KIND = 'latex-tex'
+
+interface SlotsApiLike {
+  inject(slot: string, factory: () => () => void): () => void
+  register(options: Record<string, unknown>, component: unknown): () => void
+}
+
+interface SidebarRightTabsLike {
+  register(def: {
+    id: string
+    kind: string
+    priority?: 'extension' | 'builtin' | 'fallback'
+    patterns?: readonly string[]
+    canOpen?: (address: string) => boolean
+    title: (address: string) => string
+    keepMounted?: boolean
+    guide?: ReadonlyArray<{ id: string; order: number; title: () => string; description?: () => string }>
+  }): () => void
+}
+
+interface SessionHookLike {
+  (selector: (state: { byId: Record<string, { cwd?: string }> }) => string | undefined): string | undefined
+}
+
+interface TabInfoHookLike {
+  (): {
+    tab: {
+      id: string
+      contentId: string
+      visible: boolean
+      navigation?: { revision?: number; params?: { line?: number } }
+      actions: {
+        openResource(address: string, options?: { preferNewPane?: boolean; params?: Record<string, unknown> }): void
+        openTab(kind: string, options?: { preferNewPane?: boolean }): void
+      }
+    }
+  }
+}
+
+function usePluginLang(locale?: LocaleServiceLike): PluginLang {
+  const [lang, setLang] = useState<PluginLang>(() => getLang(locale))
+  useEffect(() => locale?.subscribe?.(() => setLang(getLang(locale))), [locale])
+  return lang
+}
+
+function ConversationLatexTab(props: {
+  sessionId?: string
+  useSessions?: SessionHookLike
+  locale?: LocaleServiceLike
+}) {
+  const lang = usePluginLang(props.locale)
+  const cwd = props.useSessions && props.sessionId
+    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    : undefined
+  return <LatexWorkbench workspace={cwd} surface="tab" lang={lang} />
+}
+
+function SidebarWorkbenchTab(props: {
+  sessionId?: string
+  useSessions?: SessionHookLike
+  useTabInfo?: TabInfoHookLike
+  locale?: LocaleServiceLike
+}) {
+  const lang = usePluginLang(props.locale)
+  const cwd = props.useSessions && props.sessionId
+    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    : undefined
+  const tabInfo = props.useTabInfo?.()
+
+  return (
+    <LatexWorkbench
+      workspace={cwd}
+      surface="sidebar"
+      lang={lang}
+      onOpenExternalFile={(filePath, line) => {
+        if (!props.sessionId || !tabInfo) return
+        const addr = buildSessionFileAddress(props.sessionId, cwd, filePath)
+        tabInfo.tab.actions.openResource(addr, {
+          preferNewPane: true,
+          params: line ? { line } : undefined,
+        })
+      }}
+    />
+  )
+}
+
+function SidebarTexFileTab(props: {
+  sessionId?: string
+  useSessions?: SessionHookLike
+  useTabInfo?: TabInfoHookLike
+  locale?: LocaleServiceLike
+}) {
+  const lang = usePluginLang(props.locale)
+  const cwd = props.useSessions && props.sessionId
+    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    : undefined
+  const tabInfo = props.useTabInfo?.()
+  const tab = tabInfo?.tab
+
+  return (
+    <TexFileTab
+      workspace={cwd}
+      contentId={tab?.contentId ?? ''}
+      visible={Boolean(tab?.visible)}
+      navLine={tab?.navigation?.params?.line}
+      navRevision={tab?.navigation?.revision}
+      lang={lang}
+      onOpenPreviewPane={() => {
+        tab?.actions.openTab(SIDEBAR_WORKBENCH_KIND, { preferNewPane: true })
+      }}
+      onOpenExternalFile={(filePath, line) => {
+        if (!props.sessionId || !tab) return
+        const addr = buildSessionFileAddress(props.sessionId, cwd, filePath)
+        tab.actions.openResource(addr, {
+          preferNewPane: true,
+          params: line ? { line } : undefined,
+        })
+      }}
+    />
+  )
+}
+
+function SettingsSectionWrapper(props: {
+  locale?: LocaleServiceLike
+  credentials?: CredentialsRemoteLike
+}) {
+  const lang = usePluginLang(props.locale)
+  return <SettingsPage lang={lang} credentials={props.credentials} />
+}
+
+export function apply(ctx: Context): void {
+  const locale = ctx.get('locale') as LocaleServiceLike | undefined
+  const slots = ctx.get('slots') as SlotsApiLike | undefined
+  const credentials = ctx.get('remote.credentials') as CredentialsRemoteLike | undefined
+
+  // Inject plugin stylesheet
+  ctx.effect(() => {
+    const style = document.createElement('style')
+    style.dataset.plugin = 'dsh-latex-workshop'
+    style.textContent = LATEX_WORKSHOP_CSS
+    document.head.appendChild(style)
+    return () => { style.remove() }
+  }, 'dsh-latex-workshop: styles')
+
+  if (!slots) {
+    console.warn('[dsh-latex-workshop] slots service not available; skipping UI registrations.')
+    return
+  }
+
+  // 1. Conversation View Tab (`对话 | 轨迹 | 话题 | 画廊 | LaTeX`)
+  ctx.effect(() => slots.inject('conversation.view', () => slots.register({
+    name: 'conversation.view',
+    id: 'latex',
+    order: 25,
+    label: () => tText(getLang(locale), 'tabLabel'),
+    inject: () => ({ locale }),
+  }, ConversationLatexTab)), 'dsh-latex-workshop: conversation.view tab')
+
+  // 2. Settings Section (`settings.section` + `plugins.bundle.config`)
+  ctx.effect(() => slots.inject('settings.section', () => slots.register({
+    name: 'settings.section',
+    id: 'dsh-latex-workshop',
+    order: 65,
+    label: () => tText(getLang(locale), 'settingsTitle'),
+    inject: () => ({ locale, credentials }),
+  }, SettingsSectionWrapper)), 'dsh-latex-workshop: settings.section')
+
+  ctx.effect(() => slots.inject('plugins.bundle.config', () => slots.register({
+    name: 'plugins.bundle.config',
+    key: 'dsh-latex-workshop',
+    locale,
+    inject: () => ({ locale, credentials }),
+  }, SettingsSectionWrapper)), 'dsh-latex-workshop: plugins.bundle.config')
+
+  // 3. Tool Result Cards in Chat Stream
+  for (const toolName of ['latex_build', 'latex_diagnostics', 'latex_wordcount']) {
+    ctx.effect(() => slots.inject('tool.call.toolview', () => slots.register({
+      name: 'tool.call.toolview',
+      key: toolName,
+    }, LatexToolCard)), `dsh-latex-workshop: toolview ${toolName}`)
+  }
+
+  // 4. Right Sidebar: (a) LaTeX Workbench Page Tab + (b) Resource Tab for *.tex/*.bib/*.cls/*.sty
+  ;(ctx.inject as unknown as (services: string[], cb: (owner: Context) => void) => void)(
+    ['sidebarRightTabs'],
+    owner => {
+      const sidebarTabs = owner.get('sidebarRightTabs') as SidebarRightTabsLike | undefined
+      const ownerSlots = (owner.get('slots') as SlotsApiLike | undefined) ?? slots
+      if (!sidebarTabs || !ownerSlots) return
+
+      // 4a. Dedicated "LaTeX 预览" Workbench Page Tab
+      owner.effect(() => sidebarTabs.register({
+        id: SIDEBAR_WORKBENCH_ID,
+        kind: SIDEBAR_WORKBENCH_KIND,
+        priority: 'extension',
+        keepMounted: true,
+        title: () => tText(getLang(locale), 'sidebarWorkbenchTitle'),
+        guide: [{
+          id: 'latex-workbench',
+          order: 85,
+          title: () => tText(getLang(locale), 'sidebarWorkbenchTitle'),
+          description: () => tText(getLang(locale), 'sidebarWorkbenchDesc'),
+        }],
+      }), 'dsh-latex-workshop: sidebar workbench type')
+
+      owner.effect(() => ownerSlots.inject('sidebar.right.pane.tab', () => ownerSlots.register({
+        name: 'sidebar.right.pane.tab',
+        key: SIDEBAR_WORKBENCH_ID,
+        inject: () => ({ locale }),
+      }, SidebarWorkbenchTab)), 'dsh-latex-workshop: sidebar workbench body')
+
+      // 4b. Multi-File Resource Tab claiming *.tex / *.bib / *.cls / *.sty clicked in DSH 「文件」 tree!
+      owner.effect(() => sidebarTabs.register({
+        id: SIDEBAR_TEX_EDITOR_ID,
+        kind: SIDEBAR_TEX_EDITOR_KIND,
+        priority: 'extension',
+        keepMounted: true,
+        patterns: TEX_FAMILY_PATTERNS,
+        canOpen: address => parseDshFileAddress(address)?.scope === 'session',
+        title: basenameOfAddress,
+      }), 'dsh-latex-workshop: sidebar tex resource type')
+
+      owner.effect(() => ownerSlots.inject('sidebar.right.pane.tab', () => ownerSlots.register({
+        name: 'sidebar.right.pane.tab',
+        key: SIDEBAR_TEX_EDITOR_ID,
+        inject: () => ({ locale }),
+      }, SidebarTexFileTab)), 'dsh-latex-workshop: sidebar tex resource body')
+    },
+  )
+}

@@ -1,0 +1,300 @@
+/**
+ * Shared types across Host engine, HTTP/WS transport, and Client React UI.
+ * Zero Node/DOM runtime imports so both Node and browser bundles import cleanly.
+ */
+
+export type ViewMode =
+  | 'latex'
+  | 'html'
+  | 'pdf'
+  | 'latex-pdf'
+  | 'latex-html'
+  | 'html-pdf'
+  | 'triple'
+
+export type PreviewTheme = 'normal' | 'dark' | 'sepia'
+export type SidebarOpenMode = 'native-tabs' | 'workbench-tabs'
+export type AutoBuildMode = 'onFileChange' | 'onSave' | 'never'
+export type TranslationEngineName = 'google' | 'microsoft' | 'ai' | 'dsh'
+
+export interface LatexToolConfig {
+  name: string
+  command: string
+  args?: string[]
+  env?: Record<string, string>
+}
+
+export interface LatexRecipeConfig {
+  name: string
+  tools: string[]
+}
+
+export interface TranslationEngineSettings {
+  baseUrl: string
+  apiKey?: string
+  credentialRef?: string
+  region?: string
+  model?: string
+  extraBody?: Record<string, unknown>
+}
+
+export interface LatexWorkshopConfig {
+  /** Compilation */
+  'latex.outDir': string
+  'latex.recipe.default': string
+  'latex.autoBuild.run': AutoBuildMode
+  'latex.autoBuild.interval': number
+  'latex.autoBuild.cleanAndRetry.enabled': boolean
+  'latex.tools': LatexToolConfig[]
+  'latex.recipes': LatexRecipeConfig[]
+  'latex.build.forceRecipeUsage': boolean
+  'latex.rootFile.doNotPrompt': boolean
+  'latex.rootFile.useSubFile': boolean
+  'latex.clean.fileTypes': string[]
+  'latex.clean.method': 'glob' | 'latexmk'
+  'latex.autoClean.run': 'never' | 'onFailed' | 'onBuilt'
+  'latex.external.build.command': string
+  'latex.external.build.args': string[]
+  'docker.enabled': boolean
+  'docker.image.latex': string
+
+  /** HTML & Parallel Build (LaTeX-Workshop Plus) */
+  'html.recipe': string
+  'html.tools': LatexToolConfig[]
+  'html.outDir': string
+  'html.theme': PreviewTheme
+  'html.viewer': 'tab' | 'browser'
+  'htmlPdf.build.parallel.enabled': boolean
+
+  /** Translation (LaTeX-Workshop Plus + DSH LLM) */
+  'html.translation.enabled': boolean
+  'html.translation.engine': TranslationEngineName
+  'html.translation.sourceLanguage': string
+  'html.translation.targetLanguage': string
+  'html.translation.maxConcurrency': number
+  'html.translation.maxRetries': number
+  'html.translation.fallback.enabled': boolean
+  'html.translation.fallback.engine': TranslationEngineName
+  'html.translation.fallback.maxRetries': number
+  'html.translation.google': TranslationEngineSettings
+  'html.translation.microsoft': TranslationEngineSettings
+  'html.translation.ai': TranslationEngineSettings
+  'html.translation.fallback.google': TranslationEngineSettings
+  'html.translation.fallback.microsoft': TranslationEngineSettings
+  'html.translation.fallback.ai': TranslationEngineSettings
+  'view.pdf.translation.enabled': boolean
+
+  /** PDF Viewer & SyncTeX */
+  'view.pdf.theme': PreviewTheme
+  'view.pdf.zoom': string
+  'view.pdf.invert': number
+  'view.pdf.synctex.keybinding': 'ctrl-click' | 'double-click'
+  'view.pdf.ref.viewer': 'auto' | 'tab' | 'external'
+  'synctex.path': string
+  'synctex.afterBuild.enabled': boolean
+
+  /** Editor, Intellisense, Hover & Outline */
+  'intellisense.enabled': boolean
+  'intellisense.package.enabled': boolean
+  'intellisense.citation.label': 'bibtex key' | 'title' | 'authors'
+  'hover.preview.enabled': boolean
+  'hover.preview.mathjax.enabled': boolean
+  'hover.ref.enabled': boolean
+  'hover.citation.enabled': boolean
+  'view.outline.sections': string[]
+  'view.outline.floats.enabled': boolean
+  'view.outline.sync.viewer': boolean
+
+  /** Linting, Formatting & Extras */
+  'linting.chktex.enabled': boolean
+  'linting.chktex.exec.path': string
+  'linting.chktex.exec.args': string[]
+  'linting.lacheck.enabled': boolean
+  'linting.duplicateLabel.enabled': boolean
+  'formatting.latex': 'latexindent' | 'tex-fmt' | 'none'
+  'latexindent.path': string
+  'latexindent.args': string[]
+  'bibtex-format.tab': string
+  'bibtex-format.sort.enabled': boolean
+  'bibtex-format.sortby': string[]
+  'texcount.path': string
+
+  /** DSH UI & Multi-file Integration */
+  'dsh.sidebar.openMode': SidebarOpenMode
+  'dsh.sidebar.defaultView': ViewMode
+  'dsh.tab.defaultView': ViewMode
+  'dsh.splitRatio': number
+  'dsh.editor.fontSize': number
+  'dsh.editor.wordWrap': boolean
+  'dsh.editor.autoSaveOnBuild': boolean
+  'dsh.agentTools.enabled': boolean
+
+  /** Preserved raw extra latex-workshop.* keys (for full 213-key fidelity) */
+  extra: Record<string, unknown>
+}
+
+export type DiagnosticSeverity = 'error' | 'warning' | 'info'
+
+export interface LatexDiagnostic {
+  id: string
+  file: string
+  line: number
+  column?: number
+  severity: DiagnosticSeverity
+  source: 'LaTeX' | 'BibTeX' | 'Biber' | 'ChkTeX' | 'LaCheck' | 'DuplicateLabel' | 'HTML'
+  message: string
+  raw?: string
+}
+
+export interface OutlineNode {
+  id: string
+  label: string
+  detail?: string
+  kind: 'section' | 'subsection' | 'subsubsection' | 'figure' | 'table' | 'label' | 'bib' | 'input' | 'frame'
+  level: number
+  file: string
+  line: number
+  children: OutlineNode[]
+}
+
+export interface ProjectFileEntry {
+  path: string
+  relativePath: string
+  name: string
+  ext: string
+  isRootCandidate: boolean
+  isCurrentRoot: boolean
+  includedByRoot: boolean
+  errorCount: number
+  warningCount: number
+  mtimeMs: number
+}
+
+export interface BuildState {
+  pdfBuilding: boolean
+  htmlBuilding: boolean
+  lastRecipe?: string
+  lastStatus: 'idle' | 'building' | 'success' | 'error'
+  lastBuildAt?: number
+  lastDurationMs?: number
+  lastError?: string
+  pdfPath?: string
+  pdfExists: boolean
+  pdfMtimeMs?: number
+  htmlPath?: string
+  htmlExists: boolean
+  htmlMtimeMs?: number
+}
+
+export interface WorkspaceProjectSnapshot {
+  workspace: string
+  rootFile: string | null
+  rootLocked: boolean
+  activeFile: string | null
+  files: ProjectFileEntry[]
+  build: BuildState
+  diagnostics: LatexDiagnostic[]
+  outline: OutlineNode[]
+  recentLogs: string[]
+}
+
+export interface SyncTexForwardResult {
+  pdfFile: string
+  page: number
+  x: number
+  y: number
+  h?: number
+  v?: number
+  width?: number
+  height?: number
+}
+
+export interface SyncTexBackwardResult {
+  file: string
+  line: number
+  column: number
+}
+
+export interface WordCountResult {
+  words: number
+  headers: number
+  captions: number
+  mathInline: number
+  mathDisplay: number
+  files: number
+  rawOutput: string
+}
+
+export interface CheckCitesResult {
+  unused: string[]
+  undefinedCites: string[]
+  rawOutput: string
+}
+
+export interface ToolEnvCheck {
+  name: string
+  command: string
+  available: boolean
+  resolvedPath?: string
+  version?: string
+  category: 'tex' | 'html' | 'sync' | 'lint' | 'format' | 'media'
+}
+
+export interface CompletionEntry {
+  label: string
+  insertText: string
+  kind: 'command' | 'environment' | 'package' | 'citation' | 'reference' | 'symbol' | 'snippet' | 'file'
+  detail?: string
+  documentation?: string
+}
+
+export interface TranslationRequestPayload {
+  parts: string[]
+  engine?: TranslationEngineName
+  sourceLanguage?: string
+  targetLanguage?: string
+  workspace?: string
+}
+
+export interface TranslationResponsePayload {
+  engine: TranslationEngineName
+  targetLanguage: string
+  translatedParts: string[]
+  cached: boolean
+  fallback?: boolean
+}
+
+export interface PdfTranslationRequestPayload {
+  workspace: string
+  pdfFile: string
+  page: number
+  x: number
+  y: number
+  selectedText?: string
+  sourceLanguage?: string
+  targetLanguage?: string
+}
+
+export interface PdfTranslationResponsePayload {
+  sourceFile: string
+  startLine: number
+  endLine: number
+  sourceLatex: string
+  translatedLatex: string
+  translationText: string
+  translationHtml: string
+  engine: TranslationEngineName
+  cached: boolean
+  fallback?: boolean
+}
+
+export type WsServerEvent =
+  | { type: 'snapshot'; workspace: string; snapshot: WorkspaceProjectSnapshot }
+  | { type: 'log'; workspace: string; line: string; channel: 'pdf' | 'html' | 'system' }
+  | { type: 'build-status'; workspace: string; build: BuildState }
+  | { type: 'pdf-updated'; workspace: string; pdfPath: string; mtimeMs: number }
+  | { type: 'html-updated'; workspace: string; htmlPath: string; mtimeMs: number }
+  | { type: 'file-changed'; workspace: string; file: string; mtimeMs: number }
+  | { type: 'synctex-forward'; workspace: string; target: SyncTexForwardResult }
+  | { type: 'synctex-backward'; workspace: string; target: SyncTexBackwardResult }
+  | { type: 'config-updated'; workspace?: string; config: LatexWorkshopConfig }
