@@ -3,7 +3,7 @@
  * Synchronizes multi-file buffers, activeFile, rootFile, paperDir, independent LaTeX/HTML/PDF
  * pane visibility toggles, collapsible bottom composer state, and SyncTeX across all DSH surfaces.
  */
-import { API_ROUTES, WS_PATH } from '../shared/routes.js'
+import { API_ROUTES, WS_PATH, isMediaVisiblePath, isTexFamilyPath } from '../shared/routes.js'
 import { DEFAULT_CONFIG } from '../shared/defaults.js'
 import type {
   AnnotationAuthor,
@@ -265,6 +265,42 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, targetDir, name, kind, content }),
     }),
+  renameProjectEntry: (workspace: string, targetPath: string, newName: string) =>
+    fetchJson<{
+      renamed: { oldPath: string; newPath: string; relativePath: string; kind: 'file' | 'dir' }
+      snapshot: WorkspaceProjectSnapshot
+    }>(API_ROUTES.fileRename, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, path: targetPath, newName }),
+    }),
+  moveProjectEntry: (workspace: string, sourcePath: string, targetDir?: string) =>
+    fetchJson<{
+      moved: { oldPath: string; newPath: string; relativePath: string; kind: 'file' | 'dir' }
+      snapshot: WorkspaceProjectSnapshot
+    }>(API_ROUTES.fileMove, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, sourcePath, targetDir }),
+    }),
+  copyProjectEntry: (workspace: string, sourcePath: string, targetDir?: string) =>
+    fetchJson<{
+      copied: { sourcePath: string; newPath: string; relativePath: string; kind: 'file' | 'dir' }
+      snapshot: WorkspaceProjectSnapshot
+    }>(API_ROUTES.fileCopy, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, sourcePath, targetDir }),
+    }),
+  deleteProjectEntry: (workspace: string, targetPath: string) =>
+    fetchJson<{
+      deleted: { deletedPath: string; kind: 'file' | 'dir' }
+      snapshot: WorkspaceProjectSnapshot
+    }>(API_ROUTES.fileDelete, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, path: targetPath }),
+    }),
   revealInFileManager: (workspace: string, targetPath: string) =>
     fetchJson<{ ok: boolean; path: string }>(API_ROUTES.fileReveal, {
       method: 'POST',
@@ -473,17 +509,17 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, entryId, label }),
     }),
-  historyDiff: (workspace: string, baseId: string, targetId: string | 'current' = 'current') =>
+  historyDiff: (workspace: string, baseId: string, targetId: string | 'current' = 'current', relativePath?: string) =>
     fetchJson<LatexHistoryDiff>(API_ROUTES.historyDiff, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspace, baseId, targetId }),
+      body: JSON.stringify({ workspace, baseId, targetId, relativePath }),
     }),
-  historyRestore: (workspace: string, entryId: string) =>
-    fetchJson<{ path: string; content: string; mtimeMs: number }>(API_ROUTES.historyRestore, {
+  historyRestore: (workspace: string, entryId: string, opts?: { relativePath?: string; restoreAll?: boolean }) =>
+    fetchJson<{ path: string; content: string; mtimeMs: number; restoredFiles?: string[] }>(API_ROUTES.historyRestore, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspace, entryId }),
+      body: JSON.stringify({ workspace, entryId, ...opts }),
     }),
   historyPrune: (workspace: string, opts?: { keepLatestAuto?: number; maxAgeDays?: number; file?: string }) =>
     fetchJson<LatexHistoryPruneResult & { entries: LatexHistoryEntry[] }>(API_ROUTES.historyPrune, {
@@ -749,14 +785,14 @@ class WorkspaceClientStore {
         annotations: annRes.annotations,
         loading: false,
       }))
-      const knownPaths = new Set(snap.files.map(f => f.path))
-      const validRestoredTabs = this.restoredOpenFiles.filter(f => knownPaths.has(f))
-      const preferredActive = this.state.activeFile
-        ?? (this.restoredActiveFile && knownPaths.has(this.restoredActiveFile) ? this.restoredActiveFile : null)
+      const editablePaths = new Set(snap.files.filter(f => isTexFamilyPath(f.path)).map(f => f.path))
+      const validRestoredTabs = this.restoredOpenFiles.filter(f => editablePaths.has(f))
+      const preferredActive = (this.state.activeFile && editablePaths.has(this.state.activeFile) ? this.state.activeFile : null)
+        ?? (this.restoredActiveFile && editablePaths.has(this.restoredActiveFile) ? this.restoredActiveFile : null)
         ?? validRestoredTabs[0]
-        ?? snap.activeFile
-        ?? snap.rootFile
-        ?? snap.files[0]?.path
+        ?? (snap.activeFile && editablePaths.has(snap.activeFile) ? snap.activeFile : null)
+        ?? (snap.rootFile && editablePaths.has(snap.rootFile) ? snap.rootFile : null)
+        ?? snap.files.find(f => isTexFamilyPath(f.path))?.path
         ?? null
       if (validRestoredTabs.length > 0 && this.state.openFiles.length === 0) {
         this.setState(s => ({
@@ -776,6 +812,9 @@ class WorkspaceClientStore {
   }
 
   async openFile(filePath: string, jumpLine?: number, jumpCol = 0): Promise<void> {
+    if (!filePath || isMediaVisiblePath(filePath)) {
+      return
+    }
     const prevActive = this.state.activeFile
     if (
       prevActive &&
@@ -847,6 +886,52 @@ class WorkspaceClientStore {
       const openFiles = s.openFiles.filter(f => f !== filePath)
       const nextActive = s.activeFile === filePath ? (openFiles[openFiles.length - 1] ?? null) : s.activeFile
       return { ...s, openFiles, activeFile: nextActive }
+    })
+    this.persistLayout()
+  }
+
+  remapOpenPath(oldPath: string, newPath: string): void {
+    const remap = (p: string): string => {
+      if (p === oldPath) return newPath
+      if (p.startsWith(`${oldPath}/`)) return `${newPath}${p.slice(oldPath.length)}`
+      return p
+    }
+    this.setState(s => {
+      const openFiles = Array.from(new Set(s.openFiles.map(remap)))
+      const activeFile = s.activeFile ? remap(s.activeFile) : null
+      const buffers: Record<string, OpenFileBuffer> = {}
+      for (const [k, v] of Object.entries(s.buffers)) {
+        const nk = remap(k)
+        buffers[nk] = nk === k ? v : { ...v, path: nk }
+      }
+      const editorViewStates: Record<string, EditorViewState> = {}
+      for (const [k, v] of Object.entries(s.editorViewStates)) {
+        editorViewStates[remap(k)] = v
+      }
+      return { ...s, openFiles, activeFile, buffers, editorViewStates }
+    })
+    this.persistLayout()
+  }
+
+  removeOpenPath(deletedPath: string): void {
+    const isAffected = (p: string): boolean => p === deletedPath || p.startsWith(`${deletedPath}/`)
+    for (const key of [...this.autoSaveTimers.keys()]) {
+      if (isAffected(key)) this.clearAutoSaveTimer(key)
+    }
+    this.setState(s => {
+      const openFiles = s.openFiles.filter(f => !isAffected(f))
+      const activeFile = s.activeFile && isAffected(s.activeFile)
+        ? (openFiles[openFiles.length - 1] ?? null)
+        : s.activeFile
+      const buffers: Record<string, OpenFileBuffer> = {}
+      for (const [k, v] of Object.entries(s.buffers)) {
+        if (!isAffected(k)) buffers[k] = v
+      }
+      const editorViewStates: Record<string, EditorViewState> = {}
+      for (const [k, v] of Object.entries(s.editorViewStates)) {
+        if (!isAffected(k)) editorViewStates[k] = v
+      }
+      return { ...s, openFiles, activeFile, buffers, editorViewStates }
     })
     this.persistLayout()
   }

@@ -10,6 +10,8 @@ import * as path from 'node:path'
 import * as zlib from 'node:zlib'
 import type {
   DiffLine,
+  HistoryChangedFile,
+  HistoryFileSnapshot,
   HistorySource,
   LatexHistoryDiff,
   LatexHistoryEntry,
@@ -18,11 +20,20 @@ import type {
 } from '../shared/types.js'
 
 export const DEFAULT_MAX_AUTO_ENTRIES = 200
-export const DEFAULT_MAX_DISK_BYTES = 20 * 1024 * 1024 // 20 MiB per workspace
+export const DEFAULT_MAX_DISK_BYTES = 50 * 1024 * 1024 // 50 MiB per workspace (includes deduplicated paper figures)
+export const MAX_BINARY_ASSET_BYTES = 10 * 1024 * 1024 // 10 MiB max per individual binary figure/PDF
 export const DEFAULT_RETENTION_DAYS = 30
 export const DEFAULT_AI_COALESCE_MS = 10_000
 const MAX_DIFF_LINES_FOR_EXACT_LCS = 1600
 const DAY_MS = 24 * 60 * 60 * 1000
+
+export interface ProjectSnapshotFileInput {
+  absPath: string
+  relativePath: string
+  binary: boolean
+  text?: string
+  buffer?: Buffer
+}
 
 export interface HistoryStoreOptions {
   maxAutoEntries?: number
@@ -269,6 +280,189 @@ export class LatexHistoryStore {
     return entry
   }
 
+  /**
+   * Records a whole-paper (project-level) snapshot capturing all source files and binary
+   * figures/images under `paperDir` with SHA-256 content-addressed deduplication.
+   */
+  recordProjectSnapshot(input: {
+    paperDir: string
+    primaryFile: string
+    source: HistorySource
+    label?: string
+    files: ProjectSnapshotFileInput[]
+    options?: RecordHistoryOptions
+  }): LatexHistoryEntry | null {
+    const now = input.options?.now ?? Date.now()
+    const absPaperDir = path.resolve(input.paperDir)
+    const primaryAbs = path.resolve(input.primaryFile)
+    const primaryRel = path.relative(absPaperDir, primaryAbs).split(path.sep).join('/')
+
+    const manifest: Record<string, HistoryFileSnapshot> = {}
+    const pendingTextWrites = new Map<string, string>()
+    const pendingBinWrites = new Map<string, Buffer>()
+    let primaryHash = ''
+    let primaryBytes = 0
+    let totalBytes = 0
+
+    for (const item of input.files) {
+      const rel = item.relativePath.split(path.sep).join('/')
+      if (!rel) continue
+      if (item.binary) {
+        const buf = item.buffer
+        if (!buf || buf.length > MAX_BINARY_ASSET_BYTES) continue
+        const hash = crypto.createHash('sha256').update(buf).digest('hex')
+        manifest[rel] = { hash, bytes: buf.length, binary: true }
+        pendingBinWrites.set(hash, buf)
+        totalBytes += buf.length
+        if (rel === primaryRel) {
+          primaryHash = hash
+          primaryBytes = buf.length
+        }
+      } else {
+        const text = item.text ?? ''
+        const hash = crypto.createHash('sha256').update(text, 'utf-8').digest('hex')
+        const bytes = Buffer.byteLength(text, 'utf-8')
+        manifest[rel] = { hash, bytes, binary: false }
+        pendingTextWrites.set(hash, text)
+        totalBytes += bytes
+        if (rel === primaryRel) {
+          primaryHash = hash
+          primaryBytes = bytes
+        }
+      }
+    }
+
+    const sortedKeys = Object.keys(manifest).sort()
+    const manifestDigest = crypto
+      .createHash('sha256')
+      .update(sortedKeys.map(k => `${k}:${manifest[k]!.hash}`).join('\n'), 'utf-8')
+      .digest('hex')
+
+    const prevProject = this.entries.find(e => e.scope === 'project' && (!e.paperDir || path.resolve(e.paperDir) === absPaperDir))
+    const prevManifest = prevProject?.files ?? {}
+    const sameProject = Boolean(
+      prevProject &&
+      Object.keys(prevManifest).length === sortedKeys.length &&
+      sortedKeys.every(k => prevManifest[k]?.hash === manifest[k]?.hash),
+    )
+
+    if (sameProject && input.source !== 'checkpoint') {
+      return null
+    }
+
+    // Compute per-file deltas against previous project snapshot
+    const changedFiles: HistoryChangedFile[] = []
+    let totalAdded = 0
+    let totalRemoved = 0
+    let maxCharDelta = 0
+    let structuralChange = false
+    let binaryAssetChanged = false
+
+    const allKeys = new Set([...Object.keys(prevManifest), ...sortedKeys])
+    for (const rel of Array.from(allKeys).sort()) {
+      const prevMeta = prevManifest[rel]
+      const nextMeta = manifest[rel]
+      if (!prevMeta && nextMeta) {
+        if (nextMeta.binary) {
+          binaryAssetChanged = true
+          changedFiles.push({ relativePath: rel, status: 'added', binary: true })
+        } else {
+          const text = pendingTextWrites.get(nextMeta.hash) ?? ''
+          const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length
+          totalAdded += lines
+          maxCharDelta = Math.max(maxCharDelta, text.length)
+          if (rel.endsWith('.tex')) structuralChange = true
+          changedFiles.push({ relativePath: rel, status: 'added', binary: false, added: lines, removed: 0 })
+        }
+      } else if (prevMeta && !nextMeta) {
+        if (prevMeta.binary) {
+          binaryAssetChanged = true
+          changedFiles.push({ relativePath: rel, status: 'deleted', binary: true })
+        } else {
+          const prevText = this.readBlob(prevMeta.hash) ?? ''
+          const lines = prevText.length === 0 ? 0 : prevText.split(/\r?\n/).length
+          totalRemoved += lines
+          maxCharDelta = Math.max(maxCharDelta, prevText.length)
+          if (rel.endsWith('.tex')) structuralChange = true
+          changedFiles.push({ relativePath: rel, status: 'deleted', binary: false, added: 0, removed: lines })
+        }
+      } else if (prevMeta && nextMeta && prevMeta.hash !== nextMeta.hash) {
+        if (nextMeta.binary || prevMeta.binary) {
+          binaryAssetChanged = true
+          changedFiles.push({ relativePath: rel, status: 'modified', binary: true })
+        } else {
+          const prevText = this.readBlob(prevMeta.hash) ?? ''
+          const nextText = pendingTextWrites.get(nextMeta.hash) ?? ''
+          const stats = countLineDelta(prevText, nextText)
+          const charDelta = computeTextChangeMagnitude(prevText, nextText)
+          totalAdded += stats.added
+          totalRemoved += stats.removed
+          maxCharDelta = Math.max(maxCharDelta, charDelta)
+          if (hasStructuralLatexChange(prevText, nextText)) structuralChange = true
+          changedFiles.push({
+            relativePath: rel,
+            status: 'modified',
+            binary: false,
+            added: stats.added,
+            removed: stats.removed,
+          })
+        }
+      }
+    }
+
+    const elapsedMs = prevProject ? Math.max(0, now - prevProject.timestamp) : Number.POSITIVE_INFINITY
+    if (
+      !shouldRecordVersionSnapshot({
+        source: input.source,
+        autoSave: input.options?.autoSave,
+        force: input.options?.force || binaryAssetChanged,
+        hasPrevious: Boolean(prevProject),
+        sameHash: sameProject,
+        structuralChange,
+        addedLines: totalAdded,
+        removedLines: totalRemoved,
+        charDelta: maxCharDelta,
+        elapsedMs,
+      })
+    ) {
+      return null
+    }
+
+    // Persist deduplicated blobs
+    for (const [hash, text] of pendingTextWrites) {
+      this.writeBlob(hash, text)
+    }
+    for (const [hash, buf] of pendingBinWrites) {
+      this.writeBinaryBlob(hash, buf)
+    }
+
+    const chosenRel = manifest[primaryRel]
+      ? primaryRel
+      : (changedFiles[0]?.relativePath ?? sortedKeys[0] ?? primaryRel)
+    const chosenMeta = manifest[chosenRel]
+
+    const entry: LatexHistoryEntry = {
+      id: `${now.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+      file: path.resolve(absPaperDir, chosenRel),
+      relativePath: chosenRel,
+      timestamp: now,
+      source: input.source,
+      label: input.label?.trim() || undefined,
+      hash: primaryHash || chosenMeta?.hash || manifestDigest,
+      bytes: primaryBytes || chosenMeta?.bytes || totalBytes,
+      added: totalAdded,
+      removed: totalRemoved,
+      scope: 'project',
+      paperDir: absPaperDir,
+      files: manifest,
+      changedFiles,
+    }
+    this.entries.unshift(entry)
+    this.enforceLimits(now, entry.id)
+    this.saveIndex()
+    return entry
+  }
+
   list(filePath?: string): LatexHistoryEntry[] {
     if (!filePath) return [...this.entries]
     const abs = path.resolve(filePath)
@@ -301,36 +495,130 @@ export class LatexHistoryStore {
     return this.readBlob(entry.hash)
   }
 
+  readEntryFile(
+    id: string,
+    relativePath?: string,
+  ): { text?: string; binary?: Buffer; isBinary: boolean; relativePath: string; hash: string } | null {
+    const entry = this.getEntry(id)
+    if (!entry) return null
+    if (entry.scope === 'project' && entry.files) {
+      const rel = relativePath
+        ? relativePath.split(path.sep).join('/')
+        : entry.relativePath
+      const meta = entry.files[rel]
+      if (!meta) return null
+      if (meta.binary) {
+        const buf = this.readBinaryBlob(meta.hash)
+        if (!buf) return null
+        return { binary: buf, isBinary: true, relativePath: rel, hash: meta.hash }
+      }
+      const text = this.readBlob(meta.hash)
+      if (text === null) return null
+      return { text, isBinary: false, relativePath: rel, hash: meta.hash }
+    }
+    const text = this.readBlob(entry.hash)
+    if (text === null) return null
+    return { text, isBinary: false, relativePath: entry.relativePath, hash: entry.hash }
+  }
+
+  readBinaryBlob(hash: string): Buffer | null {
+    if (!/^[a-f0-9]{64}$/i.test(hash)) return null
+    try {
+      const binPath = path.join(this.blobsDir, `${hash}.bin`)
+      if (fs.existsSync(binPath)) {
+        return fs.readFileSync(binPath)
+      }
+    } catch {
+      // Ignore unreadable binary blob.
+    }
+    return null
+  }
+
   computeDiff(
     baseId: string,
     targetId: string | 'current',
     currentContentProvider: (filePath: string) => string,
+    options?: {
+      relativePath?: string
+      currentBinaryProvider?: (filePath: string) => Buffer | null
+    },
   ): LatexHistoryDiff {
     const baseEntry = this.getEntry(baseId)
     if (!baseEntry) {
       throw new Error(`History snapshot "${baseId}" not found`)
     }
-    const baseText = this.readBlob(baseEntry.hash) ?? ''
-    let targetText: string
-    let targetLabel: string
-    let targetTimestamp: number
-    let resolvedTargetId: string
-
-    if (targetId === 'current') {
-      targetText = currentContentProvider(baseEntry.file)
-      targetLabel = '当前工作区'
-      targetTimestamp = Date.now()
-      resolvedTargetId = 'current'
-    } else {
-      const targetEntry = this.getEntry(targetId)
-      if (!targetEntry) {
-        throw new Error(`History snapshot "${targetId}" not found`)
-      }
-      targetText = this.readBlob(targetEntry.hash) ?? ''
-      targetLabel = formatEntryLabel(targetEntry)
-      targetTimestamp = targetEntry.timestamp
-      resolvedTargetId = targetEntry.id
+    const targetEntry = targetId === 'current' ? null : this.getEntry(targetId)
+    if (targetId !== 'current' && !targetEntry) {
+      throw new Error(`History snapshot "${targetId}" not found`)
     }
+
+    const baseDir = baseEntry.paperDir
+      ? path.resolve(baseEntry.paperDir)
+      : path.resolve(this.workspace)
+
+    const requestedRel = options?.relativePath?.trim()
+      ? options.relativePath.split(path.sep).join('/')
+      : baseEntry.relativePath
+
+    const targetFilePath = baseEntry.scope === 'project'
+      ? path.resolve(baseDir, requestedRel)
+      : baseEntry.file
+
+    const baseFileMeta = baseEntry.scope === 'project' && baseEntry.files
+      ? baseEntry.files[requestedRel]
+      : { hash: baseEntry.hash, bytes: baseEntry.bytes, binary: false }
+
+    const targetFileMeta = targetEntry
+      ? (targetEntry.scope === 'project' && targetEntry.files
+        ? targetEntry.files[requestedRel]
+        : (targetEntry.relativePath === requestedRel
+          ? { hash: targetEntry.hash, bytes: targetEntry.bytes, binary: false }
+          : undefined))
+      : undefined
+
+    const targetLabel = targetEntry ? formatEntryLabel(targetEntry) : '当前工作区'
+    const targetTimestamp = targetEntry ? targetEntry.timestamp : Date.now()
+    const resolvedTargetId = targetEntry ? targetEntry.id : 'current'
+
+    const isBinary = Boolean(baseFileMeta?.binary || targetFileMeta?.binary || isBinaryAssetExt(requestedRel))
+
+    if (isBinary) {
+      let currentHash: string | undefined
+      let currentBytes: number | undefined
+      if (targetId === 'current') {
+        const curBuf = options?.currentBinaryProvider
+          ? options.currentBinaryProvider(targetFilePath)
+          : (fs.existsSync(targetFilePath) ? fs.readFileSync(targetFilePath) : null)
+        if (curBuf) {
+          currentHash = crypto.createHash('sha256').update(curBuf).digest('hex')
+          currentBytes = curBuf.length
+        }
+      }
+      return {
+        file: targetFilePath,
+        relativePath: requestedRel,
+        baseId: baseEntry.id,
+        baseLabel: formatEntryLabel(baseEntry),
+        baseTimestamp: baseEntry.timestamp,
+        targetId: resolvedTargetId,
+        targetLabel,
+        targetTimestamp,
+        added: 0,
+        removed: 0,
+        lines: [],
+        isBinary: true,
+        baseHash: baseFileMeta?.hash,
+        baseBytes: baseFileMeta?.bytes,
+        targetHash: targetEntry ? targetFileMeta?.hash : currentHash,
+        targetBytes: targetEntry ? targetFileMeta?.bytes : currentBytes,
+        targetIsCurrent: targetId === 'current',
+      }
+    }
+
+    const baseText = baseFileMeta ? (this.readBlob(baseFileMeta.hash) ?? '') : ''
+    const targetText = targetEntry
+      ? (targetFileMeta ? (this.readBlob(targetFileMeta.hash) ?? '') : '')
+      : currentContentProvider(targetFilePath)
 
     const lines = computeLineDiff(baseText, targetText)
     let added = 0
@@ -341,8 +629,8 @@ export class LatexHistoryStore {
     }
 
     return {
-      file: baseEntry.file,
-      relativePath: baseEntry.relativePath,
+      file: targetFilePath,
+      relativePath: requestedRel,
       baseId: baseEntry.id,
       baseLabel: formatEntryLabel(baseEntry),
       baseTimestamp: baseEntry.timestamp,
@@ -362,7 +650,13 @@ export class LatexHistoryStore {
     for (const entry of this.entries) {
       if (entry.source === 'checkpoint' || Boolean(entry.label)) checkpointEntries++
       else autoEntries++
-      if (!uniqueLogical.has(entry.hash)) {
+      if (entry.files) {
+        for (const meta of Object.values(entry.files)) {
+          if (!uniqueLogical.has(meta.hash)) {
+            uniqueLogical.set(meta.hash, meta.bytes)
+          }
+        }
+      } else if (!uniqueLogical.has(entry.hash)) {
         uniqueLogical.set(entry.hash, entry.bytes)
       }
     }
@@ -470,13 +764,21 @@ export class LatexHistoryStore {
     const hashRefCounts = new Map<string, number>()
     const hashDiskSizes = new Map<string, number>()
     let totalBlobDiskBytes = 0
+    const getEntryHashes = (e: LatexHistoryEntry): string[] => {
+      if (!e.files) return [e.hash]
+      const set = new Set<string>([e.hash])
+      for (const meta of Object.values(e.files)) set.add(meta.hash)
+      return Array.from(set)
+    }
     for (const entry of kept) {
-      const prevCount = hashRefCounts.get(entry.hash) ?? 0
-      hashRefCounts.set(entry.hash, prevCount + 1)
-      if (prevCount === 0) {
-        const size = this.getBlobDiskSize(entry.hash)
-        hashDiskSizes.set(entry.hash, size)
-        totalBlobDiskBytes += size
+      for (const h of getEntryHashes(entry)) {
+        const prevCount = hashRefCounts.get(h) ?? 0
+        hashRefCounts.set(h, prevCount + 1)
+        if (prevCount === 0) {
+          const size = this.getBlobDiskSize(h)
+          hashDiskSizes.set(h, size)
+          totalBlobDiskBytes += size
+        }
       }
     }
 
@@ -485,12 +787,14 @@ export class LatexHistoryStore {
         const candidate = kept[i]!
         if (candidate.source === 'checkpoint' || Boolean(candidate.label) || candidate.id === protectedEntryId) continue
         kept.splice(i, 1)
-        const nextCount = (hashRefCounts.get(candidate.hash) ?? 1) - 1
-        if (nextCount <= 0) {
-          hashRefCounts.delete(candidate.hash)
-          totalBlobDiskBytes -= hashDiskSizes.get(candidate.hash) ?? 0
-        } else {
-          hashRefCounts.set(candidate.hash, nextCount)
+        for (const h of getEntryHashes(candidate)) {
+          const nextCount = (hashRefCounts.get(h) ?? 1) - 1
+          if (nextCount <= 0) {
+            hashRefCounts.delete(h)
+            totalBlobDiskBytes -= hashDiskSizes.get(h) ?? 0
+          } else {
+            hashRefCounts.set(h, nextCount)
+          }
         }
       }
     }
@@ -504,7 +808,15 @@ export class LatexHistoryStore {
     let removedBlobs = 0
     let freedBytes = 0
     if (!fs.existsSync(this.blobsDir)) return { removedBlobs, freedBytes }
-    const referenced = new Set(this.entries.map(e => e.hash))
+    const referenced = new Set<string>()
+    for (const e of this.entries) {
+      referenced.add(e.hash)
+      if (e.files) {
+        for (const meta of Object.values(e.files)) {
+          referenced.add(meta.hash)
+        }
+      }
+    }
     let files: string[]
     try {
       files = fs.readdirSync(this.blobsDir)
@@ -548,6 +860,8 @@ export class LatexHistoryStore {
     try {
       const gzPath = path.join(this.blobsDir, `${hash}.txt.gz`)
       if (fs.existsSync(gzPath)) return fs.statSync(gzPath).size
+      const binPath = path.join(this.blobsDir, `${hash}.bin`)
+      if (fs.existsSync(binPath)) return fs.statSync(binPath).size
       const txtPath = path.join(this.blobsDir, `${hash}.txt`)
       if (fs.existsSync(txtPath)) return fs.statSync(txtPath).size
     } catch { /* ignore */ }
@@ -597,6 +911,20 @@ export class LatexHistoryStore {
     }
   }
 
+  private writeBinaryBlob(hash: string, content: Buffer): void {
+    try {
+      fs.mkdirSync(this.blobsDir, { recursive: true })
+      const binPath = path.join(this.blobsDir, `${hash}.bin`)
+      if (!fs.existsSync(binPath)) {
+        const tmp = `${binPath}.tmp-${process.pid}-${crypto.randomBytes(2).toString('hex')}`
+        fs.writeFileSync(tmp, content)
+        fs.renameSync(tmp, binPath)
+      }
+    } catch {
+      // Best-effort binary blob write.
+    }
+  }
+
   private readBlob(hash: string): string | null {
     try {
       const gzPath = path.join(this.blobsDir, `${hash}.txt.gz`)
@@ -614,12 +942,16 @@ export class LatexHistoryStore {
   }
 }
 
+function isBinaryAssetExt(relPath: string): boolean {
+  return /\.(?:png|jpe?g|gif|webp|bmp|tiff?|pdf|eps)$/i.test(relPath)
+}
+
 function isBlobFileName(name: string): boolean {
-  return /^[a-f0-9]{64}\.txt(?:\.gz)?$/i.test(name)
+  return /^[a-f0-9]{64}\.(?:txt(?:\.gz)?|bin)$/i.test(name)
 }
 
 function extractBlobHash(name: string): string | null {
-  const m = /^([a-f0-9]{64})\.txt(?:\.gz)?$/i.exec(name)
+  const m = /^([a-f0-9]{64})\.(?:txt(?:\.gz)?|bin)$/i.exec(name)
   return m ? m[1]! : null
 }
 

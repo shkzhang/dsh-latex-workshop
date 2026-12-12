@@ -227,6 +227,7 @@ export interface WorkspaceProjectSnapshot {
   activeFile: string | null
   rootProjects: RootProjectOption[]
   files: ProjectFileEntry[]
+  dirs?: string[]
   build: BuildState
   diagnostics: LatexDiagnostic[]
   outline: OutlineNode[]
@@ -340,6 +341,20 @@ export interface PdfTranslationResponsePayload {
 
 export type HistorySource = 'save' | 'ai-change' | 'build' | 'checkpoint' | 'restore-backup'
 
+export interface HistoryFileSnapshot {
+  hash: string
+  bytes: number
+  binary?: boolean
+}
+
+export interface HistoryChangedFile {
+  relativePath: string
+  status: 'added' | 'modified' | 'deleted'
+  binary?: boolean
+  added?: number
+  removed?: number
+}
+
 export interface LatexHistoryEntry {
   id: string
   file: string
@@ -351,6 +366,10 @@ export interface LatexHistoryEntry {
   bytes: number
   added: number
   removed: number
+  scope?: 'file' | 'project'
+  paperDir?: string
+  files?: Record<string, HistoryFileSnapshot>
+  changedFiles?: HistoryChangedFile[]
 }
 
 export interface LatexHistoryStorageStats {
@@ -391,6 +410,12 @@ export interface LatexHistoryDiff {
   added: number
   removed: number
   lines: DiffLine[]
+  isBinary?: boolean
+  baseHash?: string
+  baseBytes?: number
+  targetHash?: string
+  targetBytes?: number
+  targetIsCurrent?: boolean
 }
 
 export type AnnotationAuthor = 'ai' | 'user'

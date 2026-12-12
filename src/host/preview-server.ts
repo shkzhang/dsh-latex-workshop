@@ -31,8 +31,10 @@ const MIME_TYPES: Record<string, string> = {
   '.bcmap': 'application/octet-stream',
   '.pfb': 'application/octet-stream',
   '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.icc': 'application/vnd.iccprofile',
 }
 
 export class PreviewServer {
@@ -166,6 +168,20 @@ export class PreviewServer {
       : null
     if (relFromPdfjs) {
       return this.serveStaticFrom(this.pdfjsDir, relFromPdfjs, res)
+    }
+
+    // Also serve ../cmaps/, ../standard_fonts/, ../wasm/ relative to /viewer/viewer.html
+    // so PDF.js default relative URLs always resolve cleanly even before bridge overrides.
+    const relFromRoot = reqPath.startsWith(`${ROUTE_PREFIX}/`)
+      ? reqPath.slice(`${ROUTE_PREFIX}/`.length)
+      : null
+    if (
+      relFromRoot &&
+      (relFromRoot.startsWith('cmaps/') ||
+        relFromRoot.startsWith('standard_fonts/') ||
+        relFromRoot.startsWith('wasm/'))
+    ) {
+      return this.serveStaticFrom(this.pdfjsDir, relFromRoot, res)
     }
 
     const relFromKatex = reqPath.startsWith(`${API_ROUTES.katexAssets}/`)
@@ -351,6 +367,8 @@ let scrollEmitTimer = null;
 const workspace = params.get('workspace') || '';
 const pdfFilePath = params.get('pdfPath') || '';
 const hideBuiltinToolbar = params.get('hideToolbar') === '1';
+const isModalPreview = params.get('modal') === '1';
+let translateCardPinned = false;
 
 function emitPdfViewState() {
   const app = window.PDFViewerApplication;
@@ -406,6 +424,11 @@ function applyLayoutModes(app) {
 if (window.PDFViewerApplicationOptions) {
   window.PDFViewerApplicationOptions.set('defaultUrl', '');
   window.PDFViewerApplicationOptions.set('workerSrc', './build/pdf.worker.mjs');
+  window.PDFViewerApplicationOptions.set('cMapUrl', './cmaps/');
+  window.PDFViewerApplicationOptions.set('cMapPacked', true);
+  window.PDFViewerApplicationOptions.set('standardFontDataUrl', './standard_fonts/');
+  window.PDFViewerApplicationOptions.set('wasmUrl', './wasm/');
+  window.PDFViewerApplicationOptions.set('useSystemFonts', true);
 }
 
 function applyFitAndPaint(app, mode, forceRender, explicitScaleValue) {
@@ -472,14 +495,21 @@ function scheduleInitialPaint(app) {
 
 async function openPdfSource(app, url) {
   if (!app || !url) return;
+  const openOpts = {
+    cMapUrl: './cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: './standard_fonts/',
+    wasmUrl: './wasm/',
+    useSystemFonts: true,
+  };
   try {
     const resp = await fetch(url, { cache: 'no-store' });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const buf = await resp.arrayBuffer();
-    await app.open({ data: new Uint8Array(buf), originalUrl: url });
+    await app.open({ ...openOpts, data: new Uint8Array(buf), originalUrl: url });
   } catch (err) {
     console.warn('[dsh-latex-workshop] PDF ArrayBuffer open failed, falling back to URL:', err);
-    await app.open({ url });
+    await app.open({ ...openOpts, url });
   }
 }
 
@@ -493,12 +523,17 @@ function applyTheme(theme) {
   if (currentTheme === 'dark') {
     viewer.style.filter = 'invert(0.88) hue-rotate(180deg) contrast(0.95)';
     outer.style.background = '#18181b';
+    document.documentElement.style.setProperty('--body-bg-color', '#18181b');
     document.documentElement.dataset.dshPdfTheme = 'dark';
   } else if (currentTheme === 'sepia') {
     viewer.style.filter = 'sepia(0.28) contrast(0.96)';
     outer.style.background = '#f4ecd8';
+    document.documentElement.style.setProperty('--body-bg-color', '#f4ecd8');
     document.documentElement.dataset.dshPdfTheme = 'sepia';
   } else {
+    const lightBg = isModalPreview ? '#f6f7f9' : '#f1f5f9';
+    outer.style.background = lightBg;
+    document.documentElement.style.setProperty('--body-bg-color', lightBg);
     document.documentElement.dataset.dshPdfTheme = 'normal';
   }
 }
@@ -517,6 +552,13 @@ function injectOverlayStyles() {
       z-index: 40;
       animation: dshSyncPulse 1.8s ease-out forwards;
     }
+    :root {
+      --body-bg-color: \${isModalPreview ? '#f6f7f9' : '#f1f5f9'};
+    }
+    html, body, #outerContainer, #mainContainer, #viewerContainer {
+      background-color: var(--body-bg-color) !important;
+    }
+    \${isModalPreview ? '#viewer { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 14px 0; box-sizing: border-box; } .pdfViewer .page { border: none !important; margin: 4px auto !important; box-shadow: 0 2px 14px rgba(15, 23, 42, 0.12) !important; background: #ffffff; }' : '.pdfViewer .page { border: 1px solid rgba(15, 23, 42, 0.08) !important; box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08); }'}
     \${hideBuiltinToolbar ? ':root { --toolbar-height: 0px !important; } .toolbar { display: none !important; } #viewerContainer { inset: 0 !important; }' : ''}
     @keyframes dshSyncPulse {
       0% { opacity: 1; transform: scale(1.03); }
@@ -562,6 +604,12 @@ function injectOverlayStyles() {
       padding: 2px 8px;
       font-size: 11px;
       cursor: pointer;
+    }
+    #dsh-pdf-translate-card button.pinned {
+      background: rgba(76, 110, 245, 0.14);
+      border-color: #4c6ef5;
+      color: #3b5bdb;
+      font-weight: 600;
     }
     #dsh-pdf-translate-card .dsh-pdf-tr-math {
       background: #f1f5f9;
@@ -642,6 +690,11 @@ function injectOverlayStyles() {
       background: #2b2e38;
       color: #e2e8f0;
       border-color: rgba(148, 163, 184, 0.28);
+    }
+    html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card button.pinned {
+      background: rgba(99, 102, 241, 0.24);
+      border-color: #818cf8;
+      color: #c7d2fe;
     }
     html[data-dsh-pdf-theme="dark"] #dsh-pdf-translate-card .dsh-pdf-tr-math {
       background: #2b2e38;
@@ -889,6 +942,7 @@ function showTranslationCard(html, meta, opts) {
         \${rawLatex ? '<button id="dsh-tr-mode" type="button">源码</button>' : ''}
         \${copyText ? '<button id="dsh-tr-copy" type="button">复制</button>' : ''}
         <button id="dsh-tr-jump" type="button">跳至源码</button>
+        <button id="dsh-tr-pin" type="button" class="\${translateCardPinned ? 'pinned' : ''}" title="\${translateCardPinned ? '已固定（点击取消固定）' : '固定翻译窗（点击外部不关闭）'}">\${translateCardPinned ? '已固定' : '固定'}</button>
         <button id="dsh-tr-close" type="button">关闭</button>
       </span>
     </div>
@@ -919,6 +973,15 @@ function showTranslationCard(html, meta, opts) {
       void navigator.clipboard?.writeText(copyText).catch(() => {});
       copyBtn.textContent = '已复制';
       setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+    };
+  }
+  const pinBtn = card.querySelector('#dsh-tr-pin');
+  if (pinBtn) {
+    pinBtn.onclick = () => {
+      translateCardPinned = !translateCardPinned;
+      pinBtn.classList.toggle('pinned', translateCardPinned);
+      pinBtn.textContent = translateCardPinned ? '已固定' : '固定';
+      pinBtn.title = translateCardPinned ? '已固定（点击取消固定）' : '固定翻译窗（点击外部不关闭）';
     };
   }
   const closeBtn = card.querySelector('#dsh-tr-close');
@@ -1135,6 +1198,17 @@ async function reloadPdfPreserveScroll(newUrl) {
 
 function bootViewerBridge() {
   injectOverlayStyles();
+  document.addEventListener('mousedown', ev => {
+    const card = document.getElementById('dsh-pdf-translate-card');
+    if (!card || card.style.display === 'none' || translateCardPinned) return;
+    const target = ev.target;
+    if (target instanceof Node && card.contains(target)) return;
+    const actionBar = document.getElementById('dsh-pdf-action-bar');
+    if (actionBar && target instanceof Node && actionBar.contains(target)) return;
+    const ctxMenu = document.querySelector('.dsh-lw-iframe-ctx');
+    if (ctxMenu && target instanceof Node && ctxMenu.contains(target)) return;
+    card.style.display = 'none';
+  }, true);
   const waitApp = setInterval(() => {
     const app = window.PDFViewerApplication;
     if (!app || !app.initializedPromise) return;

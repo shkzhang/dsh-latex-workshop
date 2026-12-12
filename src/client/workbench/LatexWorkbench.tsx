@@ -19,6 +19,7 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  ClipboardPaste,
   Copy,
   Crosshair,
   Eye,
@@ -41,6 +42,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Pin,
   Play,
   RotateCcw,
@@ -129,7 +131,9 @@ interface DirTreeNode {
 
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
-function buildScopedFileTree(files: ProjectFileEntry[]): DirTreeNode[] {
+const INTERNAL_TREE_DRAG_MIME = 'application/x-dsh-lw-tree-path'
+
+function buildScopedFileTree(files: ProjectFileEntry[], dirs: string[] = []): DirTreeNode[] {
   const rootChildren: DirTreeNode[] = []
   const dirMap = new Map<string, DirTreeNode>()
 
@@ -147,6 +151,11 @@ function buildScopedFileTree(files: ProjectFileEntry[]): DirTreeNode[] {
       parent.children.push(node)
     }
     return node
+  }
+
+  for (const d of dirs) {
+    const clean = d.replace(/^\/+|\/+$/g, '')
+    if (clean) getOrCreateDir(clean)
   }
 
   for (const f of files) {
@@ -224,6 +233,8 @@ export function LatexWorkbench({
     showRaw?: boolean
     error?: string
   } | null>(null)
+  const [translateCardPinned, setTranslateCardPinned] = useState(false)
+  const translateCardRef = useRef<HTMLDivElement | null>(null)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
   const [mediaPreview, setMediaPreview] = useState<ProjectFileEntry | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
@@ -232,9 +243,15 @@ export function LatexWorkbench({
   const [focusedNoteSeq, setFocusedNoteSeq] = useState(0)
   const [resizingIdx, setResizingIdx] = useState<number | null>(null)
   const [resizingRail, setResizingRail] = useState(false)
-  const [treeCtxMenu, setTreeCtxMenu] = useState<{ x: number; y: number; node: DirTreeNode } | null>(null)
+  const [treeCtxMenu, setTreeCtxMenu] = useState<{ x: number; y: number; node: DirTreeNode | null } | null>(null)
   const [dropTargetDir, setDropTargetDir] = useState<string | null>(null)
   const [createDraft, setCreateDraft] = useState<{ kind: 'file' | 'dir'; dir: string; name: string } | null>(null)
+  const [renameDraft, setRenameDraft] = useState<{ absPath: string; relPath: string; kind: 'file' | 'dir'; name: string } | null>(null)
+  const [selectedTreeNode, setSelectedTreeNode] = useState<{ absPath: string; relPath: string; name: string; kind: 'file' | 'dir' } | null>(null)
+  const [treeClipboard, setTreeClipboard] = useState<{ absPath: string; relPath: string; name: string; kind: 'file' | 'dir' } | null>(null)
+  const [deleteConfirm, setDeleteConfirm] = useState<{ absPath: string; relPath: string; name: string; kind: 'file' | 'dir' } | null>(null)
+  const [internalDragTargetDir, setInternalDragTargetDir] = useState<string | null>(null)
+  const internalDragRef = useRef<{ absPath: string; relPath: string; kind: 'file' | 'dir' } | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const railRef = useRef<HTMLElement | null>(null)
   const treeDropRef = useRef<HTMLDivElement | null>(null)
@@ -367,6 +384,90 @@ export function LatexWorkbench({
     }
   }, [workspace, store, createDraft, isZh])
 
+  const resolveAbsForNode = useCallback((node: DirTreeNode): string => {
+    if (node.type === 'file' && node.file) return node.file.path
+    const paperDir = state?.snapshot?.paperDir || workspace || ''
+    return `${paperDir.replace(/\/+$/, '')}/${node.path.replace(/^\/+/, '')}`
+  }, [state?.snapshot?.paperDir, workspace])
+
+  const commitRenameDraft = useCallback(async () => {
+    if (!workspace || !store || !renameDraft) return
+    const nextName = renameDraft.name.trim()
+    const origName = renameDraft.relPath.split('/').pop() ?? ''
+    if (!nextName || nextName === origName) {
+      setRenameDraft(null)
+      return
+    }
+    try {
+      const res = await latexApi.renameProjectEntry(workspace, renameDraft.absPath, nextName)
+      store.remapOpenPath(res.renamed.oldPath, res.renamed.newPath)
+      if (res.snapshot) store.applySnapshot(res.snapshot)
+      store.showToast(isZh ? `已重命名为 ${nextName}` : `Renamed to ${nextName}`, 2000)
+      setRenameDraft(null)
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3200)
+    }
+  }, [workspace, store, renameDraft, isZh])
+
+  const performTreeMove = useCallback(async (sourceAbsPath: string, targetRelDir: string) => {
+    if (!workspace || !store) return
+    try {
+      const res = await latexApi.moveProjectEntry(workspace, sourceAbsPath, targetRelDir || undefined)
+      if (res.moved.oldPath !== res.moved.newPath) {
+        store.remapOpenPath(res.moved.oldPath, res.moved.newPath)
+        if (targetRelDir) {
+          store.setExpandedDirs(prev => ({ ...prev, [targetRelDir]: true }))
+        }
+        store.showToast(isZh ? `已移动到 ${res.moved.relativePath}` : `Moved to ${res.moved.relativePath}`, 2000)
+      }
+      if (res.snapshot) store.applySnapshot(res.snapshot)
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3200)
+    }
+  }, [workspace, store, isZh])
+
+  const performTreePaste = useCallback(async (targetRelDir: string) => {
+    if (!workspace || !store || !treeClipboard) return
+    try {
+      const res = await latexApi.copyProjectEntry(workspace, treeClipboard.absPath, targetRelDir || undefined)
+      if (res.snapshot) store.applySnapshot(res.snapshot)
+      if (targetRelDir) {
+        store.setExpandedDirs(prev => ({ ...prev, [targetRelDir]: true }))
+      }
+      store.showToast(isZh ? `已粘贴为 ${res.copied.relativePath}` : `Pasted as ${res.copied.relativePath}`, 2000)
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3200)
+    }
+  }, [workspace, store, treeClipboard, isZh])
+
+  const confirmDeleteEntry = useCallback(async () => {
+    if (!workspace || !store || !deleteConfirm) return
+    try {
+      const res = await latexApi.deleteProjectEntry(workspace, deleteConfirm.absPath)
+      store.removeOpenPath(res.deleted.deletedPath)
+      if (res.snapshot) store.applySnapshot(res.snapshot)
+      if (selectedTreeNode?.absPath === deleteConfirm.absPath) setSelectedTreeNode(null)
+      if (treeClipboard?.absPath === deleteConfirm.absPath) setTreeClipboard(null)
+      store.showToast(isZh ? `已删除 ${deleteConfirm.relPath}` : `Deleted ${deleteConfirm.relPath}`, 2000)
+      setDeleteConfirm(null)
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3200)
+    }
+  }, [workspace, store, deleteConfirm, selectedTreeNode, treeClipboard, isZh])
+
+  // Auto-close unpinned floating translation card when clicking anywhere outside
+  useEffect(() => {
+    if (!translateCard || translateCardPinned) return
+    const onDocDown = (ev: MouseEvent): void => {
+      const target = ev.target
+      if (target instanceof Node && translateCardRef.current?.contains(target)) return
+      if (target instanceof Element && (target.closest('.dsh-lw-quote-bar') || target.closest('.dsh-lw-ctx-menu'))) return
+      setTranslateCard(null)
+    }
+    window.addEventListener('mousedown', onDocDown, true)
+    return () => window.removeEventListener('mousedown', onDocDown, true)
+  }, [translateCard, translateCardPinned])
+
   // Capture-phase drag-and-drop interception for the Paper File Tree:
   // Bypasses DSH's document bubble-phase DropOverlay cleanly whenever files are dragged over our directory tree!
   useEffect(() => {
@@ -376,8 +477,12 @@ export function LatexWorkbench({
     }
     let suppressedDshOverlay = false
 
-    const isFileDrag = (ev: DragEvent): boolean =>
-      Boolean(ev.dataTransfer && Array.from(ev.dataTransfer.types).includes('Files'))
+    const isFileDrag = (ev: DragEvent): boolean => {
+      if (internalDragRef.current) return false
+      const types = ev.dataTransfer ? Array.from(ev.dataTransfer.types) : []
+      if (types.includes(INTERNAL_TREE_DRAG_MIME)) return false
+      return types.includes('Files')
+    }
 
     const resolveDropDirAtPoint = (ev: DragEvent): string | null => {
       const zone = treeDropRef.current
@@ -476,8 +581,8 @@ export function LatexWorkbench({
   }, [buildMenuOpen])
 
   const fileTree = useMemo(
-    () => buildScopedFileTree(state?.snapshot?.files ?? []),
-    [state?.snapshot?.files],
+    () => buildScopedFileTree(state?.snapshot?.files ?? [], state?.snapshot?.dirs ?? []),
+    [state?.snapshot?.files, state?.snapshot?.dirs],
   )
 
   const syncHtmlFromSource = useCallback(async (file: string, line: number) => {
@@ -1052,7 +1157,24 @@ export function LatexWorkbench({
                 onTranslateSelection={handleTranslateEditorSelection}
               />
             ) : (
-              <div className="dsh-lw-empty">{tText(lang, 'noRootFile')}</div>
+              <div className="dsh-lw-empty" style={{ flexDirection: 'column', gap: 10 }}>
+                <span>
+                  {isZh
+                    ? '当前目录未检测到可编辑的 .tex / .bib 文件'
+                    : 'No editable .tex / .bib files found in this folder'}
+                </span>
+                <button
+                  type="button"
+                  className="dsh-lw-btn primary"
+                  onClick={() => {
+                    if (!workspace) return
+                    setCreateDraft({ kind: 'file', dir: '', name: 'main.tex' })
+                  }}
+                >
+                  <FilePlus size={13} />
+                  <span>{isZh ? '新建 main.tex' : 'Create main.tex'}</span>
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -1457,8 +1579,63 @@ export function LatexWorkbench({
                   </div>
                   <div
                     ref={treeDropRef}
-                    className={`dsh-lw-rail-body dsh-lw-tree-dropzone ${dropTargetDir === '' ? 'drag-over-root' : ''}`}
+                    tabIndex={0}
+                    className={`dsh-lw-rail-body dsh-lw-tree-dropzone ${(dropTargetDir === '' || internalDragTargetDir === '') ? 'drag-over-root' : ''}`}
                     data-lw-drop-dir=""
+                    onContextMenu={ev => {
+                      if ((ev.target as Element)?.closest('.dsh-lw-tree-row')) return
+                      ev.preventDefault()
+                      setTreeCtxMenu({ x: ev.clientX, y: ev.clientY, node: null })
+                    }}
+                    onDragOver={ev => {
+                      if (!internalDragRef.current) return
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      ev.dataTransfer.dropEffect = 'move'
+                      const hitDir = (ev.target as Element)?.closest<HTMLElement>('[data-lw-drop-dir]')?.dataset.lwDropDir ?? ''
+                      setInternalDragTargetDir(prev => (prev === hitDir ? prev : hitDir))
+                    }}
+                    onDrop={ev => {
+                      const dragInfo = internalDragRef.current
+                      if (!dragInfo) return
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      const hitDir = (ev.target as Element)?.closest<HTMLElement>('[data-lw-drop-dir]')?.dataset.lwDropDir ?? ''
+                      internalDragRef.current = null
+                      setInternalDragTargetDir(null)
+                      if (dragInfo.kind === 'dir' && (hitDir === dragInfo.relPath || hitDir.startsWith(`${dragInfo.relPath}/`))) {
+                        return
+                      }
+                      const curParent = dragInfo.relPath.includes('/') ? dragInfo.relPath.slice(0, dragInfo.relPath.lastIndexOf('/')) : ''
+                      if (curParent === hitDir) return
+                      void performTreeMove(dragInfo.absPath, hitDir)
+                    }}
+                    onKeyDown={ev => {
+                      if (renameDraft || createDraft) return
+                      if (!selectedTreeNode) return
+                      if (ev.key === 'F2') {
+                        ev.preventDefault()
+                        setRenameDraft({
+                          absPath: selectedTreeNode.absPath,
+                          relPath: selectedTreeNode.relPath,
+                          kind: selectedTreeNode.kind,
+                          name: selectedTreeNode.name,
+                        })
+                      } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'c') {
+                        ev.preventDefault()
+                        setTreeClipboard(selectedTreeNode)
+                        store.showToast(isZh ? `已复制 ${selectedTreeNode.name}` : `Copied ${selectedTreeNode.name}`, 1500)
+                      } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'v' && treeClipboard) {
+                        ev.preventDefault()
+                        const destDir = selectedTreeNode.kind === 'dir'
+                          ? selectedTreeNode.relPath
+                          : (selectedTreeNode.relPath.includes('/') ? selectedTreeNode.relPath.slice(0, selectedTreeNode.relPath.lastIndexOf('/')) : '')
+                        void performTreePaste(destDir)
+                      } else if (ev.key === 'Delete' || ev.key === 'Backspace') {
+                        ev.preventDefault()
+                        setDeleteConfirm(selectedTreeNode)
+                      }
+                    }}
                   >
                     {createDraft ? (
                       <div className="dsh-lw-tree-create-row">
@@ -1506,12 +1683,31 @@ export function LatexWorkbench({
                       <ScopedDirectoryTree
                         nodes={fileTree}
                         activeFile={activeFile}
+                        selectedPath={selectedTreeNode?.absPath ?? null}
                         expandedDirs={expandedDirs}
-                        dropTargetDir={dropTargetDir}
-                        onToggleDir={toggleDir}
+                        dropTargetDir={dropTargetDir ?? internalDragTargetDir}
+                        renameDraft={renameDraft}
+                        resolveAbsForNode={resolveAbsForNode}
+                        onToggleDir={dirPath => {
+                          setSelectedTreeNode({
+                            absPath: `${(snap?.paperDir || workspace).replace(/\/+$/, '')}/${dirPath.replace(/^\/+/, '')}`,
+                            relPath: dirPath,
+                            name: dirPath.split('/').pop() ?? dirPath,
+                            kind: 'dir',
+                          })
+                          toggleDir(dirPath)
+                        }}
                         onOpenFile={fp => {
+                          const entry = snap?.files.find(f => f.path === fp)
+                          if (entry) {
+                            setSelectedTreeNode({
+                              absPath: entry.path,
+                              relPath: entry.relativePath,
+                              name: entry.name,
+                              kind: 'file',
+                            })
+                          }
                           if (isMediaVisiblePath(fp)) {
-                            const entry = snap?.files.find(f => f.path === fp)
                             if (entry) setMediaPreview(entry)
                             return
                           }
@@ -1519,8 +1715,31 @@ export function LatexWorkbench({
                         }}
                         onContextMenu={(ev, node) => {
                           ev.preventDefault()
+                          ev.stopPropagation()
+                          const abs = resolveAbsForNode(node)
+                          setSelectedTreeNode({
+                            absPath: abs,
+                            relPath: node.type === 'dir' ? node.path : (node.file?.relativePath ?? node.name),
+                            name: node.name,
+                            kind: node.type,
+                          })
                           setTreeCtxMenu({ x: ev.clientX, y: ev.clientY, node })
                         }}
+                        onDragStartNode={(ev, node) => {
+                          const abs = resolveAbsForNode(node)
+                          const rel = node.type === 'dir' ? node.path : (node.file?.relativePath ?? node.name)
+                          internalDragRef.current = { absPath: abs, relPath: rel, kind: node.type }
+                          ev.dataTransfer.effectAllowed = 'move'
+                          ev.dataTransfer.setData(INTERNAL_TREE_DRAG_MIME, abs)
+                          ev.dataTransfer.setData('text/plain', rel)
+                        }}
+                        onDragEndNode={() => {
+                          internalDragRef.current = null
+                          setInternalDragTargetDir(null)
+                        }}
+                        onRenameChange={name => setRenameDraft(prev => (prev ? { ...prev, name } : null))}
+                        onRenameCommit={() => { void commitRenameDraft() }}
+                        onRenameCancel={() => setRenameDraft(null)}
                       />
                     )}
                     {dropTargetDir !== null ? (
@@ -2047,7 +2266,7 @@ export function LatexWorkbench({
 
       {/* Floating LaTeX Selection Translation Card */}
       {translateCard ? (
-        <div className="dsh-lw-translate-card">
+        <div ref={translateCardRef} className="dsh-lw-translate-card">
           <div className="dsh-lw-translate-card-hdr">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
               <Languages size={13} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} />
@@ -2081,6 +2300,17 @@ export function LatexWorkbench({
                   </button>
                 </>
               ) : null}
+              <button
+                type="button"
+                className={`dsh-lw-btn icon-only ${translateCardPinned ? 'active' : ''}`}
+                style={{ width: 22, height: 22 }}
+                onClick={() => setTranslateCardPinned(p => !p)}
+                title={translateCardPinned
+                  ? (isZh ? '已固定（点击取消固定，外部点击可关闭）' : 'Pinned (click to unpin)')
+                  : (isZh ? '固定翻译窗（点击外部不关闭）' : 'Pin translation popup')}
+              >
+                <Pin size={12} />
+              </button>
               <button
                 type="button"
                 className="dsh-lw-btn icon-only"
@@ -2156,7 +2386,9 @@ export function LatexWorkbench({
           lang={lang}
           onClose={() => setHistoryOpen(false)}
           onRestored={restoredFile => {
-            void store.reloadFileFromDisk(restoredFile)
+            if (!isMediaVisiblePath(restoredFile)) {
+              void store.reloadFileFromDisk(restoredFile)
+            }
           }}
           onOpenInlineDiff={entry => {
             void store.openInlineDiff(entry)
@@ -2217,7 +2449,7 @@ export function LatexWorkbench({
         const assetUrl = `${API_ROUTES.fileAsset}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(mediaPreview.path)}&t=${Math.floor(mediaPreview.mtimeMs || 0)}`
         const isImg = isImagePreviewPath(mediaPreview.path)
         const isPdf = isPdfPath(mediaPreview.path)
-        const pdfViewerUrl = `${API_ROUTES.viewerHtml}?file=${encodeURIComponent(assetUrl)}&fit=page-fit&theme=${encodeURIComponent(state.previewTheme)}`
+        const pdfViewerUrl = `${API_ROUTES.viewerHtml}?file=${encodeURIComponent(assetUrl)}&fit=page-fit&hideToolbar=1&modal=1&theme=${encodeURIComponent(state.previewTheme)}`
         const includeSnippet = `\\includegraphics[width=\\linewidth]{${mediaPreview.relativePath}}`
         return (
           <div className="dsh-lw-modal-backdrop" onMouseDown={() => setMediaPreview(null)}>
@@ -2315,6 +2547,43 @@ export function LatexWorkbench({
         )
       })() : null}
 
+      {deleteConfirm ? (
+        <div className="dsh-lw-modal-backdrop" onMouseDown={() => setDeleteConfirm(null)}>
+          <div
+            className="dsh-lw-confirm-modal"
+            onMouseDown={ev => ev.stopPropagation()}
+          >
+            <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--lw-fg)', marginBottom: 8 }}>
+              {deleteConfirm.kind === 'dir'
+                ? (isZh ? '确认删除文件夹？' : 'Delete Folder?')
+                : (isZh ? '确认删除文件？' : 'Delete File?')}
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--lw-fg-secondary)', lineHeight: 1.55, marginBottom: 16 }}>
+              {isZh
+                ? `即将从磁盘永久删除「${deleteConfirm.relPath}」${deleteConfirm.kind === 'dir' ? '及其内部所有内容' : ''}，此操作无法撤销。`
+                : `Permanently delete "${deleteConfirm.relPath}"${deleteConfirm.kind === 'dir' ? ' and all its contents' : ''}? This cannot be undone.`}
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="dsh-lw-btn subtle"
+                onClick={() => setDeleteConfirm(null)}
+              >
+                {isZh ? '取消' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                className="dsh-lw-btn danger"
+                onClick={() => { void confirmDeleteEntry() }}
+              >
+                <Trash2 size={13} />
+                <span>{isZh ? '确认删除' : 'Delete'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {treeCtxMenu ? (() => {
         const node = treeCtxMenu.node
         const paperDir = snap?.paperDir || workspace
@@ -2333,7 +2602,54 @@ export function LatexWorkbench({
         }
 
         const items: ContextMenuEntry[] = []
-        if (node.type === 'dir') {
+        if (!node) {
+          items.push(
+            {
+              type: 'item',
+              id: 'new-file-root',
+              label: isZh ? '新建文件…' : 'New File…',
+              icon: <FilePlus size={13} />,
+              onSelect: () => setCreateDraft({ kind: 'file', dir: '', name: '' }),
+            },
+            {
+              type: 'item',
+              id: 'new-folder-root',
+              label: isZh ? '新建文件夹…' : 'New Folder…',
+              icon: <FolderPlus size={13} />,
+              onSelect: () => setCreateDraft({ kind: 'dir', dir: '', name: '' }),
+            },
+            {
+              type: 'item',
+              id: 'upload-root',
+              label: isZh ? '导入 / 上传文件…' : 'Import / Upload Files…',
+              icon: <Upload size={13} />,
+              onSelect: () => openFilePickerForDir(''),
+            },
+          )
+          if (treeClipboard) {
+            items.push(
+              { type: 'separator', id: 'sep-root-paste' },
+              {
+                type: 'item',
+                id: 'paste-root',
+                label: isZh ? `粘贴「${treeClipboard.name}」到根目录` : `Paste "${treeClipboard.name}"`,
+                icon: <ClipboardPaste size={13} />,
+                shortcut: isMac ? '⌘V' : 'Ctrl+V',
+                onSelect: () => { void performTreePaste('') },
+              },
+            )
+          }
+          items.push(
+            { type: 'separator', id: 'sep-root-reveal' },
+            {
+              type: 'item',
+              id: 'reveal-root',
+              label: revealLabel,
+              icon: <FolderOpen size={13} />,
+              onSelect: () => revealPath(paperDir),
+            },
+          )
+        } else if (node.type === 'dir') {
           const absDir = `${paperDir.replace(/\/+$/, '')}/${node.path.replace(/^\/+/, '')}`
           const isOpen = expandedDirs[node.path] ?? false
           items.push(
@@ -2371,6 +2687,42 @@ export function LatexWorkbench({
                 setCreateDraft({ kind: 'dir', dir: node.path, name: '' })
               },
             },
+            { type: 'separator', id: 'sep-dir-edit' },
+            {
+              type: 'item',
+              id: 'copy-dir',
+              label: isZh ? '复制文件夹' : 'Copy Folder',
+              icon: <Copy size={13} />,
+              shortcut: isMac ? '⌘C' : 'Ctrl+C',
+              onSelect: () => {
+                setTreeClipboard({ absPath: absDir, relPath: node.path, name: node.name, kind: 'dir' })
+                store.showToast(isZh ? `已复制 ${node.name}` : `Copied ${node.name}`, 1500)
+              },
+            },
+            ...(treeClipboard ? [{
+              type: 'item' as const,
+              id: 'paste-into-dir',
+              label: isZh ? `粘贴「${treeClipboard.name}」到此目录` : `Paste "${treeClipboard.name}" Here`,
+              icon: <ClipboardPaste size={13} />,
+              shortcut: isMac ? '⌘V' : 'Ctrl+V',
+              onSelect: () => { void performTreePaste(node.path) },
+            }] : []),
+            {
+              type: 'item',
+              id: 'rename-dir',
+              label: isZh ? '重命名' : 'Rename',
+              icon: <Pencil size={13} />,
+              shortcut: 'F2',
+              onSelect: () => setRenameDraft({ absPath: absDir, relPath: node.path, kind: 'dir', name: node.name }),
+            },
+            {
+              type: 'item',
+              id: 'delete-dir',
+              label: isZh ? '删除文件夹' : 'Delete Folder',
+              icon: <Trash2 size={13} />,
+              danger: true,
+              onSelect: () => setDeleteConfirm({ absPath: absDir, relPath: node.path, name: node.name, kind: 'dir' }),
+            },
             { type: 'separator', id: 'sep-dir-1' },
             {
               type: 'item',
@@ -2397,6 +2749,7 @@ export function LatexWorkbench({
           )
         } else if (node.file) {
           const f = node.file
+          const parentRelDir = f.relativePath.includes('/') ? f.relativePath.slice(0, f.relativePath.lastIndexOf('/')) : ''
           const isMedia = isMediaVisiblePath(f.path)
           const isTex = /\.(?:tex|ltx|rtex)$/i.test(f.path)
           if (isMedia) {
@@ -2454,6 +2807,42 @@ export function LatexWorkbench({
             }
           }
           items.push(
+            { type: 'separator', id: 'sep-file-edit' },
+            {
+              type: 'item',
+              id: 'copy-file',
+              label: isZh ? '复制文件' : 'Copy File',
+              icon: <Copy size={13} />,
+              shortcut: isMac ? '⌘C' : 'Ctrl+C',
+              onSelect: () => {
+                setTreeClipboard({ absPath: f.path, relPath: f.relativePath, name: f.name, kind: 'file' })
+                store.showToast(isZh ? `已复制 ${f.name}` : `Copied ${f.name}`, 1500)
+              },
+            },
+            ...(treeClipboard ? [{
+              type: 'item' as const,
+              id: 'paste-near-file',
+              label: isZh ? `粘贴「${treeClipboard.name}」到此目录` : `Paste "${treeClipboard.name}" Here`,
+              icon: <ClipboardPaste size={13} />,
+              shortcut: isMac ? '⌘V' : 'Ctrl+V',
+              onSelect: () => { void performTreePaste(parentRelDir) },
+            }] : []),
+            {
+              type: 'item',
+              id: 'rename-file',
+              label: isZh ? '重命名' : 'Rename',
+              icon: <Pencil size={13} />,
+              shortcut: 'F2',
+              onSelect: () => setRenameDraft({ absPath: f.path, relPath: f.relativePath, kind: 'file', name: f.name }),
+            },
+            {
+              type: 'item',
+              id: 'delete-file',
+              label: isZh ? '删除文件' : 'Delete File',
+              icon: <Trash2 size={13} />,
+              danger: true,
+              onSelect: () => setDeleteConfirm({ absPath: f.path, relPath: f.relativePath, name: f.name, kind: 'file' }),
+            },
             { type: 'separator', id: 'sep-file-1' },
             {
               type: 'item',
@@ -2500,54 +2889,107 @@ export function LatexWorkbench({
 function ScopedDirectoryTree({
   nodes,
   activeFile,
+  selectedPath,
   expandedDirs,
   dropTargetDir,
+  renameDraft,
+  resolveAbsForNode,
   onToggleDir,
   onOpenFile,
   onContextMenu,
+  onDragStartNode,
+  onDragEndNode,
+  onRenameChange,
+  onRenameCommit,
+  onRenameCancel,
   depth = 0,
 }: {
   nodes: DirTreeNode[]
   activeFile: string | null
+  selectedPath: string | null
   expandedDirs: Record<string, boolean>
   dropTargetDir: string | null
+  renameDraft: { absPath: string; relPath: string; kind: 'file' | 'dir'; name: string } | null
+  resolveAbsForNode: (node: DirTreeNode) => string
   onToggleDir: (dirPath: string) => void
   onOpenFile: (filePath: string) => void
   onContextMenu?: (ev: React.MouseEvent, node: DirTreeNode) => void
+  onDragStartNode?: (ev: React.DragEvent, node: DirTreeNode) => void
+  onDragEndNode?: () => void
+  onRenameChange?: (name: string) => void
+  onRenameCommit?: () => void
+  onRenameCancel?: () => void
   depth?: number
 }) {
   return (
     <div className="dsh-lw-tree">
       {nodes.map(node => {
+        const absPath = resolveAbsForNode(node)
+        const isRenaming = renameDraft?.absPath === absPath
+        const isSelected = selectedPath === absPath
+
         if (node.type === 'dir') {
           const isOpen = expandedDirs[node.path] ?? false
           const isDropTarget = dropTargetDir === node.path
           return (
             <div key={node.path} className="dsh-lw-tree-branch" data-lw-drop-dir={node.path}>
-              <button
-                type="button"
-                className={`dsh-lw-tree-row dir ${isOpen ? 'open' : ''} ${isDropTarget ? 'drop-target' : ''}`}
-                data-lw-drop-dir={node.path}
-                onClick={() => onToggleDir(node.path)}
-                onContextMenu={ev => onContextMenu?.(ev, node)}
-                title={node.path}
-              >
-                <span className="dsh-lw-tree-caret">
-                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                </span>
-                <DshFolderIcon open={isOpen} size={15} />
-                <span className="dsh-lw-tree-name">{node.name}</span>
-              </button>
+              {isRenaming ? (
+                <div className="dsh-lw-tree-row dir renaming" data-lw-drop-dir={node.path}>
+                  <span className="dsh-lw-tree-caret">
+                    {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  </span>
+                  <DshFolderIcon open={isOpen} size={15} />
+                  <input
+                    className="dsh-lw-tree-rename-input"
+                    autoFocus
+                    value={renameDraft.name}
+                    onFocus={ev => ev.currentTarget.select()}
+                    onChange={ev => onRenameChange?.(ev.target.value)}
+                    onKeyDown={ev => {
+                      ev.stopPropagation()
+                      if (ev.key === 'Enter') onRenameCommit?.()
+                      else if (ev.key === 'Escape') onRenameCancel?.()
+                    }}
+                    onBlur={() => onRenameCommit?.()}
+                  />
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  draggable
+                  className={`dsh-lw-tree-row dir ${isOpen ? 'open' : ''} ${isDropTarget ? 'drop-target' : ''} ${isSelected ? 'selected' : ''}`}
+                  data-lw-drop-dir={node.path}
+                  onClick={() => onToggleDir(node.path)}
+                  onContextMenu={ev => onContextMenu?.(ev, node)}
+                  onDragStart={ev => onDragStartNode?.(ev, node)}
+                  onDragEnd={() => onDragEndNode?.()}
+                  title={node.path}
+                >
+                  <span className="dsh-lw-tree-caret">
+                    {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  </span>
+                  <DshFolderIcon open={isOpen} size={15} />
+                  <span className="dsh-lw-tree-name">{node.name}</span>
+                </button>
+              )}
               {isOpen ? (
                 <div className="dsh-lw-tree-children" data-lw-drop-dir={node.path}>
                   <ScopedDirectoryTree
                     nodes={node.children}
                     activeFile={activeFile}
+                    selectedPath={selectedPath}
                     expandedDirs={expandedDirs}
                     dropTargetDir={dropTargetDir}
+                    renameDraft={renameDraft}
+                    resolveAbsForNode={resolveAbsForNode}
                     onToggleDir={onToggleDir}
                     onOpenFile={onOpenFile}
                     onContextMenu={onContextMenu}
+                    onDragStartNode={onDragStartNode}
+                    onDragEndNode={onDragEndNode}
+                    onRenameChange={onRenameChange}
+                    onRenameCommit={onRenameCommit}
+                    onRenameCancel={onRenameCancel}
                     depth={depth + 1}
                   />
                 </div>
@@ -2559,14 +3001,41 @@ function ScopedDirectoryTree({
         const f = node.file!
         const isActive = activeFile === f.path
         const parentRelDir = f.relativePath.includes('/') ? f.relativePath.slice(0, f.relativePath.lastIndexOf('/')) : ''
+        if (isRenaming) {
+          return (
+            <div key={f.path} className="dsh-lw-tree-row file renaming" data-lw-drop-dir={parentRelDir}>
+              <DshFileTypeIcon path={f.path} size={15} />
+              <input
+                className="dsh-lw-tree-rename-input"
+                autoFocus
+                value={renameDraft.name}
+                onFocus={ev => {
+                  const dotIdx = ev.currentTarget.value.lastIndexOf('.')
+                  if (dotIdx > 0) ev.currentTarget.setSelectionRange(0, dotIdx)
+                  else ev.currentTarget.select()
+                }}
+                onChange={ev => onRenameChange?.(ev.target.value)}
+                onKeyDown={ev => {
+                  ev.stopPropagation()
+                  if (ev.key === 'Enter') onRenameCommit?.()
+                  else if (ev.key === 'Escape') onRenameCancel?.()
+                }}
+                onBlur={() => onRenameCommit?.()}
+              />
+            </div>
+          )
+        }
         return (
           <button
             key={f.path}
             type="button"
-            className={`dsh-lw-tree-row file ${isActive ? 'active' : ''}`}
+            draggable
+            className={`dsh-lw-tree-row file ${isActive ? 'active' : ''} ${isSelected && !isActive ? 'selected' : ''}`}
             data-lw-drop-dir={parentRelDir}
             onClick={() => onOpenFile(f.path)}
             onContextMenu={ev => onContextMenu?.(ev, node)}
+            onDragStart={ev => onDragStartNode?.(ev, node)}
+            onDragEnd={() => onDragEndNode?.()}
             title={f.relativePath}
           >
             <DshFileTypeIcon path={f.path} size={15} />

@@ -210,7 +210,10 @@ async function handleHttp(
   if (
     pathname.startsWith(API_ROUTES.viewerAssets) ||
     pathname.startsWith(API_ROUTES.pdfjsAssets) ||
-    pathname.startsWith(API_ROUTES.katexAssets)
+    pathname.startsWith(API_ROUTES.katexAssets) ||
+    pathname.startsWith(`${ROUTE_PREFIX}/cmaps/`) ||
+    pathname.startsWith(`${ROUTE_PREFIX}/standard_fonts/`) ||
+    pathname.startsWith(`${ROUTE_PREFIX}/wasm/`)
   ) {
     if (deps.previewServer.serveViewerAsset(pathname, res)) return
   }
@@ -356,6 +359,46 @@ async function handleHttp(
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
     const created = proj.createProjectEntry(body.targetDir, body.name, body.kind === 'dir' ? 'dir' : 'file', body.content ?? '')
     return sendJson(res, 200, { created, snapshot: proj.getSnapshot() })
+  }
+
+  if (pathname === API_ROUTES.fileRename && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; path: string; newName: string }>(req)
+    if (!body.workspace || !body.path || !body.newName?.trim()) {
+      return sendJson(res, 400, { error: 'workspace, path, and newName are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const renamed = proj.renameProjectEntry(body.path, body.newName)
+    return sendJson(res, 200, { renamed, snapshot: proj.getSnapshot() })
+  }
+
+  if (pathname === API_ROUTES.fileMove && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; sourcePath: string; targetDir?: string }>(req)
+    if (!body.workspace || !body.sourcePath) {
+      return sendJson(res, 400, { error: 'workspace and sourcePath are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const moved = proj.moveProjectEntry(body.sourcePath, body.targetDir)
+    return sendJson(res, 200, { moved, snapshot: proj.getSnapshot() })
+  }
+
+  if (pathname === API_ROUTES.fileCopy && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; sourcePath: string; targetDir?: string }>(req)
+    if (!body.workspace || !body.sourcePath) {
+      return sendJson(res, 400, { error: 'workspace and sourcePath are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const copied = proj.copyProjectEntry(body.sourcePath, body.targetDir)
+    return sendJson(res, 200, { copied, snapshot: proj.getSnapshot() })
+  }
+
+  if (pathname === API_ROUTES.fileDelete && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; path: string }>(req)
+    if (!body.workspace || !body.path) {
+      return sendJson(res, 400, { error: 'workspace and path are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const deleted = proj.deleteProjectEntry(body.path)
+    return sendJson(res, 200, { deleted, snapshot: proj.getSnapshot() })
   }
 
   if (pathname === API_ROUTES.fileReveal && method === 'POST') {
@@ -875,19 +918,53 @@ async function handleHttp(
   }
 
   if (pathname === API_ROUTES.historyDiff && method === 'POST') {
-    const body = await readJsonBody<{ workspace: string; baseId: string; targetId?: string | 'current' }>(req)
+    const body = await readJsonBody<{ workspace: string; baseId: string; targetId?: string | 'current'; relativePath?: string }>(req)
     if (!body.workspace || !body.baseId) return sendJson(res, 400, { error: 'workspace and baseId are required' })
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
-    const diff = proj.diffHistory(body.baseId, body.targetId ?? 'current')
+    const diff = proj.diffHistory(body.baseId, body.targetId ?? 'current', body.relativePath)
     return sendJson(res, 200, diff)
   }
 
   if (pathname === API_ROUTES.historyRestore && method === 'POST') {
-    const body = await readJsonBody<{ workspace: string; entryId: string }>(req)
+    const body = await readJsonBody<{ workspace: string; entryId: string; relativePath?: string; restoreAll?: boolean }>(req)
     if (!body.workspace || !body.entryId) return sendJson(res, 400, { error: 'workspace and entryId are required' })
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
-    const restored = proj.restoreHistory(body.entryId)
+    const restored = proj.restoreHistory(body.entryId, {
+      relativePath: body.relativePath,
+      restoreAll: Boolean(body.restoreAll),
+    })
     return sendJson(res, 200, restored)
+  }
+
+  if (pathname === API_ROUTES.historyBlob && method === 'GET') {
+    const workspace = url.searchParams.get('workspace')
+    const hash = url.searchParams.get('hash')
+    const ext = (url.searchParams.get('ext') ?? '').toLowerCase()
+    if (!workspace || !hash) return sendJson(res, 400, { error: 'workspace and hash are required' })
+    const proj = deps.workspaceManager.getOrCreate(workspace)
+    const buf = proj.readHistoryBlob(hash)
+    if (!buf) {
+      res.writeHead(404)
+      res.end('History blob not found')
+      return
+    }
+    const mimeByExt: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.svg': 'image/svg+xml',
+      '.bmp': 'image/bmp',
+      '.pdf': 'application/pdf',
+    }
+    res.writeHead(200, {
+      'Content-Type': mimeByExt[ext] ?? 'application/octet-stream',
+      'Content-Length': String(buf.length),
+      'Cache-Control': 'public, max-age=3600',
+    })
+    res.end(buf)
+    return
   }
 
   if (pathname === API_ROUTES.historyPrune && method === 'POST') {

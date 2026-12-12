@@ -1,10 +1,11 @@
 /**
- * Overleaf-Inspired 3-Column LaTeX Version History & Diff Viewer:
- * - Left: Modified files list with green `Edited` badge for the active revision
- * - Center: Full-document / context inline diff with character-level highlights,
- *   per-revision (`vs Previous`) or `vs Current` toggle, and floating `↓ N more updates` hunk jumper
- * - Right: Day-grouped timeline with `All history` / `Labels` tabs, author markers,
- *   inline `Label this version` promotion, and one-click safe restore
+ * Overleaf-Inspired 3-Column Whole-Paper Version History & Diff Viewer:
+ * - Left: Collapsible Paper Directory Tree with DSH folder/file icons, vertical indent guides,
+ *   and `已修改 / 新增 / 已删除` badges for the active project snapshot
+ * - Center: Full-document / context inline diff with character-level highlights for text files,
+ *   side-by-side visual Before/After preview for images & PDFs, and floating hunk jumper
+ * - Right: Day-grouped whole-paper timeline with `All history` / `Labels` tabs, author markers,
+ *   inline `Label this version`, and one-click single-file or whole-paper safe restore
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -12,9 +13,11 @@ import {
   ArrowLeft,
   ArrowUp,
   BookmarkPlus,
+  ChevronDown,
+  ChevronRight,
   FileDiff,
-  FileText,
   HardDrive,
+  Layers,
   RotateCcw,
   Tag,
   Trash2,
@@ -22,13 +25,16 @@ import {
 } from 'lucide-react'
 import type {
   DiffLine,
+  HistoryChangedFile,
   HistorySource,
   LatexHistoryDiff,
   LatexHistoryEntry,
   LatexHistoryStorageStats,
 } from '../../shared/types.js'
+import { API_ROUTES, isImagePreviewPath, isPdfPath } from '../../shared/routes.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
+import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
 
 export interface HistoryDiffModalProps {
   workspace: string
@@ -46,6 +52,103 @@ interface InlineHighlightRange {
   prefix: string
   changed: string
   suffix: string
+}
+
+interface HistoryFileItem {
+  relativePath: string
+  absPath: string
+  name: string
+  status?: HistoryChangedFile['status']
+  binary?: boolean
+  count: number
+  latestId?: string
+}
+
+interface HistoryTreeNode {
+  name: string
+  path: string
+  type: 'dir' | 'file'
+  item?: HistoryFileItem
+  children: HistoryTreeNode[]
+  hasChangedDescendant: boolean
+}
+
+const byTreeName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
+function buildHistoryFileTree(items: HistoryFileItem[]): HistoryTreeNode[] {
+  const rootChildren: HistoryTreeNode[] = []
+  const dirMap = new Map<string, HistoryTreeNode>()
+
+  const getOrCreateDir = (relDir: string): HistoryTreeNode => {
+    const existing = dirMap.get(relDir)
+    if (existing) return existing
+    const parts = relDir.split('/')
+    const name = parts[parts.length - 1]!
+    const node: HistoryTreeNode = {
+      name,
+      path: relDir,
+      type: 'dir',
+      children: [],
+      hasChangedDescendant: false,
+    }
+    dirMap.set(relDir, node)
+    if (parts.length === 1) {
+      rootChildren.push(node)
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1).join('/'))
+      parent.children.push(node)
+    }
+    return node
+  }
+
+  for (const item of items) {
+    const cleanRel = item.relativePath.replace(/^\/+/, '')
+    const parts = cleanRel.split('/').filter(Boolean)
+    const fileNode: HistoryTreeNode = {
+      name: parts[parts.length - 1] ?? item.name,
+      path: cleanRel,
+      type: 'file',
+      item,
+      children: [],
+      hasChangedDescendant: Boolean(item.status),
+    }
+    if (parts.length <= 1) {
+      rootChildren.push(fileNode)
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1).join('/'))
+      parent.children.push(fileNode)
+      if (item.status) {
+        let cur = parts.slice(0, -1)
+        while (cur.length > 0) {
+          const d = dirMap.get(cur.join('/'))
+          if (d) d.hasChangedDescendant = true
+          cur = cur.slice(0, -1)
+        }
+      }
+    }
+  }
+
+  const sortNodes = (list: HistoryTreeNode[]): void => {
+    list.sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+      return byTreeName.compare(a.name, b.name)
+    })
+    for (const node of list) {
+      if (node.children.length > 0) sortNodes(node.children)
+    }
+  }
+  sortNodes(rootChildren)
+  return rootChildren
+}
+
+function collectAllDirPaths(nodes: HistoryTreeNode[], out: string[] = []): string[] {
+  for (const node of nodes) {
+    if (node.type === 'dir') {
+      out.push(node.path)
+      collectAllDirPaths(node.children, out)
+    }
+  }
+  return out
 }
 
 function computeInlineDiffPair(oldText: string, newText: string): {
@@ -120,8 +223,13 @@ function formatDateTime(ts: number, isZh: boolean): string {
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function extOfPath(p: string): string {
+  const idx = p.lastIndexOf('.')
+  return idx >= 0 ? p.slice(idx).toLowerCase() : ''
 }
 
 export function HistoryDiffModal({
@@ -137,8 +245,9 @@ export function HistoryDiffModal({
   const [stats, setStats] = useState<LatexHistoryStorageStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [timelineTab, setTimelineTab] = useState<TimelineTab>('all')
-  const [fileFilter, setFileFilter] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedFileRel, setSelectedFileRel] = useState<string | null>(null)
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
   const [compareMode, setCompareMode] = useState<DiffCompareMode>('prev')
   const [diff, setDiff] = useState<LatexHistoryDiff | null>(null)
   const [diffLoading, setDiffLoading] = useState(false)
@@ -160,7 +269,7 @@ export function HistoryDiffModal({
       if (res.stats) setStats(res.stats)
       const preferred = keepSelected && res.entries.some(e => e.id === keepSelected)
         ? keepSelected
-        : (activeFile ? res.entries.find(e => e.file === activeFile)?.id : undefined) ?? res.entries[0]?.id ?? null
+        : res.entries[0]?.id ?? null
       setSelectedId(preferred)
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err))
@@ -186,11 +295,43 @@ export function HistoryDiffModal({
     [entries, selectedId],
   )
 
-  // Find immediate older revision of the same file for Overleaf-style "what changed in THIS revision" diff
-  const previousSameFileEntry = useMemo(() => {
+  // Pick a sensible default file when switching revisions
+  useEffect(() => {
+    if (!selectedEntry) {
+      setSelectedFileRel(null)
+      return
+    }
+    if (selectedEntry.scope === 'project') {
+      const manifestKeys = Object.keys(selectedEntry.files ?? {})
+      const changedKeys = (selectedEntry.changedFiles ?? []).map(c => c.relativePath)
+      const allKeys = new Set([...manifestKeys, ...changedKeys])
+      if (selectedFileRel && allKeys.has(selectedFileRel)) return
+      if (selectedEntry.changedFiles && selectedEntry.changedFiles.length > 0) {
+        setSelectedFileRel(selectedEntry.changedFiles[0]!.relativePath)
+        return
+      }
+      if (selectedEntry.relativePath && allKeys.has(selectedEntry.relativePath)) {
+        setSelectedFileRel(selectedEntry.relativePath)
+        return
+      }
+      setSelectedFileRel(manifestKeys[0] ?? selectedEntry.relativePath ?? null)
+    } else {
+      setSelectedFileRel(selectedEntry.relativePath)
+    }
+  }, [selectedEntry?.id])
+
+  // Find immediate older revision for Overleaf-style "what changed in THIS revision" diff
+  const previousComparableEntry = useMemo(() => {
     if (!selectedEntry) return null
     const idx = entries.findIndex(e => e.id === selectedEntry.id)
     if (idx < 0) return null
+    if (selectedEntry.scope === 'project') {
+      for (let i = idx + 1; i < entries.length; i++) {
+        const cand = entries[i]!
+        if (cand.scope === 'project') return cand
+      }
+      return null
+    }
     for (let i = idx + 1; i < entries.length; i++) {
       if (entries[i]!.file === selectedEntry.file) return entries[i]!
     }
@@ -202,42 +343,101 @@ export function HistoryDiffModal({
       setDiff(null)
       return
     }
+    const relForDiff = selectedEntry.scope === 'project'
+      ? (selectedFileRel ?? selectedEntry.relativePath)
+      : undefined
     setDiffLoading(true)
     setActiveHunkIdx(0)
-    const req = compareMode === 'prev' && previousSameFileEntry
-      ? latexApi.historyDiff(workspace, previousSameFileEntry.id, selectedEntry.id)
-      : latexApi.historyDiff(workspace, selectedEntry.id, 'current')
+    const req = compareMode === 'prev' && previousComparableEntry
+      ? latexApi.historyDiff(workspace, previousComparableEntry.id, selectedEntry.id, relForDiff)
+      : latexApi.historyDiff(workspace, selectedEntry.id, 'current', relForDiff)
 
     void req
       .then(res => setDiff(res))
       .catch(err => setMsg(err instanceof Error ? err.message : String(err)))
       .finally(() => setDiffLoading(false))
-  }, [workspace, selectedEntry?.id, previousSameFileEntry?.id, compareMode])
+  }, [workspace, selectedEntry?.id, previousComparableEntry?.id, compareMode, selectedFileRel])
 
-  // Files that have history entries (sorted with currently selected entry's file first)
-  const historyFiles = useMemo(() => {
-    const map = new Map<string, { file: string; relativePath: string; count: number; latestId: string }>()
+  // Build file list for the left directory tree:
+  // - For whole-paper project snapshots: show ALL paper files in that snapshot (+ deleted files from changedFiles)
+  // - For legacy per-file snapshots: show all files present across history entries
+  const historyFileItems = useMemo<HistoryFileItem[]>(() => {
+    if (selectedEntry?.scope === 'project' && selectedEntry.files) {
+      const changeMap = new Map<string, HistoryChangedFile>()
+      for (const ch of selectedEntry.changedFiles ?? []) {
+        changeMap.set(ch.relativePath, ch)
+      }
+      const baseDir = selectedEntry.paperDir || workspace
+      const allRel = new Set<string>([
+        ...Object.keys(selectedEntry.files),
+        ...Array.from(changeMap.keys()),
+      ])
+      const list: HistoryFileItem[] = []
+      for (const rel of allRel) {
+        const meta = selectedEntry.files[rel]
+        const ch = changeMap.get(rel)
+        list.push({
+          relativePath: rel,
+          absPath: `${baseDir.replace(/\/+$/, '')}/${rel.replace(/^\/+/, '')}`,
+          name: rel.split('/').pop() ?? rel,
+          status: ch?.status,
+          binary: Boolean(meta?.binary || ch?.binary),
+          count: 1,
+        })
+      }
+      return list
+    }
+
+    const map = new Map<string, HistoryFileItem>()
     for (const e of entries) {
-      const existing = map.get(e.file)
+      const existing = map.get(e.relativePath)
       if (!existing) {
-        map.set(e.file, { file: e.file, relativePath: e.relativePath, count: 1, latestId: e.id })
+        map.set(e.relativePath, {
+          relativePath: e.relativePath,
+          absPath: e.file,
+          name: e.relativePath.split('/').pop() ?? e.relativePath,
+          status: selectedEntry?.file === e.file ? 'modified' : undefined,
+          count: 1,
+          latestId: e.id,
+        })
       } else {
         existing.count++
       }
     }
-    return [...map.values()].sort((a, b) => a.relativePath.localeCompare(b.relativePath))
-  }, [entries])
+    return [...map.values()]
+  }, [entries, selectedEntry, workspace])
+
+  const historyTree = useMemo(
+    () => buildHistoryFileTree(historyFileItems),
+    [historyFileItems],
+  )
+
+  // Auto-expand directories on tree load so user immediately sees structured hierarchy
+  useEffect(() => {
+    const dirs = collectAllDirPaths(historyTree)
+    if (dirs.length === 0) return
+    setExpandedDirs(prev => {
+      let changed = false
+      const next = { ...prev }
+      for (const d of dirs) {
+        if (next[d] === undefined) {
+          next[d] = true
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [historyTree])
 
   // Filtered entries for the right timeline rail
   const timelineEntries = useMemo(() => {
     return entries.filter(e => {
-      if (fileFilter && e.file !== fileFilter) return false
       if (timelineTab === 'labels') {
         return e.source === 'checkpoint' || Boolean(e.label)
       }
       return true
     })
-  }, [entries, fileFilter, timelineTab])
+  }, [entries, timelineTab])
 
   const groupedTimeline = useMemo(() => {
     const groups: Array<{ day: string; items: LatexHistoryEntry[] }> = []
@@ -260,7 +460,7 @@ export function HistoryDiffModal({
       inlineMap: new Map<number, InlineHighlightRange>(),
       hunkRowIndices: [] as number[],
     }
-    if (!diff) return empty
+    if (!diff || diff.isBinary) return empty
 
     const srcLines = diff.lines
     let rows: Array<DiffLine | { type: 'ellipsis'; skipped: number }>
@@ -329,18 +529,23 @@ export function HistoryDiffModal({
   }
 
   const handleCreateCheckpoint = async (): Promise<void> => {
-    const targetFile = fileFilter ?? selectedEntry?.file ?? activeFile ?? undefined
+    const targetFile = selectedEntry?.file ?? activeFile ?? undefined
     setBusy(true)
     setMsg(null)
     try {
       const res = await latexApi.historyCheckpoint(
         workspace,
         targetFile,
-        checkpointLabel.trim() || (isZh ? '手动命名标签' : 'Manual Label'),
+        checkpointLabel.trim() || (isZh ? '论文里程碑标签' : 'Paper Milestone'),
       )
       setCheckpointLabel('')
       await loadList(res.entry.id)
-      setMsg(isZh ? `已创建命名标签「${res.entry.label}」` : `Created label "${res.entry.label}"`)
+      const totalFiles = res.entry.files ? Object.keys(res.entry.files).length : 1
+      setMsg(
+        isZh
+          ? `已为整篇论文创建命名标签「${res.entry.label}」（包含 ${totalFiles} 个源码与图片文件）`
+          : `Created whole-paper label "${res.entry.label}" (${totalFiles} files)`,
+      )
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err))
     } finally {
@@ -368,14 +573,25 @@ export function HistoryDiffModal({
     }
   }
 
-  const handleRestore = async (): Promise<void> => {
+  const handleRestore = async (restoreAll: boolean): Promise<void> => {
     if (!selectedEntry) return
     setBusy(true)
     setMsg(null)
     try {
-      const res = await latexApi.historyRestore(workspace, selectedEntry.id)
+      const res = await latexApi.historyRestore(workspace, selectedEntry.id, {
+        relativePath: restoreAll ? undefined : (selectedFileRel ?? undefined),
+        restoreAll,
+      })
       onRestored(res.path)
-      setMsg(isZh ? '已恢复此版本（恢复前已自动备份当前文件）' : 'Restored (previous version backed up)')
+      setMsg(
+        restoreAll
+          ? (isZh
+            ? `已恢复整篇论文到此版本（共 ${res.restoredFiles?.length ?? 1} 个文件，恢复前已自动备份）`
+            : `Restored entire paper (${res.restoredFiles?.length ?? 1} files; previous state backed up)`)
+          : (isZh
+            ? `已恢复文件「${selectedFileRel ?? selectedEntry.relativePath}」（恢复前已自动备份）`
+            : `Restored "${selectedFileRel ?? selectedEntry.relativePath}" (previous state backed up)`),
+      )
       await loadList()
     } catch (err) {
       setMsg(err instanceof Error ? err.message : String(err))
@@ -407,6 +623,74 @@ export function HistoryDiffModal({
     ? Math.max(0, hunkRowIndices.length - 1 - activeHunkIdx)
     : 0
 
+  const renderBinaryDiff = (d: LatexHistoryDiff) => {
+    const ext = extOfPath(d.relativePath)
+    const isImg = isImagePreviewPath(d.relativePath)
+    const isPdf = isPdfPath(d.relativePath)
+    const baseUrl = d.baseHash
+      ? `${API_ROUTES.historyBlob}?workspace=${encodeURIComponent(workspace)}&hash=${encodeURIComponent(d.baseHash)}&ext=${encodeURIComponent(ext)}`
+      : null
+    const targetUrl = d.targetIsCurrent
+      ? (d.targetHash
+        ? `${API_ROUTES.fileAsset}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(d.file)}&t=${d.targetTimestamp}`
+        : null)
+      : (d.targetHash
+        ? `${API_ROUTES.historyBlob}?workspace=${encodeURIComponent(workspace)}&hash=${encodeURIComponent(d.targetHash)}&ext=${encodeURIComponent(ext)}`
+        : null)
+    const unchanged = Boolean(d.baseHash && d.targetHash && d.baseHash === d.targetHash)
+
+    const renderPreviewPane = (url: string | null, title: string, bytes?: number) => (
+      <div className="dsh-lw-bin-diff-card">
+        <div className="dsh-lw-bin-diff-head">
+          <span>{title}</span>
+          <span style={{ opacity: 0.7 }}>{bytes !== undefined ? formatBytes(bytes) : (isZh ? '不存在' : 'Missing')}</span>
+        </div>
+        <div className="dsh-lw-bin-diff-body">
+          {!url ? (
+            <div className="dsh-lw-history-empty" style={{ padding: 24 }}>
+              {isZh ? '此版本中未包含该文件' : 'File not present in this snapshot'}
+            </div>
+          ) : isImg ? (
+            <img src={url} alt={d.relativePath} className="dsh-lw-bin-diff-img" />
+          ) : isPdf ? (
+            <iframe
+              src={`${API_ROUTES.viewerHtml}?file=${encodeURIComponent(url)}&fit=page-fit&hideToolbar=1&modal=1`}
+              title={title}
+              style={{ width: '100%', height: '360px', border: 'none' }}
+            />
+          ) : (
+            <div className="dsh-lw-history-empty" style={{ padding: 24 }}>
+              <DshFileTypeIcon path={d.relativePath} size={32} />
+              <div style={{ marginTop: 8 }}>{d.relativePath}</div>
+            </div>
+          )}
+        </div>
+      </div>
+    )
+
+    return (
+      <div className="dsh-lw-bin-diff-wrap">
+        <div className="dsh-lw-bin-diff-status">
+          <DshFileTypeIcon path={d.relativePath} size={16} />
+          <strong>{d.relativePath}</strong>
+          <span className={`dsh-lw-ov-status-pill ${unchanged ? 'same' : 'modified'}`}>
+            {unchanged
+              ? (isZh ? '内容一致' : 'Identical')
+              : (!d.baseHash
+                ? (isZh ? '新增资源' : 'Added')
+                : !d.targetHash
+                  ? (isZh ? '已删除' : 'Deleted')
+                  : (isZh ? '资源已更新' : 'Updated'))}
+          </span>
+        </div>
+        <div className="dsh-lw-bin-diff-grid">
+          {renderPreviewPane(baseUrl, `${isZh ? '旧版本' : 'Before'} · ${d.baseLabel}`, d.baseBytes)}
+          {renderPreviewPane(targetUrl, `${isZh ? '目标版本' : 'After'} · ${d.targetLabel}`, d.targetBytes)}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="dsh-lw-modal-backdrop" onClick={onClose}>
       <div className="dsh-lw-ov-history-modal" onClick={ev => ev.stopPropagation()}>
@@ -423,14 +707,14 @@ export function HistoryDiffModal({
               <span>{isZh ? '返回编辑器' : 'Back to editor'}</span>
             </button>
             <strong style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {isZh ? '论文版本历史与差异审阅' : 'Paper Version History'}
+              {isZh ? '整篇论文版本历史与差异审阅' : 'Paper Version History'}
             </strong>
             {stats ? (
               <span
                 className="dsh-lw-badge"
                 title={isZh
-                  ? `总快照 ${stats.totalEntries} 条（自动 ${stats.autoEntries} / 命名标签 ${stats.checkpointEntries}），已 gzip 去重压缩，上限 ${formatBytes(stats.maxDiskBytes)}`
-                  : `${stats.totalEntries} snapshots (${stats.autoEntries} auto / ${stats.checkpointEntries} labels), gzip deduplicated`}
+                  ? `整篇论文版本库（含源码与图片）：总快照 ${stats.totalEntries} 条（自动 ${stats.autoEntries} / 命名标签 ${stats.checkpointEntries}），SHA-256 去重，上限 ${formatBytes(stats.maxDiskBytes)}`
+                  : `${stats.totalEntries} snapshots (${stats.autoEntries} auto / ${stats.checkpointEntries} labels), content-addressed deduplicated`}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
               >
                 <HardDrive size={11} />
@@ -453,7 +737,7 @@ export function HistoryDiffModal({
                 type="button"
                 className={`dsh-lw-view-pill ${compareMode === 'current' ? 'active' : ''}`}
                 onClick={() => setCompareMode('current')}
-                title={isZh ? '将该历史版本与当前工作区文件进行对比' : 'Compare selected version against current file'}
+                title={isZh ? '将该历史版本与当前工作区进行对比' : 'Compare selected version against current workspace'}
               >
                 {isZh ? '对比当前' : 'vs Current'}
               </button>
@@ -492,70 +776,40 @@ export function HistoryDiffModal({
           </div>
         ) : null}
 
-        {/* 3-Column Overleaf Grid: Files | Full Diff | Timeline */}
+        {/* 3-Column Overleaf Grid: Icon Directory Tree | Full Diff / Image Diff | Timeline */}
         <div className="dsh-lw-ov-history-grid">
-          {/* Left Column: Modified Files */}
+          {/* Left Column: Collapsible Icon Directory Tree */}
           <div className="dsh-lw-ov-files-col">
             <div className="dsh-lw-ov-col-head">
-              <span>{isZh ? '历史文件' : 'Files'}</span>
-              {fileFilter ? (
-                <button
-                  type="button"
-                  className="dsh-lw-btn subtle"
-                  style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
-                  onClick={() => setFileFilter(null)}
-                  title={isZh ? '显示全部文件的历史记录' : 'Show history for all files'}
-                >
-                  {isZh ? '全部' : 'All'}
-                </button>
-              ) : (
-                <span style={{ fontSize: 10.5, opacity: 0.7 }}>{historyFiles.length}</span>
-              )}
+              <span>{selectedEntry?.scope === 'project' ? (isZh ? '论文文件树' : 'Paper Files') : (isZh ? '历史文件' : 'Files')}</span>
+              <span style={{ fontSize: 10.5, opacity: 0.7 }}>{historyFileItems.length}</span>
             </div>
             <div className="dsh-lw-ov-files-list">
-              {historyFiles.length === 0 ? (
+              {historyTree.length === 0 ? (
                 <div className="dsh-lw-history-empty" style={{ padding: '16px 8px' }}>
                   {isZh ? '暂无记录' : 'No files'}
                 </div>
               ) : (
-                historyFiles.map(f => {
-                  const isCurrentRevFile = selectedEntry?.file === f.file
-                  const isFiltered = fileFilter === f.file
-                  return (
-                    <button
-                      key={f.file}
-                      type="button"
-                      className={`dsh-lw-ov-file-row ${isCurrentRevFile ? 'active' : ''}`}
-                      onClick={() => {
-                        setFileFilter(prev => (prev === f.file ? null : f.file))
-                        setSelectedId(f.latestId)
-                      }}
-                      title={`${f.relativePath} (${f.count}${isZh ? ' 条历史' : ' revisions'})`}
-                    >
-                      <FileText size={13} style={{ flexShrink: 0, opacity: 0.75 }} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {f.relativePath}
-                      </span>
-                      {isCurrentRevFile ? (
-                        <span className="dsh-lw-ov-edited-pill">{isZh ? '已修改' : 'Edited'}</span>
-                      ) : (
-                        <span style={{
-                          marginLeft: 'auto',
-                          fontSize: 10.5,
-                          color: isFiltered ? 'var(--lw-accent)' : 'var(--lw-fg-tertiary)',
-                          flexShrink: 0,
-                        }}>
-                          {f.count}
-                        </span>
-                      )}
-                    </button>
-                  )
-                })
+                <HistoryDirectoryTree
+                  nodes={historyTree}
+                  selectedRel={selectedFileRel}
+                  expandedDirs={expandedDirs}
+                  isZh={isZh}
+                  onToggleDir={dirPath => setExpandedDirs(prev => ({ ...prev, [dirPath]: !(prev[dirPath] ?? true) }))}
+                  onSelectFile={item => {
+                    if (selectedEntry?.scope === 'project') {
+                      setSelectedFileRel(item.relativePath)
+                    } else if (item.latestId) {
+                      setSelectedId(item.latestId)
+                      setSelectedFileRel(item.relativePath)
+                    }
+                  }}
+                />
               )}
             </div>
           </div>
 
-          {/* Center Column: Full Document Inline Diff */}
+          {/* Center Column: Full Document Inline Diff or Binary Media Diff */}
           <div className="dsh-lw-ov-diff-col">
             {!selectedEntry || !diff ? (
               <div className="dsh-lw-history-empty">
@@ -567,35 +821,42 @@ export function HistoryDiffModal({
               <>
                 <div className="dsh-lw-ov-diff-bar">
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                    <DshFileTypeIcon path={diff.relativePath} size={14} />
                     <span style={{ fontSize: 12, fontWeight: 600 }}>
                       {isZh ? '查看' : 'Viewing'} {formatDateTime(selectedEntry.timestamp, isZh)}
                     </span>
                     <span style={{ fontSize: 11.5, color: 'var(--lw-fg-secondary)' }}>
-                      {compareMode === 'prev' && previousSameFileEntry
-                        ? (isZh
-                          ? `${hunkRowIndices.length} 处变更 · ${diff.relativePath}`
-                          : `${hunkRowIndices.length} change${hunkRowIndices.length === 1 ? '' : 's'} in ${diff.relativePath}`)
+                      {compareMode === 'prev' && previousComparableEntry
+                        ? (diff.isBinary
+                          ? diff.relativePath
+                          : (isZh
+                            ? `${hunkRowIndices.length} 处变更 · ${diff.relativePath}`
+                            : `${hunkRowIndices.length} change${hunkRowIndices.length === 1 ? '' : 's'} in ${diff.relativePath}`))
                         : (isZh
                           ? `对比当前 · ${diff.relativePath}`
                           : `vs Current · ${diff.relativePath}`)}
                     </span>
-                    <span style={{ fontSize: 11.5, fontFamily: 'ui-monospace, monospace' }}>
-                      <span style={{ color: '#16a34a', fontWeight: 600 }}>+{diff.added}</span>
-                      {' / '}
-                      <span style={{ color: '#ef4444', fontWeight: 600 }}>-{diff.removed}</span>
-                    </span>
+                    {!diff.isBinary ? (
+                      <span style={{ fontSize: 11.5, fontFamily: 'ui-monospace, monospace' }}>
+                        <span style={{ color: '#16a34a', fontWeight: 600 }}>+{diff.added}</span>
+                        {' / '}
+                        <span style={{ color: '#ef4444', fontWeight: 600 }}>-{diff.removed}</span>
+                      </span>
+                    ) : null}
                   </div>
 
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className={`dsh-lw-notes-pill ${contextOnly ? 'active' : ''}`}
-                      onClick={() => setContextOnly(v => !v)}
-                      title={isZh ? '切换仅显示变更上下文或完整文档视图' : 'Toggle context-only vs full document view'}
-                    >
-                      {contextOnly ? (isZh ? '仅变更区' : 'Changes Only') : (isZh ? '完整文档' : 'Full Doc')}
-                    </button>
-                    {onOpenInlineDiff ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                    {!diff.isBinary ? (
+                      <button
+                        type="button"
+                        className={`dsh-lw-notes-pill ${contextOnly ? 'active' : ''}`}
+                        onClick={() => setContextOnly(v => !v)}
+                        title={isZh ? '切换仅显示变更上下文或完整文档视图' : 'Toggle context-only vs full document view'}
+                      >
+                        {contextOnly ? (isZh ? '仅变更区' : 'Changes Only') : (isZh ? '完整文档' : 'Full Doc')}
+                      </button>
+                    ) : null}
+                    {onOpenInlineDiff && !diff.isBinary ? (
                       <button
                         type="button"
                         className="dsh-lw-btn subtle"
@@ -608,31 +869,46 @@ export function HistoryDiffModal({
                         title={isZh ? '在 LaTeX 源码视图中逐块保留或还原' : 'Open in-source per-hunk diff'}
                       >
                         <FileDiff size={12} />
-                        <span>{isZh ? '源内按块对比' : 'In-Source Diff'}</span>
+                        <span>{isZh ? '源内对比' : 'In-Source'}</span>
                       </button>
                     ) : null}
                     <button
                       type="button"
-                      className="dsh-lw-btn primary"
+                      className="dsh-lw-btn subtle"
                       style={{ height: 24, fontSize: 11.5 }}
                       disabled={busy}
-                      onClick={() => { void handleRestore() }}
-                      title={isZh ? '将文件恢复到此历史版本（会自动备份当前内容）' : 'Restore file to this version (auto-backups current)'}
+                      onClick={() => { void handleRestore(false) }}
+                      title={isZh ? '仅将当前选中的文件恢复到此版本（自动备份）' : 'Restore only this file to this revision'}
                     >
                       <RotateCcw size={12} />
-                      <span>{isZh ? '恢复此版本' : 'Restore'}</span>
+                      <span>{isZh ? '恢复此文件' : 'Restore File'}</span>
                     </button>
+                    {selectedEntry.scope === 'project' ? (
+                      <button
+                        type="button"
+                        className="dsh-lw-btn primary"
+                        style={{ height: 24, fontSize: 11.5 }}
+                        disabled={busy}
+                        onClick={() => { void handleRestore(true) }}
+                        title={isZh ? '将整篇论文（所有源码与图片）恢复到此版本（恢复前自动备份当前整篇论文）' : 'Restore entire paper (all sources & figures) to this snapshot'}
+                      >
+                        <Layers size={12} />
+                        <span>{isZh ? '恢复整篇论文' : 'Restore Paper'}</span>
+                      </button>
+                    ) : null}
                   </div>
                 </div>
 
                 <div ref={diffScrollRef} className="dsh-lw-diff-view">
                   {diffLoading ? (
                     <div className="dsh-lw-history-empty">{isZh ? '正在计算 Diff…' : 'Computing diff…'}</div>
+                  ) : diff.isBinary ? (
+                    renderBinaryDiff(diff)
                   ) : diff.added === 0 && diff.removed === 0 ? (
                     <div className="dsh-lw-history-empty">
-                      {compareMode === 'prev' && !previousSameFileEntry
+                      {compareMode === 'prev' && !previousComparableEntry
                         ? (isZh ? '该条目为最早基线版本，且与当前文件内容一致。' : 'Earliest baseline revision — identical to current file.')
-                        : (isZh ? '该版本与对比目标内容完全一致。' : 'No differences detected.')}
+                        : (isZh ? '此文件在该版本与对比目标内容完全一致。' : 'No differences detected for this file.')}
                     </div>
                   ) : (
                     visibleRows.map((row, idx) => {
@@ -674,7 +950,7 @@ export function HistoryDiffModal({
                 </div>
 
                 {/* Floating Overleaf-style Hunk Jumper Pill */}
-                {hunkRowIndices.length > 0 && !diffLoading ? (
+                {hunkRowIndices.length > 0 && !diffLoading && !diff.isBinary ? (
                   <button
                     type="button"
                     className="dsh-lw-ov-hunk-fab"
@@ -702,7 +978,7 @@ export function HistoryDiffModal({
                 aria-selected={timelineTab === 'all'}
                 className={timelineTab === 'all' ? 'active' : ''}
                 onClick={() => setTimelineTab('all')}
-                title={isZh ? '查看所有自动与手动历史版本' : 'View all revisions'}
+                title={isZh ? '查看整篇论文的所有自动与手动历史版本' : 'View all paper revisions'}
               >
                 {isZh ? '全部历史' : 'All history'}
               </button>
@@ -712,7 +988,7 @@ export function HistoryDiffModal({
                 aria-selected={timelineTab === 'labels'}
                 className={timelineTab === 'labels' ? 'active' : ''}
                 onClick={() => setTimelineTab('labels')}
-                title={isZh ? '仅查看已命名的里程碑标签（永久保留，不随自动清理删除）' : 'View named milestone labels'}
+                title={isZh ? '仅查看已命名的论文里程碑标签（永久保留，不随自动清理删除）' : 'View named paper milestone labels'}
               >
                 {isZh ? '已命名标签' : 'Labels'}
               </button>
@@ -724,8 +1000,8 @@ export function HistoryDiffModal({
               ) : groupedTimeline.length === 0 ? (
                 <div className="dsh-lw-history-empty">
                   {timelineTab === 'labels'
-                    ? (isZh ? '尚无命名标签。可在下方创建新标签，或点击任意版本旁的标签图标命名。' : 'No labels yet. Create one below or tag any revision.')
-                    : (isZh ? '暂无历史快照。编辑达到阈值、新增章节、AI 修改或手动打标签时会自动生成版本。' : 'No snapshots yet.')}
+                    ? (isZh ? '尚无命名标签。可在下方为整篇论文打标签，或点击任意版本旁的标签图标命名。' : 'No labels yet. Create one below or tag any revision.')
+                    : (isZh ? '暂无历史快照。编辑达到阈值、新增章节、上传图片、AI 修改或手动打标签时会自动生成整篇论文快照。' : 'No snapshots yet.')}
                 </div>
               ) : (
                 groupedTimeline.map(group => (
@@ -735,6 +1011,9 @@ export function HistoryDiffModal({
                       const isSel = entry.id === selectedId
                       const author = authorInfo(entry.source, isZh)
                       const isEditing = editingLabelId === entry.id
+                      const isProject = entry.scope === 'project'
+                      const changedCount = entry.changedFiles?.length ?? 0
+                      const totalFilesCount = entry.files ? Object.keys(entry.files).length : 0
                       return (
                         <div
                           key={entry.id}
@@ -750,7 +1029,17 @@ export function HistoryDiffModal({
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                            <strong style={{ fontSize: 12 }}>{formatDateTime(entry.timestamp, isZh)}</strong>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                              <strong style={{ fontSize: 12 }}>{formatDateTime(entry.timestamp, isZh)}</strong>
+                              {isProject ? (
+                                <span
+                                  className="dsh-lw-ov-scope-pill"
+                                  title={isZh ? `整篇论文快照（共收录 ${totalFilesCount} 个源码与图片文件）` : `Whole-paper snapshot (${totalFilesCount} files)`}
+                                >
+                                  {isZh ? '整篇' : 'Paper'}
+                                </span>
+                              ) : null}
+                            </span>
                             <button
                               type="button"
                               className="dsh-lw-btn icon-only"
@@ -777,6 +1066,9 @@ export function HistoryDiffModal({
 
                           <div style={{ fontSize: 11.5, color: 'var(--lw-fg-secondary)' }}>
                             {actionLabel(entry.source, isZh)}
+                            {isProject && changedCount > 0
+                              ? ` · ${isZh ? `${changedCount} 个文件变更` : `${changedCount} file${changedCount === 1 ? '' : 's'} changed`}`
+                              : ''}
                           </div>
                           <div style={{
                             display: 'flex',
@@ -787,7 +1079,10 @@ export function HistoryDiffModal({
                             color: 'var(--lw-fg-tertiary)',
                           }}>
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                              {entry.relativePath}
+                              {isProject && entry.changedFiles && entry.changedFiles.length > 0
+                                ? entry.changedFiles.map(c => c.relativePath.split('/').pop()).slice(0, 2).join(', ')
+                                  + (entry.changedFiles.length > 2 ? ` +${entry.changedFiles.length - 2}` : '')
+                                : entry.relativePath}
                             </span>
                             <span style={{ flexShrink: 0, fontFamily: 'ui-monospace, monospace' }}>
                               <span style={{ color: '#16a34a' }}>+{entry.added}</span>
@@ -836,12 +1131,12 @@ export function HistoryDiffModal({
               )}
             </div>
 
-            {/* Bottom Quick Named Checkpoint Input */}
+            {/* Bottom Quick Whole-Paper Named Checkpoint Input */}
             <div className="dsh-lw-ov-label-row">
               <input
                 className="dsh-lw-input"
                 style={{ height: 26, fontSize: 11.5, flex: 1 }}
-                placeholder={isZh ? '为当前文件创建命名标签…' : 'Create named label…'}
+                placeholder={isZh ? '为整篇论文创建命名标签…' : 'Label entire paper snapshot…'}
                 value={checkpointLabel}
                 onChange={ev => setCheckpointLabel(ev.target.value)}
                 onKeyDown={ev => {
@@ -854,7 +1149,7 @@ export function HistoryDiffModal({
                 style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
                 disabled={busy}
                 onClick={() => { void handleCreateCheckpoint() }}
-                title={isZh ? '为当前文件保存一个永久受保护的命名里程碑标签' : 'Save a protected named milestone label'}
+                title={isZh ? '为整篇论文（含全部源码与图片）保存一个永久受保护的命名里程碑标签' : 'Save a protected whole-paper named milestone label'}
               >
                 <BookmarkPlus size={12} />
                 <span>{isZh ? '打标签' : 'Label'}</span>
@@ -863,6 +1158,85 @@ export function HistoryDiffModal({
           </div>
         </div>
       </div>
+    </div>
+  )
+}
+
+function HistoryDirectoryTree({
+  nodes,
+  selectedRel,
+  expandedDirs,
+  isZh,
+  onToggleDir,
+  onSelectFile,
+}: {
+  nodes: HistoryTreeNode[]
+  selectedRel: string | null
+  expandedDirs: Record<string, boolean>
+  isZh: boolean
+  onToggleDir: (dirPath: string) => void
+  onSelectFile: (item: HistoryFileItem) => void
+}) {
+  return (
+    <div className="dsh-lw-tree">
+      {nodes.map(node => {
+        if (node.type === 'dir') {
+          const isOpen = expandedDirs[node.path] ?? true
+          return (
+            <div key={`hdir:${node.path}`} className="dsh-lw-tree-branch">
+              <button
+                type="button"
+                className={`dsh-lw-tree-row dir ${isOpen ? 'open' : ''}`}
+                onClick={() => onToggleDir(node.path)}
+                title={node.path}
+              >
+                <span className="dsh-lw-tree-caret">
+                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                </span>
+                <DshFolderIcon open={isOpen} size={15} />
+                <span className="dsh-lw-tree-name">{node.name}</span>
+                {node.hasChangedDescendant ? <span className="dsh-lw-ov-dir-dot" /> : null}
+              </button>
+              {isOpen ? (
+                <div className="dsh-lw-tree-children">
+                  <HistoryDirectoryTree
+                    nodes={node.children}
+                    selectedRel={selectedRel}
+                    expandedDirs={expandedDirs}
+                    isZh={isZh}
+                    onToggleDir={onToggleDir}
+                    onSelectFile={onSelectFile}
+                  />
+                </div>
+              ) : null}
+            </div>
+          )
+        }
+
+        const item = node.item!
+        const isActive = selectedRel === item.relativePath
+        return (
+          <button
+            key={`hfile:${item.relativePath}`}
+            type="button"
+            className={`dsh-lw-tree-row file ${isActive ? 'active' : ''}`}
+            onClick={() => onSelectFile(item)}
+            title={item.relativePath}
+          >
+            <DshFileTypeIcon path={item.absPath} size={15} />
+            <span className="dsh-lw-tree-name">{node.name}</span>
+            {item.status ? (
+              <span className={`dsh-lw-ov-status-pill ${item.status}`}>
+                {item.status === 'added'
+                  ? (isZh ? '新增' : 'Added')
+                  : item.status === 'deleted'
+                    ? (isZh ? '删除' : 'Del')
+                    : (isZh ? '已修改' : 'Edited')}
+              </span>
+            ) : null}
+          </button>
+        )
+      })}
     </div>
   )
 }

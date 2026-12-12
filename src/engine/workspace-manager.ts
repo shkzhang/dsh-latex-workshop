@@ -29,11 +29,12 @@ import type {
 } from '../shared/types.js'
 import { isMediaVisiblePath, isPaperTreeVisiblePath, isTexFamilyPath } from '../shared/routes.js'
 import { LatexBuilder, type BuildRunResult, type BuildTarget } from './compile/builder.js'
+import { getPdfPath } from './compile/recipe.js'
 import { parseMagicComments } from './compile/recipe.js'
 import { buildProjectOutline, collectIncludedTexFiles } from './parse/outline.js'
 import { runLinters } from './extras/tools.js'
 import { LatexAnnotationStore, type AddAnnotationInput } from './annotations.js'
-import { LatexHistoryStore, type PruneHistoryOptions, type RecordHistoryOptions } from './history.js'
+import { LatexHistoryStore, MAX_BINARY_ASSET_BYTES, type ProjectSnapshotFileInput, type PruneHistoryOptions, type RecordHistoryOptions } from './history.js'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
 const MAX_RECENT_LOGS = 400
@@ -237,7 +238,13 @@ export class WorkspaceProject {
   listHistory(filePath?: string): LatexHistoryEntry[] {
     if (!filePath) return this.history.list()
     const abs = this.assertInsideWorkspace(filePath)
-    return this.history.list(abs)
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const rel = path.relative(paperDir, abs).split(path.sep).join('/')
+    return this.history.list().filter(e =>
+      e.file === abs ||
+      (e.scope === 'project' && Boolean(e.files?.[rel] || e.changedFiles?.some(c => c.relativePath === rel))),
+    )
   }
 
   getHistoryStats(): LatexHistoryStorageStats {
@@ -248,13 +255,26 @@ export class WorkspaceProject {
     return this.history.prune(options)
   }
 
+  readHistoryBlob(hash: string): Buffer | null {
+    return this.history.readBinaryBlob(hash)
+  }
+
   createHistoryCheckpoint(filePath?: string, label?: string): LatexHistoryEntry {
-    const target = filePath ? this.assertInsideWorkspace(filePath) : (this.activeFile ?? this.rootFile)
-    if (!target || !fs.existsSync(target)) {
-      throw new Error('No LaTeX file available to snapshot')
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const target = filePath ? this.assertInsideWorkspace(filePath) : (this.activeFile ?? this.rootFile ?? path.join(paperDir, 'main.tex'))
+    const files = this.collectPaperHistoryFiles(paperDir, config)
+    if (files.length === 0) {
+      throw new Error('No paper files available to snapshot')
     }
-    const content = fs.readFileSync(target, 'utf-8')
-    const entry = this.history.record(target, content, 'checkpoint', label || '手动快照')
+    const entry = this.history.recordProjectSnapshot({
+      paperDir,
+      primaryFile: target,
+      source: 'checkpoint',
+      label: label || '论文里程碑快照',
+      files,
+      options: { force: true },
+    })
     if (!entry) {
       throw new Error('Failed to create history checkpoint')
     }
@@ -310,6 +330,7 @@ export class WorkspaceProject {
     }
 
     if (uploaded.length > 0) {
+      this.recordHistorySafe(uploaded[0]!.path, '', 'save', undefined, { force: true })
       this.refreshDerivedState()
       this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
     }
@@ -357,38 +378,295 @@ export class WorkspaceProject {
     }
   }
 
-  diffHistory(baseId: string, targetId: string | 'current' = 'current'): LatexHistoryDiff {
-    return this.history.computeDiff(baseId, targetId, file => safeRead(file))
+  private resolveEntryPath(targetPath: string, paperDir: string): string {
+    const trimmed = targetPath.trim()
+    if (!trimmed) throw new Error('Path is required')
+    const raw = path.isAbsolute(trimmed) ? trimmed : path.join(paperDir, trimmed)
+    return this.assertInsideWorkspace(raw)
   }
 
-  restoreHistory(entryId: string): { path: string; content: string; mtimeMs: number } {
+  private remapTrackedPaths(oldPath: string, newPath: string): void {
+    const remap = (p: string): string => {
+      if (p === oldPath) return newPath
+      if (p.startsWith(oldPath + path.sep)) return newPath + p.slice(oldPath.length)
+      return p
+    }
+    if (this.rootFile) this.rootFile = remap(this.rootFile)
+    if (this.activeFile) this.activeFile = remap(this.activeFile)
+    const nextKnown = new Set<string>()
+    for (const f of this.knownTexFiles) nextKnown.add(remap(f))
+    this.knownTexFiles = nextKnown
+    const nextStats = new Map<string, { mtimeMs: number; size: number }>()
+    for (const [k, v] of this.knownFileStats) nextStats.set(remap(k), v)
+    this.knownFileStats = nextStats
+  }
+
+  private removeTrackedPaths(deletedPath: string): void {
+    const isAffected = (p: string): boolean =>
+      p === deletedPath || p.startsWith(deletedPath + path.sep)
+    if (this.activeFile && isAffected(this.activeFile)) this.activeFile = null
+    if (this.rootFile && isAffected(this.rootFile)) {
+      this.rootFile = null
+      this.rootLocked = false
+      this.discoverInitialRoot()
+    }
+    for (const f of [...this.knownTexFiles]) {
+      if (isAffected(f)) this.knownTexFiles.delete(f)
+    }
+    for (const f of [...this.knownFileStats.keys()]) {
+      if (isAffected(f)) this.knownFileStats.delete(f)
+    }
+    this.buildDiagnostics = this.buildDiagnostics.filter(d => !isAffected(path.resolve(d.file)))
+    this.lintDiagnostics = this.lintDiagnostics.filter(d => !isAffected(path.resolve(d.file)))
+  }
+
+  renameProjectEntry(
+    sourcePath: string,
+    newName: string,
+  ): { oldPath: string; newPath: string; relativePath: string; kind: 'file' | 'dir' } {
+    this.touchActivity()
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const srcAbs = this.resolveEntryPath(sourcePath, paperDir)
+    if (!fs.existsSync(srcAbs)) throw new Error('Source path does not exist')
+    if (srcAbs === this.workspace || srcAbs === paperDir) {
+      throw new Error('Cannot rename workspace or paper root directory')
+    }
+    const cleanName = newName.trim()
+    if (!cleanName || cleanName === '.' || cleanName === '..' || /[/\\:\u0000-\u001f]/.test(cleanName)) {
+      throw new Error('Invalid new name')
+    }
+    const destAbs = this.assertInsideWorkspace(path.join(path.dirname(srcAbs), cleanName))
+    const kind: 'file' | 'dir' = fs.statSync(srcAbs).isDirectory() ? 'dir' : 'file'
+    if (destAbs === srcAbs) {
+      return {
+        oldPath: srcAbs,
+        newPath: destAbs,
+        relativePath: path.relative(paperDir, destAbs).split(path.sep).join('/'),
+        kind,
+      }
+    }
+    const isCaseOnlyRename = destAbs.toLowerCase() === srcAbs.toLowerCase()
+    if (!isCaseOnlyRename && fs.existsSync(destAbs)) {
+      throw new Error(`Target "${cleanName}" already exists`)
+    }
+    fs.renameSync(srcAbs, destAbs)
+    this.remapTrackedPaths(srcAbs, destAbs)
+    this.refreshDerivedState()
+    this.syncWatcher()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return {
+      oldPath: srcAbs,
+      newPath: destAbs,
+      relativePath: path.relative(paperDir, destAbs).split(path.sep).join('/'),
+      kind,
+    }
+  }
+
+  moveProjectEntry(
+    sourcePath: string,
+    targetDir?: string,
+  ): { oldPath: string; newPath: string; relativePath: string; kind: 'file' | 'dir' } {
+    this.touchActivity()
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const srcAbs = this.resolveEntryPath(sourcePath, paperDir)
+    if (!fs.existsSync(srcAbs)) throw new Error('Source path does not exist')
+    if (srcAbs === this.workspace || srcAbs === paperDir) {
+      throw new Error('Cannot move workspace or paper root directory')
+    }
+    const destDir = targetDir && targetDir.trim()
+      ? this.resolveEntryPath(targetDir, paperDir)
+      : paperDir
+    if (!fs.existsSync(destDir) || !fs.statSync(destDir).isDirectory()) {
+      throw new Error('Target directory does not exist')
+    }
+    const kind: 'file' | 'dir' = fs.statSync(srcAbs).isDirectory() ? 'dir' : 'file'
+    if (kind === 'dir' && (destDir === srcAbs || destDir.startsWith(srcAbs + path.sep))) {
+      throw new Error('Cannot move a folder into itself or its subfolder')
+    }
+    const destAbs = this.assertInsideWorkspace(path.join(destDir, path.basename(srcAbs)))
+    if (destAbs === srcAbs) {
+      return {
+        oldPath: srcAbs,
+        newPath: destAbs,
+        relativePath: path.relative(paperDir, destAbs).split(path.sep).join('/'),
+        kind,
+      }
+    }
+    if (fs.existsSync(destAbs)) {
+      throw new Error(`Target "${path.basename(srcAbs)}" already exists in destination folder`)
+    }
+    try {
+      fs.renameSync(srcAbs, destAbs)
+    } catch {
+      fs.cpSync(srcAbs, destAbs, { recursive: true })
+      fs.rmSync(srcAbs, { recursive: true, force: true })
+    }
+    this.remapTrackedPaths(srcAbs, destAbs)
+    this.refreshDerivedState()
+    this.syncWatcher()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return {
+      oldPath: srcAbs,
+      newPath: destAbs,
+      relativePath: path.relative(paperDir, destAbs).split(path.sep).join('/'),
+      kind,
+    }
+  }
+
+  copyProjectEntry(
+    sourcePath: string,
+    targetDir?: string,
+  ): { sourcePath: string; newPath: string; relativePath: string; kind: 'file' | 'dir' } {
+    this.touchActivity()
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const srcAbs = this.resolveEntryPath(sourcePath, paperDir)
+    if (!fs.existsSync(srcAbs)) throw new Error('Source path does not exist')
+    const destDir = targetDir && targetDir.trim()
+      ? this.resolveEntryPath(targetDir, paperDir)
+      : path.dirname(srcAbs)
+    fs.mkdirSync(destDir, { recursive: true })
+    const kind: 'file' | 'dir' = fs.statSync(srcAbs).isDirectory() ? 'dir' : 'file'
+    if (kind === 'dir' && (destDir === srcAbs || destDir.startsWith(srcAbs + path.sep))) {
+      throw new Error('Cannot copy a folder into itself or its subfolder')
+    }
+    const baseName = path.basename(srcAbs)
+    const ext = kind === 'file' ? path.extname(baseName) : ''
+    const stem = ext ? baseName.slice(0, -ext.length) : baseName
+    let destAbs = this.assertInsideWorkspace(path.join(destDir, baseName))
+    if (fs.existsSync(destAbs)) {
+      destAbs = this.assertInsideWorkspace(path.join(destDir, `${stem} copy${ext}`))
+      let n = 2
+      while (fs.existsSync(destAbs) && n < 1000) {
+        destAbs = this.assertInsideWorkspace(path.join(destDir, `${stem} copy ${n}${ext}`))
+        n++
+      }
+    }
+    fs.cpSync(srcAbs, destAbs, { recursive: true, force: false, errorOnExist: true })
+    this.refreshDerivedState()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return {
+      sourcePath: srcAbs,
+      newPath: destAbs,
+      relativePath: path.relative(paperDir, destAbs).split(path.sep).join('/'),
+      kind,
+    }
+  }
+
+  deleteProjectEntry(targetPath: string): { deletedPath: string; kind: 'file' | 'dir' } {
+    this.touchActivity()
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const abs = this.resolveEntryPath(targetPath, paperDir)
+    if (!fs.existsSync(abs)) throw new Error('Target path does not exist')
+    if (abs === this.workspace || abs === paperDir) {
+      throw new Error('Cannot delete workspace or paper root directory')
+    }
+    const kind: 'file' | 'dir' = fs.statSync(abs).isDirectory() ? 'dir' : 'file'
+    fs.rmSync(abs, { recursive: true, force: true })
+    this.removeTrackedPaths(abs)
+    this.refreshDerivedState()
+    this.syncWatcher()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return { deletedPath: abs, kind }
+  }
+
+  diffHistory(
+    baseId: string,
+    targetId: string | 'current' = 'current',
+    relativePath?: string,
+  ): LatexHistoryDiff {
+    return this.history.computeDiff(baseId, targetId, file => safeRead(file), {
+      relativePath,
+      currentBinaryProvider: file => {
+        try {
+          if (!fs.existsSync(file)) return null
+          const st = fs.statSync(file)
+          if (!st.isFile() || st.size > MAX_BINARY_ASSET_BYTES) return null
+          return fs.readFileSync(file)
+        } catch {
+          return null
+        }
+      },
+    })
+  }
+
+  restoreHistory(
+    entryId: string,
+    options?: { relativePath?: string; restoreAll?: boolean },
+  ): { path: string; content: string; mtimeMs: number; restoredFiles: string[] } {
     const entry = this.history.getEntry(entryId)
     if (!entry) throw new Error(`History snapshot "${entryId}" not found`)
-    const restoredContent = this.history.readEntryContent(entryId)
-    if (restoredContent === null) throw new Error(`History blob missing for "${entryId}"`)
-    const abs = this.assertInsideWorkspace(entry.file)
-    if (fs.existsSync(abs)) {
-      this.recordHistorySafe(abs, safeRead(abs), 'restore-backup', '恢复前自动备份')
+    const config = this.getConfig(this.workspace)
+    const paperDir = entry.paperDir ? this.assertInsideWorkspace(entry.paperDir) : this.resolvePaperDir(config)
+
+    // Always capture a whole-paper pre-restore safety backup before touching disk
+    this.recordHistorySafe(entry.file, '', 'restore-backup', '恢复前自动备份', { force: true })
+
+    const restoredFiles: string[] = []
+    let primaryPath = entry.file
+    let primaryContent = ''
+    let primaryMtimeMs = Date.now()
+
+    const writeRestoredSingle = (relPath: string, targetAbs: string): void => {
+      const fileData = this.history.readEntryFile(entryId, relPath)
+      if (!fileData) return
+      fs.mkdirSync(path.dirname(targetAbs), { recursive: true })
+      if (fileData.isBinary && fileData.binary) {
+        fs.writeFileSync(targetAbs, fileData.binary)
+      } else {
+        const text = fileData.text ?? ''
+        fs.writeFileSync(targetAbs, text, 'utf-8')
+        const stat = fs.statSync(targetAbs)
+        this.knownTexFiles.add(targetAbs)
+        this.knownFileStats.set(targetAbs, { mtimeMs: stat.mtimeMs, size: stat.size })
+        this.lastSelfWrites.set(targetAbs, {
+          hash: sha256Text(text),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          at: Date.now(),
+        })
+        if (this.annotations.relocateForFile(targetAbs, text)) {
+          this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+        }
+        if (targetAbs === primaryPath || !primaryContent) {
+          primaryContent = text
+          primaryMtimeMs = stat.mtimeMs
+        }
+      }
+      const stat = fs.statSync(targetAbs)
+      restoredFiles.push(targetAbs)
+      this.emit({ type: 'file-changed', workspace: this.workspace, file: targetAbs, mtimeMs: stat.mtimeMs })
     }
-    fs.mkdirSync(path.dirname(abs), { recursive: true })
-    fs.writeFileSync(abs, restoredContent, 'utf-8')
-    const stat = fs.statSync(abs)
-    this.knownTexFiles.add(abs)
-    this.knownFileStats.set(abs, { mtimeMs: stat.mtimeMs, size: stat.size })
-    this.lastSelfWrites.set(abs, {
-      hash: sha256Text(restoredContent),
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      at: Date.now(),
-    })
-    this.recordHistorySafe(abs, restoredContent, 'checkpoint', `已恢复至 ${entry.label || entry.id.slice(0, 6)}`)
-    if (this.annotations.relocateForFile(abs, restoredContent)) {
-      this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
+
+    if (options?.restoreAll && entry.scope === 'project' && entry.files) {
+      for (const rel of Object.keys(entry.files)) {
+        const abs = this.assertInsideWorkspace(path.resolve(paperDir, rel))
+        writeRestoredSingle(rel, abs)
+      }
+      primaryPath = this.activeFile ?? this.rootFile ?? restoredFiles[0] ?? entry.file
+    } else {
+      const rel = options?.relativePath?.trim()
+        ? options.relativePath.split(path.sep).join('/')
+        : entry.relativePath
+      const targetAbs = entry.scope === 'project'
+        ? this.assertInsideWorkspace(path.resolve(paperDir, rel))
+        : this.assertInsideWorkspace(entry.file)
+      primaryPath = targetAbs
+      const fileData = this.history.readEntryFile(entryId, rel)
+      if (!fileData) throw new Error(`History blob missing for "${entryId}" (${rel})`)
+      writeRestoredSingle(rel, targetAbs)
     }
+
+    const restoreTitle = options?.restoreAll
+      ? `整篇论文已恢复至 ${entry.label || entry.id.slice(0, 6)}`
+      : `已恢复至 ${entry.label || entry.id.slice(0, 6)}`
+    this.recordHistorySafe(primaryPath, primaryContent, 'checkpoint', restoreTitle, { force: true })
     this.refreshOutline()
-    this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
-    return { path: abs, content: restoredContent, mtimeMs: stat.mtimeMs }
+    return { path: primaryPath, content: primaryContent, mtimeMs: primaryMtimeMs, restoredFiles }
   }
 
   listAnnotations(filter?: {
@@ -458,6 +736,33 @@ export class WorkspaceProject {
     return this.recentLogs.slice(-n)
   }
 
+  private collectPaperHistoryFiles(paperDir: string, config: LatexWorkshopConfig): ProjectSnapshotFileInput[] {
+    const compiledPdf = this.rootFile ? path.resolve(getPdfPath(this.rootFile, config, this.workspace)) : null
+    const allFiles = this.walkWorkspaceFiles(paperDir, true)
+    const out: ProjectSnapshotFileInput[] = []
+    for (const abs of allFiles) {
+      // Skip generated compiled PDF output so builds do not bloat version history; keep source figures & images!
+      if (compiledPdf && path.resolve(abs) === compiledPdf) continue
+      const rel = path.relative(paperDir, abs).split(path.sep).join('/')
+      if (!rel || rel.startsWith('..')) continue
+      try {
+        const st = fs.statSync(abs)
+        if (!st.isFile()) continue
+        const isBinary = isMediaVisiblePath(abs) && !abs.toLowerCase().endsWith('.svg')
+        if (isBinary) {
+          if (st.size > MAX_BINARY_ASSET_BYTES) continue
+          out.push({ absPath: abs, relativePath: rel, binary: true, buffer: fs.readFileSync(abs) })
+        } else {
+          if (st.size > 4 * 1024 * 1024) continue
+          out.push({ absPath: abs, relativePath: rel, binary: false, text: fs.readFileSync(abs, 'utf-8') })
+        }
+      } catch {
+        // Ignore transiently inaccessible files during snapshot scan.
+      }
+    }
+    return out
+  }
+
   private recordHistorySafe(
     filePath: string,
     content: string,
@@ -466,7 +771,23 @@ export class WorkspaceProject {
     options?: RecordHistoryOptions,
   ): void {
     try {
-      this.history.record(filePath, content, source, label, options)
+      const config = this.getConfig(this.workspace)
+      const paperDir = this.resolvePaperDir(config)
+      const files = this.collectPaperHistoryFiles(paperDir, config)
+      if (files.length > 0) {
+        this.history.recordProjectSnapshot({
+          paperDir,
+          primaryFile: filePath,
+          source,
+          label,
+          files,
+          options,
+        })
+        return
+      }
+      if (content) {
+        this.history.record(filePath, content, source, label, options)
+      }
     } catch {
       // History errors must never break file saving or watching.
     }
@@ -495,11 +816,9 @@ export class WorkspaceProject {
     }
 
     const config = this.getConfig(this.workspace)
-    // Snapshot root & included .tex files before build if modified externally
-    for (const texFile of collectIncludedTexFiles(this.rootFile)) {
-      if (fs.existsSync(texFile)) {
-        this.recordHistorySafe(texFile, safeRead(texFile), 'build')
-      }
+    // Snapshot entire paper project once before build if modified
+    if (fs.existsSync(this.rootFile)) {
+      this.recordHistorySafe(this.rootFile, safeRead(this.rootFile), 'build')
     }
     const res = await this.builder.build(this.rootFile, config, {
       target: options.target,
@@ -558,6 +877,7 @@ export class WorkspaceProject {
     const paperDirRelative = path.relative(this.workspace, paperDir).split(path.sep).join('/') || '.'
     const rootProjects = this.listRootProjects()
     const files = this.scanProjectFiles(paperDir)
+    const dirs = this.walkWorkspaceDirs(paperDir)
     return {
       workspace: this.workspace,
       paperDir,
@@ -567,6 +887,7 @@ export class WorkspaceProject {
       activeFile: this.activeFile,
       rootProjects,
       files,
+      dirs,
       build,
       diagnostics: this.getAllDiagnostics(),
       outline: this.outline,
@@ -736,6 +1057,26 @@ export class WorkspaceProject {
         } else if (entry.isFile() && (includeMedia ? isPaperTreeVisiblePath(entry.name) : isTexFamilyPath(entry.name))) {
           results.push(full)
         }
+      }
+    }
+    walk(baseDir, 0)
+    results.sort((a, b) => a.localeCompare(b))
+    return results
+  }
+
+  private walkWorkspaceDirs(baseDir: string = this.workspace): string[] {
+    const results: string[] = []
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 5 || results.length >= 250) return
+      let entries: fs.Dirent[]
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        if (results.length >= 250) return
+        if (!entry.isDirectory()) continue
+        if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue
+        const full = path.join(dir, entry.name)
+        results.push(path.relative(baseDir, full).split(path.sep).join('/'))
+        walk(full, depth + 1)
       }
     }
     walk(baseDir, 0)
