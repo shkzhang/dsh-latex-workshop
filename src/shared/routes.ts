@@ -9,6 +9,7 @@ export const API_ROUTES = {
   project: `${ROUTE_PREFIX}/api/project`,
   fileRead: `${ROUTE_PREFIX}/api/file/read`,
   fileWrite: `${ROUTE_PREFIX}/api/file/write`,
+  fileAsset: `${ROUTE_PREFIX}/api/file/asset`,
   rootSet: `${ROUTE_PREFIX}/api/root`,
   build: `${ROUTE_PREFIX}/api/build`,
   stop: `${ROUTE_PREFIX}/api/stop`,
@@ -32,6 +33,7 @@ export const API_ROUTES = {
   historyCheckpoint: `${ROUTE_PREFIX}/api/history/checkpoint`,
   historyDiff: `${ROUTE_PREFIX}/api/history/diff`,
   historyRestore: `${ROUTE_PREFIX}/api/history/restore`,
+  historyPrune: `${ROUTE_PREFIX}/api/history/prune`,
   annotations: `${ROUTE_PREFIX}/api/annotations`,
   annotationResolve: `${ROUTE_PREFIX}/api/annotations/resolve`,
   annotationDelete: `${ROUTE_PREFIX}/api/annotations/delete`,
@@ -49,11 +51,37 @@ export const TEX_FAMILY_EXTENSIONS = [
   '.tex', '.ltx', '.bib', '.cls', '.sty', '.dtx', '.ins', '.rnw', '.rtex', '.snw', '.bbx', '.cbx', '.bst',
 ] as const
 
+export const MEDIA_VISIBLE_EXTENSIONS = [
+  '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.tif', '.tiff', '.eps',
+] as const
+
+export const IMAGE_PREVIEW_EXTENSIONS = [
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp',
+] as const
+
 export const TEX_FAMILY_PATTERNS = TEX_FAMILY_EXTENSIONS.map(ext => `*${ext}`)
 
 export function isTexFamilyPath(filePath: string): boolean {
   const lower = filePath.toLowerCase()
   return TEX_FAMILY_EXTENSIONS.some(ext => lower.endsWith(ext))
+}
+
+export function isMediaVisiblePath(filePath: string): boolean {
+  const lower = filePath.toLowerCase()
+  return MEDIA_VISIBLE_EXTENSIONS.some(ext => lower.endsWith(ext))
+}
+
+export function isImagePreviewPath(filePath: string): boolean {
+  const lower = filePath.toLowerCase()
+  return IMAGE_PREVIEW_EXTENSIONS.some(ext => lower.endsWith(ext))
+}
+
+export function isPdfPath(filePath: string): boolean {
+  return filePath.toLowerCase().endsWith('.pdf')
+}
+
+export function isPaperTreeVisiblePath(filePath: string): boolean {
+  return isTexFamilyPath(filePath) || isMediaVisiblePath(filePath)
 }
 
 const FILE_ADDRESS_PREFIX = 'dsh-resource://file/'

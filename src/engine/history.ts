@@ -7,10 +7,35 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import type { DiffLine, HistorySource, LatexHistoryDiff, LatexHistoryEntry } from '../shared/types.js'
+import * as zlib from 'node:zlib'
+import type {
+  DiffLine,
+  HistorySource,
+  LatexHistoryDiff,
+  LatexHistoryEntry,
+  LatexHistoryPruneResult,
+  LatexHistoryStorageStats,
+} from '../shared/types.js'
 
-const MAX_AUTO_ENTRIES = 300
+export const DEFAULT_MAX_AUTO_ENTRIES = 200
+export const DEFAULT_MAX_DISK_BYTES = 20 * 1024 * 1024 // 20 MiB per workspace
+export const DEFAULT_RETENTION_DAYS = 30
+export const DEFAULT_AI_COALESCE_MS = 10_000
 const MAX_DIFF_LINES_FOR_EXACT_LCS = 1600
+const DAY_MS = 24 * 60 * 60 * 1000
+
+export interface HistoryStoreOptions {
+  maxAutoEntries?: number
+  maxDiskBytes?: number
+  retentionDays?: number
+  aiCoalesceMs?: number
+}
+
+export interface PruneHistoryOptions {
+  keepLatestAuto?: number
+  maxAgeDays?: number
+  now?: number
+}
 
 export interface RecordHistoryOptions {
   autoSave?: boolean
@@ -88,17 +113,26 @@ export class LatexHistoryStore {
   private readonly dir: string
   private readonly blobsDir: string
   private readonly indexPath: string
+  private readonly maxAutoEntries: number
+  private readonly maxDiskBytes: number
+  private readonly retentionDays: number
+  private readonly aiCoalesceMs: number
   private entries: LatexHistoryEntry[]
 
   constructor(
     private readonly workspace: string,
     dshHome?: string,
+    options?: HistoryStoreOptions,
   ) {
     const baseHome = dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
     const wsHash = crypto.createHash('sha1').update(path.resolve(workspace)).digest('hex').slice(0, 16)
     this.dir = path.join(baseHome, 'dsh-latex-workshop', 'history', wsHash)
     this.blobsDir = path.join(this.dir, 'blobs')
     this.indexPath = path.join(this.dir, 'index.json')
+    this.maxAutoEntries = Math.max(1, Math.floor(options?.maxAutoEntries ?? DEFAULT_MAX_AUTO_ENTRIES))
+    this.maxDiskBytes = Math.max(1024, Math.floor(options?.maxDiskBytes ?? DEFAULT_MAX_DISK_BYTES))
+    this.retentionDays = Math.max(1, Math.floor(options?.retentionDays ?? DEFAULT_RETENTION_DAYS))
+    this.aiCoalesceMs = Math.max(0, Math.floor(options?.aiCoalesceMs ?? DEFAULT_AI_COALESCE_MS))
     this.entries = this.loadIndex()
   }
 
@@ -114,10 +148,53 @@ export class LatexHistoryStore {
     const hash = crypto.createHash('sha256').update(content, 'utf-8').digest('hex')
     const now = options?.now ?? Date.now()
 
-    const prevForFile = this.entries.find(e => e.file === abs)
+    const prevIdx = this.entries.findIndex(e => e.file === abs)
+    const prevForFile = prevIdx >= 0 ? this.entries[prevIdx] : undefined
     const sameHash = Boolean(prevForFile && prevForFile.hash === hash)
     if (sameHash && source !== 'checkpoint') {
       return null
+    }
+
+    // Burst coalescing for rapid external/AI edits: if the latest entry for this file
+    // was also an unlabeled `ai-change` within `aiCoalesceMs`, update it in place so
+    // external scripts/formatters never flood history or disk space.
+    if (
+      source === 'ai-change' &&
+      !options?.force &&
+      !label &&
+      prevForFile &&
+      prevForFile.source === 'ai-change' &&
+      !prevForFile.label &&
+      now - prevForFile.timestamp >= 0 &&
+      now - prevForFile.timestamp < this.aiCoalesceMs
+    ) {
+      const priorIdx = this.entries.findIndex((e, idx) => idx > prevIdx && e.file === abs)
+      const priorEntry = priorIdx >= 0 ? this.entries[priorIdx] : undefined
+      let added = 0
+      let removed = 0
+      if (priorEntry) {
+        const priorContent = this.readBlob(priorEntry.hash) ?? ''
+        const stats = countLineDelta(priorContent, content)
+        added = stats.added
+        removed = stats.removed
+      } else {
+        added = content.length === 0 ? 0 : content.split(/\r?\n/).length
+      }
+
+      this.writeBlob(hash, content)
+      const updated: LatexHistoryEntry = {
+        ...prevForFile,
+        timestamp: now,
+        hash,
+        bytes: Buffer.byteLength(content, 'utf-8'),
+        added,
+        removed,
+      }
+      this.entries.splice(prevIdx, 1)
+      this.entries.unshift(updated)
+      this.enforceLimits(now, updated.id)
+      this.saveIndex()
+      return updated
     }
 
     let added = 0
@@ -165,7 +242,7 @@ export class LatexHistoryStore {
       removed,
     }
     this.entries.unshift(entry)
-    this.pruneAutoEntries()
+    this.enforceLimits(now, entry.id)
     this.saveIndex()
     return entry
   }
@@ -240,18 +317,202 @@ export class LatexHistoryStore {
     }
   }
 
-  private pruneAutoEntries(): void {
-    let autoCount = 0
+  getStorageStats(): LatexHistoryStorageStats {
+    let autoEntries = 0
+    let checkpointEntries = 0
+    const uniqueLogical = new Map<string, number>()
+    for (const entry of this.entries) {
+      if (entry.source === 'checkpoint') checkpointEntries++
+      else autoEntries++
+      if (!uniqueLogical.has(entry.hash)) {
+        uniqueLogical.set(entry.hash, entry.bytes)
+      }
+    }
+    let logicalBytes = 0
+    for (const b of uniqueLogical.values()) logicalBytes += b
+
+    let blobCount = 0
+    let diskBytes = 0
+    try {
+      if (fs.existsSync(this.indexPath)) {
+        diskBytes += fs.statSync(this.indexPath).size
+      }
+    } catch { /* ignore */ }
+    try {
+      if (fs.existsSync(this.blobsDir)) {
+        for (const name of fs.readdirSync(this.blobsDir)) {
+          if (!isBlobFileName(name)) continue
+          try {
+            const st = fs.statSync(path.join(this.blobsDir, name))
+            if (st.isFile()) {
+              blobCount++
+              diskBytes += st.size
+            }
+          } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+
+    return {
+      totalEntries: this.entries.length,
+      autoEntries,
+      checkpointEntries,
+      blobCount,
+      diskBytes,
+      logicalBytes,
+      maxDiskBytes: this.maxDiskBytes,
+      maxAutoEntries: this.maxAutoEntries,
+      retentionDays: this.retentionDays,
+    }
+  }
+
+  prune(options: PruneHistoryOptions = {}): LatexHistoryPruneResult {
+    const now = options.now ?? Date.now()
+    const beforeCount = this.entries.length
+    const beforeStats = this.getStorageStats()
+    const keepLatestAuto = options.keepLatestAuto !== undefined
+      ? Math.max(0, Math.floor(options.keepLatestAuto))
+      : 0
+    const maxAgeMs = options.maxAgeDays !== undefined
+      ? Math.max(0, options.maxAgeDays) * DAY_MS
+      : null
+
+    let keptAuto = 0
     const kept: LatexHistoryEntry[] = []
     for (const entry of this.entries) {
       if (entry.source === 'checkpoint') {
         kept.push(entry)
-      } else if (autoCount < MAX_AUTO_ENTRIES) {
+        continue
+      }
+      if (maxAgeMs !== null) {
+        if (now - entry.timestamp <= maxAgeMs) {
+          kept.push(entry)
+        }
+      } else if (keptAuto < keepLatestAuto) {
+        keptAuto++
+        kept.push(entry)
+      }
+    }
+
+    this.entries = kept
+    const gc = this.gcOrphanBlobs()
+    this.saveIndex()
+    const afterStats = this.getStorageStats()
+    return {
+      removedEntries: Math.max(0, beforeCount - this.entries.length),
+      removedBlobs: gc.removedBlobs,
+      freedBytes: Math.max(gc.freedBytes, beforeStats.diskBytes - afterStats.diskBytes),
+      stats: afterStats,
+    }
+  }
+
+  private enforceLimits(now: number, protectedEntryId?: string): void {
+    const cutoff = now - this.retentionDays * DAY_MS
+    let autoCount = 0
+    const kept: LatexHistoryEntry[] = []
+
+    // 1. Retention age + entry count cap (manual checkpoints & just-recorded entry are protected)
+    for (const entry of this.entries) {
+      if (entry.source === 'checkpoint' || entry.id === protectedEntryId) {
+        kept.push(entry)
+        if (entry.source !== 'checkpoint') autoCount++
+        continue
+      }
+      if (entry.timestamp < cutoff) {
+        continue
+      }
+      if (autoCount < this.maxAutoEntries) {
         autoCount++
         kept.push(entry)
       }
     }
+
+    // 2. Hard disk byte budget: evict oldest automatic entries until referenced blob disk usage fits maxDiskBytes
+    const hashRefCounts = new Map<string, number>()
+    const hashDiskSizes = new Map<string, number>()
+    let totalBlobDiskBytes = 0
+    for (const entry of kept) {
+      const prevCount = hashRefCounts.get(entry.hash) ?? 0
+      hashRefCounts.set(entry.hash, prevCount + 1)
+      if (prevCount === 0) {
+        const size = this.getBlobDiskSize(entry.hash)
+        hashDiskSizes.set(entry.hash, size)
+        totalBlobDiskBytes += size
+      }
+    }
+
+    if (totalBlobDiskBytes > this.maxDiskBytes) {
+      for (let i = kept.length - 1; i >= 0 && totalBlobDiskBytes > this.maxDiskBytes; i--) {
+        const candidate = kept[i]!
+        if (candidate.source === 'checkpoint' || candidate.id === protectedEntryId) continue
+        kept.splice(i, 1)
+        const nextCount = (hashRefCounts.get(candidate.hash) ?? 1) - 1
+        if (nextCount <= 0) {
+          hashRefCounts.delete(candidate.hash)
+          totalBlobDiskBytes -= hashDiskSizes.get(candidate.hash) ?? 0
+        } else {
+          hashRefCounts.set(candidate.hash, nextCount)
+        }
+      }
+    }
+
     this.entries = kept
+    // 3. Garbage-collect any unreferenced blobs immediately so disk usage stays bounded
+    this.gcOrphanBlobs()
+  }
+
+  gcOrphanBlobs(): { removedBlobs: number; freedBytes: number } {
+    let removedBlobs = 0
+    let freedBytes = 0
+    if (!fs.existsSync(this.blobsDir)) return { removedBlobs, freedBytes }
+    const referenced = new Set(this.entries.map(e => e.hash))
+    let files: string[]
+    try {
+      files = fs.readdirSync(this.blobsDir)
+    } catch {
+      return { removedBlobs, freedBytes }
+    }
+    const gzHashes = new Set<string>()
+    for (const name of files) {
+      if (name.endsWith('.txt.gz')) {
+        gzHashes.add(name.slice(0, -'.txt.gz'.length))
+      }
+    }
+    for (const name of files) {
+      const fullPath = path.join(this.blobsDir, name)
+      if (name.includes('.tmp-')) {
+        try {
+          const st = fs.statSync(fullPath)
+          if (Date.now() - st.mtimeMs > 60_000) {
+            fs.unlinkSync(fullPath)
+            freedBytes += st.size
+          }
+        } catch { /* ignore */ }
+        continue
+      }
+      const hash = extractBlobHash(name)
+      if (!hash) continue
+      const isRedundantLegacyTxt = name.endsWith('.txt') && gzHashes.has(hash)
+      if (!referenced.has(hash) || isRedundantLegacyTxt) {
+        try {
+          const st = fs.statSync(fullPath)
+          fs.unlinkSync(fullPath)
+          removedBlobs++
+          freedBytes += st.size
+        } catch { /* ignore */ }
+      }
+    }
+    return { removedBlobs, freedBytes }
+  }
+
+  private getBlobDiskSize(hash: string): number {
+    try {
+      const gzPath = path.join(this.blobsDir, `${hash}.txt.gz`)
+      if (fs.existsSync(gzPath)) return fs.statSync(gzPath).size
+      const txtPath = path.join(this.blobsDir, `${hash}.txt`)
+      if (fs.existsSync(txtPath)) return fs.statSync(txtPath).size
+    } catch { /* ignore */ }
+    return 0
   }
 
   private loadIndex(): LatexHistoryEntry[] {
@@ -280,9 +541,17 @@ export class LatexHistoryStore {
   private writeBlob(hash: string, content: string): void {
     try {
       fs.mkdirSync(this.blobsDir, { recursive: true })
-      const blobPath = path.join(this.blobsDir, `${hash}.txt`)
-      if (!fs.existsSync(blobPath)) {
-        fs.writeFileSync(blobPath, content, 'utf-8')
+      const gzPath = path.join(this.blobsDir, `${hash}.txt.gz`)
+      if (!fs.existsSync(gzPath)) {
+        const compressed = zlib.gzipSync(Buffer.from(content, 'utf-8'), { level: 6 })
+        const tmp = `${gzPath}.tmp-${process.pid}-${crypto.randomBytes(2).toString('hex')}`
+        fs.writeFileSync(tmp, compressed)
+        fs.renameSync(tmp, gzPath)
+      }
+      // Clean up legacy uncompressed copy if present for the same hash
+      const legacyPath = path.join(this.blobsDir, `${hash}.txt`)
+      if (fs.existsSync(legacyPath)) {
+        try { fs.unlinkSync(legacyPath) } catch { /* ignore */ }
       }
     } catch {
       // Best-effort blob write.
@@ -291,15 +560,28 @@ export class LatexHistoryStore {
 
   private readBlob(hash: string): string | null {
     try {
-      const blobPath = path.join(this.blobsDir, `${hash}.txt`)
-      if (fs.existsSync(blobPath)) {
-        return fs.readFileSync(blobPath, 'utf-8')
+      const gzPath = path.join(this.blobsDir, `${hash}.txt.gz`)
+      if (fs.existsSync(gzPath)) {
+        return zlib.gunzipSync(fs.readFileSync(gzPath)).toString('utf-8')
+      }
+      const txtPath = path.join(this.blobsDir, `${hash}.txt`)
+      if (fs.existsSync(txtPath)) {
+        return fs.readFileSync(txtPath, 'utf-8')
       }
     } catch {
       // Ignore unreadable blob.
     }
     return null
   }
+}
+
+function isBlobFileName(name: string): boolean {
+  return /^[a-f0-9]{64}\.txt(?:\.gz)?$/i.test(name)
+}
+
+function extractBlobHash(name: string): string | null {
+  const m = /^([a-f0-9]{64})\.txt(?:\.gz)?$/i.exec(name)
+  return m ? m[1]! : null
 }
 
 function formatEntryLabel(entry: LatexHistoryEntry): string {

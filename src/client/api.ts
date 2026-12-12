@@ -17,6 +17,8 @@ import type {
   LatexDiagnostic,
   LatexHistoryDiff,
   LatexHistoryEntry,
+  LatexHistoryPruneResult,
+  LatexHistoryStorageStats,
   LatexWorkshopConfig,
   NavigateHighlightPayload,
   PreviewTheme,
@@ -298,10 +300,10 @@ export const latexApi = {
   historyList: (workspace: string, file?: string) => {
     const qs = new URLSearchParams({ workspace })
     if (file) qs.set('file', file)
-    return fetchJson<{ entries: LatexHistoryEntry[] }>(`${API_ROUTES.historyList}?${qs.toString()}`)
+    return fetchJson<{ entries: LatexHistoryEntry[]; stats?: LatexHistoryStorageStats }>(`${API_ROUTES.historyList}?${qs.toString()}`)
   },
   historyCheckpoint: (workspace: string, file?: string, label?: string) =>
-    fetchJson<{ entry: LatexHistoryEntry }>(API_ROUTES.historyCheckpoint, {
+    fetchJson<{ entry: LatexHistoryEntry; stats?: LatexHistoryStorageStats }>(API_ROUTES.historyCheckpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, file, label }),
@@ -317,6 +319,12 @@ export const latexApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, entryId }),
+    }),
+  historyPrune: (workspace: string, opts?: { keepLatestAuto?: number; maxAgeDays?: number; file?: string }) =>
+    fetchJson<LatexHistoryPruneResult & { entries: LatexHistoryEntry[] }>(API_ROUTES.historyPrune, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, ...opts }),
     }),
   listAnnotations: (workspace: string, opts?: { file?: string; status?: AnnotationStatus | 'all' }) => {
     const qs = new URLSearchParams({ workspace })

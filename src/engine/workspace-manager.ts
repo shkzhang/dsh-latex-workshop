@@ -17,6 +17,8 @@ import type {
   LatexDiagnostic,
   LatexHistoryDiff,
   LatexHistoryEntry,
+  LatexHistoryPruneResult,
+  LatexHistoryStorageStats,
   LatexWorkshopConfig,
   NavigateHighlightPayload,
   OutlineNode,
@@ -25,17 +27,17 @@ import type {
   WorkspaceProjectSnapshot,
   WsServerEvent,
 } from '../shared/types.js'
-import { isTexFamilyPath } from '../shared/routes.js'
+import { isMediaVisiblePath, isPaperTreeVisiblePath, isTexFamilyPath } from '../shared/routes.js'
 import { LatexBuilder, type BuildRunResult, type BuildTarget } from './compile/builder.js'
 import { parseMagicComments } from './compile/recipe.js'
 import { buildProjectOutline, collectIncludedTexFiles } from './parse/outline.js'
 import { runLinters } from './extras/tools.js'
 import { LatexAnnotationStore, type AddAnnotationInput } from './annotations.js'
-import { LatexHistoryStore, type RecordHistoryOptions } from './history.js'
+import { LatexHistoryStore, type PruneHistoryOptions, type RecordHistoryOptions } from './history.js'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
 const MAX_RECENT_LOGS = 400
-const MAX_SCANNED_FILES = 500
+const MAX_SCANNED_FILES = 1000
 const MAX_LINUX_WATCH_DIRS = 32
 const WATCH_DEBOUNCE_MS = 220
 const STAT_POLL_INTERVAL_MS = 2000
@@ -64,6 +66,7 @@ export class WorkspaceProject {
   private pendingWatchTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private pollTimer: ReturnType<typeof setInterval> | null = null
   private pollTick = 0
+  private mediaRefreshTimer: ReturnType<typeof setTimeout> | null = null
   private autoBuildTimer: ReturnType<typeof setTimeout> | null = null
   private lastAutoBuildAt = 0
 
@@ -86,6 +89,8 @@ export class WorkspaceProject {
     this.autoBuildTimer = null
     if (this.pollTimer) clearInterval(this.pollTimer)
     this.pollTimer = null
+    if (this.mediaRefreshTimer) clearTimeout(this.mediaRefreshTimer)
+    this.mediaRefreshTimer = null
     for (const timer of this.pendingWatchTimers.values()) clearTimeout(timer)
     this.pendingWatchTimers.clear()
     this.builder.stopAll()
@@ -124,7 +129,9 @@ export class WorkspaceProject {
   setActiveFile(filePath: string): WorkspaceProjectSnapshot {
     const abs = this.assertInsideWorkspace(filePath)
     this.activeFile = abs
-    if (!this.rootLocked) {
+    // Keep rootFile & paperDir stable as the user opens files inside the tree;
+    // only auto-resolve when no valid rootFile currently exists (explicit Root switches use setRootFile).
+    if (!this.rootLocked && (!this.rootFile || !fs.existsSync(this.rootFile))) {
       const detected = this.resolveRootForFile(abs)
       if (detected) {
         this.rootFile = detected
@@ -191,6 +198,14 @@ export class WorkspaceProject {
     if (!filePath) return this.history.list()
     const abs = this.assertInsideWorkspace(filePath)
     return this.history.list(abs)
+  }
+
+  getHistoryStats(): LatexHistoryStorageStats {
+    return this.history.getStorageStats()
+  }
+
+  pruneHistory(options?: PruneHistoryOptions): LatexHistoryPruneResult {
+    return this.history.prune(options)
   }
 
   createHistoryCheckpoint(filePath?: string, label?: string): LatexHistoryEntry {
@@ -534,7 +549,7 @@ export class WorkspaceProject {
   }
 
   private scanProjectFiles(scopeDir: string = this.workspace): ProjectFileEntry[] {
-    const allFiles = this.walkWorkspaceFiles(scopeDir)
+    const allFiles = this.walkWorkspaceFiles(scopeDir, true)
     const includedSet = this.rootFile ? collectIncludedTexFiles(this.rootFile) : new Set<string>()
     const diags = this.getAllDiagnostics()
     const diagCounts = new Map<string, { errors: number; warnings: number }>()
@@ -569,7 +584,7 @@ export class WorkspaceProject {
     })
   }
 
-  private walkWorkspaceFiles(baseDir: string = this.workspace): string[] {
+  private walkWorkspaceFiles(baseDir: string = this.workspace, includeMedia = false): string[] {
     const results: string[] = []
     const walk = (dir: string, depth: number): void => {
       if (depth > 6 || results.length >= MAX_SCANNED_FILES) return
@@ -582,7 +597,7 @@ export class WorkspaceProject {
         const full = path.join(dir, entry.name)
         if (entry.isDirectory()) {
           walk(full, depth + 1)
-        } else if (entry.isFile() && isTexFamilyPath(entry.name)) {
+        } else if (entry.isFile() && (includeMedia ? isPaperTreeVisiblePath(entry.name) : isTexFamilyPath(entry.name))) {
           results.push(full)
         }
       }
@@ -644,8 +659,11 @@ export class WorkspaceProject {
       const relStr = Buffer.isBuffer(filename) ? filename.toString('utf-8') : filename
       if (!relStr || isIgnoredRelativePath(relStr)) return
       const abs = path.resolve(baseDir, relStr)
-      if (!isTexFamilyPath(abs)) return
-      this.scheduleWatchedFileEvent(abs)
+      if (isTexFamilyPath(abs)) {
+        this.scheduleWatchedFileEvent(abs)
+      } else if (isMediaVisiblePath(abs)) {
+        this.scheduleMediaSnapshotRefresh()
+      }
     }
 
     try {
@@ -782,6 +800,14 @@ export class WorkspaceProject {
       this.handleWatchedFileEvent(abs)
     }, WATCH_DEBOUNCE_MS)
     this.pendingWatchTimers.set(abs, timer)
+  }
+
+  private scheduleMediaSnapshotRefresh(): void {
+    if (this.mediaRefreshTimer) clearTimeout(this.mediaRefreshTimer)
+    this.mediaRefreshTimer = setTimeout(() => {
+      this.mediaRefreshTimer = null
+      this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    }, 300)
   }
 
   private handleWatchedFileEvent(abs: string): void {

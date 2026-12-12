@@ -373,6 +373,9 @@ describe('smart paper history version throttling', () => {
 describe('external-process file change detection and self-write echo suppression', () => {
   it('suppresses own writeFile echoes while promptly detecting external process modifications', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-ext-sync-'))
+    const fakeHome = path.join(tmp, '.dsh-home')
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = fakeHome
     const mainTex = path.join(tmp, 'main.tex')
     fs.writeFileSync(mainTex, '\\documentclass{article}\n\\begin{document}\nInitial text.\n\\end{document}\n', 'utf-8')
 
@@ -410,6 +413,169 @@ describe('external-process file change detection and self-write echo suppression
       expect(proj.listHistory(mainTex).some(e => e.source === 'ai-change')).toBe(true)
     } finally {
       proj.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('history gzip compression, orphan blob GC, disk quota, and external burst coalescing', () => {
+  it('writes gzipped blobs, reads legacy uncompressed .txt blobs, and GCs orphaned blobs on count/quota/prune', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-hist-gc-'))
+    const fakeHome = path.join(tmp, 'dsh-home')
+    const ws = path.join(tmp, 'paper')
+    fs.mkdirSync(ws, { recursive: true })
+    const file = path.join(ws, 'main.tex')
+
+    try {
+      const store = new LatexHistoryStore(ws, fakeHome, {
+        maxAutoEntries: 3,
+        maxDiskBytes: 2400,
+        retentionDays: 30,
+        aiCoalesceMs: 10_000,
+      })
+      const t0 = 1_700_000_000_000
+
+      // 1. Gzipped storage shrinks repetitive LaTeX substantially
+      const body1 = '\\section{Intro}\n' + 'Active sensing under partial observability and Bayesian updates. '.repeat(80)
+      const e1 = store.record(file, body1, 'save', undefined, { force: true, now: t0 })!
+      expect(e1).not.toBeNull()
+      expect(store.readEntryContent(e1.id)).toBe(body1)
+      const stats1 = store.getStorageStats()
+      expect(stats1.blobCount).toBe(1)
+      expect(stats1.diskBytes).toBeLessThan(stats1.logicalBytes * 0.4)
+
+      // 2. Manual checkpoint is always protected across count/quota/prune
+      const cp = store.record(file, body1 + '\n% checkpoint', 'checkpoint', 'v1', { now: t0 + 1000 })!
+      expect(cp).not.toBeNull()
+
+      // 3. Record 5 distinct auto snapshots -> maxAutoEntries=3 + orphan GC must keep <= 3 auto entries & no orphan blobs
+      for (let i = 0; i < 5; i++) {
+        const variant = `\\section{Variant ${i}}\n` + `Unique payload block ${i} `.repeat(60) + String(i * 9973)
+        store.record(file, variant, 'save', undefined, { force: true, now: t0 + (i + 2) * 60_000 })
+      }
+      const afterCap = store.getStorageStats()
+      expect(afterCap.autoEntries).toBeLessThanOrEqual(3)
+      expect(afterCap.checkpointEntries).toBe(1)
+      // Every blob file on disk must be referenced by a surviving entry
+      const uniqueHashes = new Set(store.list().map(e => e.hash))
+      expect(afterCap.blobCount).toBe(uniqueHashes.size)
+      expect(store.readEntryContent(cp.id)).toBe(body1 + '\n% checkpoint')
+
+      // 4. Rapid external ai-change burst within 10s coalesces in place & GCs intermediate blob
+      const ai1 = store.record(file, 'burst-1\n' + 'alpha '.repeat(40), 'ai-change', undefined, { now: t0 + 500_000 })!
+      const ai2 = store.record(file, 'burst-2\n' + 'beta '.repeat(40), 'ai-change', undefined, { now: t0 + 502_000 })!
+      expect(ai2.id).toBe(ai1.id)
+      expect(store.readEntryContent(ai2.id)).toContain('burst-2')
+      const afterBurst = store.getStorageStats()
+      expect(afterBurst.blobCount).toBe(new Set(store.list().map(e => e.hash)).size)
+
+      // 5. Explicit prune clears all auto entries, frees blobs, and keeps manual checkpoint
+      const pruned = store.prune({ keepLatestAuto: 0, now: t0 + 600_000 })
+      expect(pruned.removedEntries).toBeGreaterThanOrEqual(1)
+      expect(pruned.stats.autoEntries).toBe(0)
+      expect(pruned.stats.checkpointEntries).toBe(1)
+      expect(pruned.stats.blobCount).toBe(1)
+      expect(store.readEntryContent(cp.id)).toBe(body1 + '\n% checkpoint')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces hard maxDiskBytes quota by evicting oldest auto snapshots', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-hist-quota-'))
+    const fakeHome = path.join(tmp, 'dsh-home')
+    const ws = path.join(tmp, 'paper')
+    fs.mkdirSync(ws, { recursive: true })
+    const file = path.join(ws, 'main.tex')
+
+    try {
+      // High-entropy strings (~1.5 KB each after gzip) with a 2.5 KB total quota
+      const store = new LatexHistoryStore(ws, fakeHome, {
+        maxAutoEntries: 50,
+        maxDiskBytes: 2500,
+      })
+      const t0 = 1_700_000_000_000
+      for (let i = 0; i < 6; i++) {
+        // Pseudo-random incompressible text so each gzip blob is ~1.2 KB
+        let seed = (i + 1) * 1337
+        let chunk = ''
+        for (let k = 0; k < 1400; k++) {
+          seed = (seed * 1664525 + 1013904223) >>> 0
+          chunk += String.fromCharCode(33 + (seed % 90))
+        }
+        store.record(file, chunk, 'save', undefined, { force: true, now: t0 + i * 60_000 })
+      }
+      const stats = store.getStorageStats()
+      expect(stats.autoEntries).toBeLessThan(6)
+      expect(stats.blobCount).toBe(stats.autoEntries)
+      // Blob bytes strictly bounded under quota
+      expect(stats.diskBytes).toBeLessThan(4096)
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('stable paper directory tree and visible images/PDFs', () => {
+  it('keeps paperDir and rootFile stable when opening a nested standalone figure .tex and lists images & PDFs', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-tree-stable-'))
+    const fakeHome = path.join(tmp, '.dsh-home')
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = fakeHome
+
+    const paperDir = path.join(tmp, 'paper-back')
+    const figSrcDir = path.join(paperDir, 'figures', 'src')
+    const outDir = path.join(paperDir, '.output')
+    fs.mkdirSync(figSrcDir, { recursive: true })
+    fs.mkdirSync(outDir, { recursive: true })
+
+    const mainTex = path.join(paperDir, 'main.tex')
+    const standaloneFigTex = path.join(figSrcDir, 'framework.tex')
+    const figPng = path.join(paperDir, 'figures', 'overview.png')
+    const figPdf = path.join(paperDir, 'figures', 'pipeline.pdf')
+    const figSvg = path.join(paperDir, 'figures', 'diagram.svg')
+    const buildPdf = path.join(outDir, 'main.pdf')
+
+    fs.writeFileSync(mainTex, '\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n')
+    fs.writeFileSync(standaloneFigTex, '\\documentclass{standalone}\n\\begin{document}\nTikZ\n\\end{document}\n')
+    fs.writeFileSync(figPng, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    fs.writeFileSync(figPdf, '%PDF-1.4\n')
+    fs.writeFileSync(figSvg, '<svg></svg>')
+    fs.writeFileSync(buildPdf, '%PDF-1.4 build artifact\n')
+
+    const proj = new WorkspaceProject(tmp, () => DEFAULT_CONFIG, () => {})
+    try {
+      const initialSnap = proj.getSnapshot()
+      expect(initialSnap.rootFile).toBe(path.resolve(mainTex))
+      expect(initialSnap.paperDir).toBe(path.resolve(paperDir))
+      expect(initialSnap.paperDirRelative).toBe('paper-back')
+
+      // Opening a nested standalone figure .tex MUST NOT shrink paperDir or steal Root!
+      const afterOpen = proj.setActiveFile(standaloneFigTex)
+      expect(afterOpen.activeFile).toBe(path.resolve(standaloneFigTex))
+      expect(afterOpen.rootFile).toBe(path.resolve(mainTex))
+      expect(afterOpen.paperDir).toBe(path.resolve(paperDir))
+      expect(afterOpen.paperDirRelative).toBe('paper-back')
+
+      // Common images and figure PDFs are visible in the tree, while .output/ artifacts remain hidden
+      const relPaths = afterOpen.files.map(f => f.relativePath)
+      expect(relPaths).toContain('main.tex')
+      expect(relPaths).toContain('figures/src/framework.tex')
+      expect(relPaths).toContain('figures/overview.png')
+      expect(relPaths).toContain('figures/pipeline.pdf')
+      expect(relPaths).toContain('figures/diagram.svg')
+      expect(relPaths.some(p => p.includes('.output'))).toBe(false)
+
+      // Explicit setRootFile still works when the user intentionally switches root
+      const afterExplicitRoot = proj.setRootFile(standaloneFigTex, true)
+      expect(afterExplicitRoot.rootFile).toBe(path.resolve(standaloneFigTex))
+      expect(afterExplicitRoot.paperDir).toBe(path.resolve(figSrcDir))
+    } finally {
+      proj.dispose()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
       fs.rmSync(tmp, { recursive: true, force: true })
     }
   })

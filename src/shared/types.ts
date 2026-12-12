@@ -328,6 +328,25 @@ export interface LatexHistoryEntry {
   removed: number
 }
 
+export interface LatexHistoryStorageStats {
+  totalEntries: number
+  autoEntries: number
+  checkpointEntries: number
+  blobCount: number
+  diskBytes: number
+  logicalBytes: number
+  maxDiskBytes: number
+  maxAutoEntries: number
+  retentionDays: number
+}
+
+export interface LatexHistoryPruneResult {
+  removedEntries: number
+  removedBlobs: number
+  freedBytes: number
+  stats: LatexHistoryStorageStats
+}
+
 export interface DiffLine {
   type: 'equal' | 'add' | 'del'
   oldLine?: number

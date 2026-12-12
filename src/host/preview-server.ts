@@ -21,6 +21,10 @@ const MIME_TYPES: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.eps': 'application/postscript',
   '.pdf': 'application/pdf',
   '.wasm': 'application/wasm',
   '.ftl': 'text/plain; charset=utf-8',
@@ -74,6 +78,31 @@ export class PreviewServer {
     res.writeHead(200, {
       'Content-Type': 'application/pdf',
       'Accept-Ranges': 'bytes',
+      'Content-Length': String(stat.size),
+      'Cache-Control': 'no-store',
+    })
+    pipeFileStream(res, filePath)
+  }
+
+  serveWorkspaceAsset(req: IncomingMessage, res: ServerResponse, filePath: string): void {
+    if (!fs.existsSync(filePath)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Asset not found')
+      return
+    }
+    const ext = path.extname(filePath).toLowerCase()
+    if (ext === '.pdf') {
+      this.servePdfStream(req, res, filePath)
+      return
+    }
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile()) {
+      res.writeHead(404)
+      res.end()
+      return
+    }
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
       'Content-Length': String(stat.size),
       'Cache-Control': 'no-store',
     })

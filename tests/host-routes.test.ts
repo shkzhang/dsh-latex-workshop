@@ -22,12 +22,15 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
   let wsBaseUrl: string
   let tmpHome: string
   let tmpWs: string
+  let prevDshHome: string | undefined
   let disposeRoutes: () => void
   let wsManager: WorkspaceManager
 
   beforeAll(async () => {
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-home-'))
     tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-ws-'))
+    prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = tmpHome
     fs.writeFileSync(path.join(tmpWs, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nHello\\label{sec:intro}\n\\end{document}\n')
 
     const configStore = new LatexConfigStore(tmpHome)
@@ -89,6 +92,8 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     disposeRoutes()
     wsManager.disposeAll()
     await new Promise<void>(resolve => server.close(() => resolve()))
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
     fs.rmSync(tmpHome, { recursive: true, force: true })
     fs.rmSync(tmpWs, { recursive: true, force: true })
   })
@@ -292,5 +297,58 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     expect(syncData.file).toBe(mainTex)
     expect(syncData.line).toBe(3)
     expect(syncData.matchedBy).toBe('text')
+  })
+
+  it('serves history storage stats, prunes automatic snapshots, and streams workspace media assets', async () => {
+    const mainTex = path.join(tmpWs, 'main.tex')
+    const figDir = path.join(tmpWs, 'figures')
+    fs.mkdirSync(figDir, { recursive: true })
+    const pngFile = path.join(figDir, 'arch.png')
+    // Valid 1x1 PNG header bytes
+    fs.writeFileSync(pngFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+
+    // Record a manual checkpoint so prune can prove checkpoints are preserved
+    const cpRes = await fetch(`${baseUrl}${API_ROUTES.historyCheckpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, file: mainTex, label: 'keep-me' }),
+    })
+    expect(cpRes.status).toBe(200)
+
+    const histRes = await fetch(`${baseUrl}${API_ROUTES.historyList}?workspace=${encodeURIComponent(tmpWs)}`)
+    expect(histRes.status).toBe(200)
+    const histData = (await histRes.json()) as {
+      entries: Array<{ source: string; label?: string }>
+      stats: { totalEntries: number; checkpointEntries: number; diskBytes: number; maxDiskBytes: number }
+    }
+    expect(histData.stats.totalEntries).toBeGreaterThanOrEqual(1)
+    expect(histData.stats.checkpointEntries).toBeGreaterThanOrEqual(1)
+    expect(histData.stats.diskBytes).toBeGreaterThan(0)
+    expect(histData.stats.maxDiskBytes).toBeGreaterThan(0)
+
+    const pruneRes = await fetch(`${baseUrl}${API_ROUTES.historyPrune}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: tmpWs, keepLatestAuto: 0 }),
+    })
+    expect(pruneRes.status).toBe(200)
+    const pruneData = (await pruneRes.json()) as {
+      removedEntries: number
+      stats: { autoEntries: number; checkpointEntries: number }
+      entries: Array<{ source: string; label?: string }>
+    }
+    expect(pruneData.stats.autoEntries).toBe(0)
+    expect(pruneData.stats.checkpointEntries).toBeGreaterThanOrEqual(1)
+    expect(pruneData.entries.some(e => e.label === 'keep-me')).toBe(true)
+
+    // Verify media asset endpoint streams image with correct MIME type
+    const assetRes = await fetch(
+      `${baseUrl}${API_ROUTES.fileAsset}?workspace=${encodeURIComponent(tmpWs)}&file=${encodeURIComponent(pngFile)}`,
+    )
+    expect(assetRes.status).toBe(200)
+    expect(assetRes.headers.get('content-type')).toBe('image/png')
+    const bytes = new Uint8Array(await assetRes.arrayBuffer())
+    expect(bytes[0]).toBe(0x89)
+    expect(bytes[1]).toBe(0x50)
   })
 })

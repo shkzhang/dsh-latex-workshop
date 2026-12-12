@@ -178,6 +178,20 @@ async function handleHttp(
     return
   }
 
+  // Workspace media asset stream (images / PDFs visible in the paper file tree)
+  if (pathname === API_ROUTES.fileAsset && method === 'GET') {
+    const file = url.searchParams.get('file')
+    const workspace = url.searchParams.get('workspace')
+    if (!file || !workspace) {
+      sendJson(res, 400, { error: 'workspace and file query parameters are required' })
+      return
+    }
+    const proj = deps.workspaceManager.getOrCreate(workspace)
+    const safePath = proj.assertInsideWorkspace(file)
+    deps.previewServer.serveWorkspaceAsset(req, res, safePath)
+    return
+  }
+
   // HTML preview & assets
   if (pathname === API_ROUTES.htmlPreview && method === 'GET') {
     const workspace = url.searchParams.get('workspace')
@@ -558,7 +572,10 @@ async function handleHttp(
     if (!workspace) return sendJson(res, 400, { error: 'workspace is required' })
     const file = url.searchParams.get('file') ?? undefined
     const proj = deps.workspaceManager.getOrCreate(workspace)
-    return sendJson(res, 200, { entries: proj.listHistory(file) })
+    return sendJson(res, 200, {
+      entries: proj.listHistory(file),
+      stats: proj.getHistoryStats(),
+    })
   }
 
   if (pathname === API_ROUTES.historyCheckpoint && method === 'POST') {
@@ -566,7 +583,7 @@ async function handleHttp(
     if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
     const entry = proj.createHistoryCheckpoint(body.file, body.label)
-    return sendJson(res, 200, { entry })
+    return sendJson(res, 200, { entry, stats: proj.getHistoryStats() })
   }
 
   if (pathname === API_ROUTES.historyDiff && method === 'POST') {
@@ -583,6 +600,20 @@ async function handleHttp(
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
     const restored = proj.restoreHistory(body.entryId)
     return sendJson(res, 200, restored)
+  }
+
+  if (pathname === API_ROUTES.historyPrune && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; keepLatestAuto?: number; maxAgeDays?: number; file?: string }>(req)
+    if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const result = proj.pruneHistory({
+      keepLatestAuto: body.keepLatestAuto,
+      maxAgeDays: body.maxAgeDays,
+    })
+    return sendJson(res, 200, {
+      ...result,
+      entries: proj.listHistory(body.file),
+    })
   }
 
   // Bidirectional Review Annotations (Plugin-only, survives small edits & compiles)

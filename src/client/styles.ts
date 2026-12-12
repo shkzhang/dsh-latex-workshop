@@ -1007,7 +1007,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 /* Native DSH file tree icon sizing */
 .dsh-lw-native-folder-icon {
   flex-shrink: 0;
-  color: var(--lw-fg-secondary);
+  color: var(--dsw-static-amber-400, #f5b027);
 }
 .dsh-lw-native-file-icon {
   flex-shrink: 0;

@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Crosshair,
   History,
   Languages,
@@ -51,6 +52,7 @@ import type {
 } from '../../shared/types.js'
 import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/html-sync.js'
 import { protectLatexForTranslation, restoreLatexAfterTranslation } from '../../shared/latex-rich-text.js'
+import { API_ROUTES, isImagePreviewPath, isMediaVisiblePath, isPdfPath } from '../../shared/routes.js'
 import { getWorkspaceStore, latexApi, type PaneKey } from '../api.js'
 import { attachHeaderDeadSpaceReclaim } from '../header-reclaim.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
@@ -193,6 +195,7 @@ export function LatexWorkbench({
     error?: string
   } | null>(null)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
+  const [mediaPreview, setMediaPreview] = useState<ProjectFileEntry | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
   const [htmlSyncTarget, setHtmlSyncTarget] = useState<(HtmlSyncTarget & { seq: number }) | null>(null)
   const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null)
@@ -1043,7 +1046,14 @@ export function LatexWorkbench({
                     activeFile={activeFile}
                     expandedDirs={expandedDirs}
                     onToggleDir={toggleDir}
-                    onOpenFile={fp => { void store.openFile(fp) }}
+                    onOpenFile={fp => {
+                      if (isMediaVisiblePath(fp)) {
+                        const entry = snap?.files.find(f => f.path === fp)
+                        if (entry) setMediaPreview(entry)
+                        return
+                      }
+                      void store.openFile(fp)
+                    }}
                   />
                 )
               ) : null}
@@ -1605,6 +1615,108 @@ export function LatexWorkbench({
           </div>
         </div>
       ) : null}
+
+      {mediaPreview && workspace ? (() => {
+        const assetUrl = `${API_ROUTES.fileAsset}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(mediaPreview.path)}&t=${Math.floor(mediaPreview.mtimeMs || 0)}`
+        const isImg = isImagePreviewPath(mediaPreview.path)
+        const isPdf = isPdfPath(mediaPreview.path)
+        const pdfViewerUrl = `${API_ROUTES.viewerHtml}?file=${encodeURIComponent(assetUrl)}&fit=page-fit&theme=${encodeURIComponent(state.previewTheme)}`
+        const includeSnippet = `\\includegraphics[width=\\linewidth]{${mediaPreview.relativePath}}`
+        return (
+          <div className="dsh-lw-modal-backdrop" onMouseDown={() => setMediaPreview(null)}>
+            <div
+              className="dsh-lw-history-modal"
+              style={{ width: 'min(900px, 88vw)', height: 'min(760px, 86vh)' }}
+              onMouseDown={ev => ev.stopPropagation()}
+            >
+              <div className="dsh-lw-history-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <DshFileTypeIcon path={mediaPreview.path} size={16} />
+                  <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {mediaPreview.name}
+                  </strong>
+                  <span style={{ fontSize: 11.5, color: 'var(--lw-fg-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {mediaPreview.relativePath}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn subtle"
+                    style={{ height: 26 }}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(mediaPreview.relativePath)
+                      store.showToast(isZh ? `已复制路径：${mediaPreview.relativePath}` : `Copied: ${mediaPreview.relativePath}`, 1800)
+                    }}
+                  >
+                    <Copy size={12} />
+                    <span>{isZh ? '复制路径' : 'Copy Path'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn primary"
+                    style={{ height: 26 }}
+                    onClick={() => {
+                      setInsertSnippet({ text: includeSnippet, seq: Date.now() })
+                      setMediaPreview(null)
+                      store.showToast(isZh ? '已插入 \\includegraphics 到编辑器' : 'Inserted \\includegraphics', 2000)
+                    }}
+                  >
+                    <span>{isZh ? '插入 \\includegraphics' : 'Insert \\includegraphics'}</span>
+                  </button>
+                  <button type="button" className="dsh-lw-btn icon-only" onClick={() => setMediaPreview(null)}>
+                    <X size={15} />
+                  </button>
+                </div>
+              </div>
+              <div
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  overflow: 'auto',
+                  background: 'var(--lw-bg-layer1)',
+                  padding: isPdf ? 0 : 18,
+                }}
+              >
+                {isImg ? (
+                  <img
+                    src={assetUrl}
+                    alt={mediaPreview.name}
+                    style={{
+                      maxWidth: '100%',
+                      maxHeight: '100%',
+                      objectFit: 'contain',
+                      borderRadius: 6,
+                      boxShadow: '0 4px 18px rgba(0,0,0,0.18)',
+                    }}
+                  />
+                ) : isPdf ? (
+                  <iframe
+                    src={pdfViewerUrl}
+                    title={mediaPreview.name}
+                    style={{ width: '100%', height: '100%', border: 'none' }}
+                  />
+                ) : (
+                  <div style={{ textAlign: 'center', color: 'var(--lw-fg-secondary)', fontSize: 13, lineHeight: 1.7 }}>
+                    <div style={{ marginBottom: 8 }}>
+                      <DshFileTypeIcon path={mediaPreview.path} size={36} />
+                    </div>
+                    <div style={{ fontWeight: 600, color: 'var(--lw-fg)' }}>{mediaPreview.relativePath}</div>
+                    <div>
+                      {isZh
+                        ? '该矢量/图像格式暂不支持浏览器直接预览，可点击上方按钮快速复制路径或插入 \\includegraphics。'
+                        : 'Direct browser preview is not supported for this format. Use the buttons above to copy or insert.'}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )
+      })() : null}
     </div>
   )
 }
@@ -1641,7 +1753,7 @@ function ScopedDirectoryTree({
                 style={{ paddingLeft: 10 + depth * 14 }}
                 onClick={() => onToggleDir(node.path)}
               >
-                <DshFolderIcon open={isOpen} size={15} />
+                <DshFolderIcon open={isOpen} size={16} />
                 <span className="dsh-lw-tree-name">{node.name}</span>
               </button>
               {isOpen ? (

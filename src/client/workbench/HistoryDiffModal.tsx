@@ -6,8 +6,14 @@
  * - One-click restore (automatically backs up current state before restoring)
  */
 import { useEffect, useMemo, useState } from 'react'
-import { BookmarkPlus, Clock, FileDiff, GitCompareArrows, RotateCcw, X } from 'lucide-react'
-import type { DiffLine, HistorySource, LatexHistoryDiff, LatexHistoryEntry } from '../../shared/types.js'
+import { BookmarkPlus, Clock, FileDiff, GitCompareArrows, HardDrive, RotateCcw, Trash2, X } from 'lucide-react'
+import type {
+  DiffLine,
+  HistorySource,
+  LatexHistoryDiff,
+  LatexHistoryEntry,
+  LatexHistoryStorageStats,
+} from '../../shared/types.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
 
@@ -36,6 +42,13 @@ function formatTime(ts: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 export function HistoryDiffModal({
   workspace,
   activeFile,
@@ -47,6 +60,7 @@ export function HistoryDiffModal({
   const isZh = lang === 'zh'
   const [scope, setScope] = useState<'active' | 'all'>(activeFile ? 'active' : 'all')
   const [entries, setEntries] = useState<LatexHistoryEntry[]>([])
+  const [stats, setStats] = useState<LatexHistoryStorageStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [diff, setDiff] = useState<LatexHistoryDiff | null>(null)
@@ -62,6 +76,7 @@ export function HistoryDiffModal({
       const fileFilter = scope === 'active' && activeFile ? activeFile : undefined
       const res = await latexApi.historyList(workspace, fileFilter)
       setEntries(res.entries)
+      if (res.stats) setStats(res.stats)
       const nextId = keepSelected && res.entries.some(e => e.id === keepSelected)
         ? keepSelected
         : (res.entries[0]?.id ?? null)
@@ -149,6 +164,26 @@ export function HistoryDiffModal({
     }
   }
 
+  const handlePruneAuto = async (): Promise<void> => {
+    setBusy(true)
+    try {
+      const fileFilter = scope === 'active' && activeFile ? activeFile : undefined
+      const res = await latexApi.historyPrune(workspace, { keepLatestAuto: 0, file: fileFilter })
+      setEntries(res.entries)
+      setStats(res.stats)
+      setSelectedId(prev => (prev && res.entries.some(e => e.id === prev) ? prev : (res.entries[0]?.id ?? null)))
+      setMsg(
+        isZh
+          ? `已清理 ${res.removedEntries} 条自动快照，释放 ${formatBytes(res.freedBytes)}（保留 ${res.stats.checkpointEntries} 条手动快照）`
+          : `Cleared ${res.removedEntries} auto snapshots, freed ${formatBytes(res.freedBytes)} (${res.stats.checkpointEntries} manual kept)`,
+      )
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="dsh-lw-modal-backdrop" onMouseDown={onClose}>
       <div className="dsh-lw-history-modal" onMouseDown={ev => ev.stopPropagation()}>
@@ -176,9 +211,44 @@ export function HistoryDiffModal({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {stats ? (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  fontSize: 11,
+                  color: 'var(--lw-fg-secondary)',
+                  background: 'var(--lw-bg-layer2)',
+                  border: '0.5px solid var(--lw-border)',
+                  whiteSpace: 'nowrap',
+                }}
+                title={
+                  isZh
+                    ? `Gzip 压缩占用 ${formatBytes(stats.diskBytes)}（原始 ${formatBytes(stats.logicalBytes)}），单工作区上限 ${formatBytes(stats.maxDiskBytes)} / ${stats.maxAutoEntries} 条 / ${stats.retentionDays} 天；自动 ${stats.autoEntries} 条，手动 ${stats.checkpointEntries} 条`
+                    : `Gzipped disk usage ${formatBytes(stats.diskBytes)} (${formatBytes(stats.logicalBytes)} raw), cap ${formatBytes(stats.maxDiskBytes)} / ${stats.maxAutoEntries} auto / ${stats.retentionDays}d; ${stats.autoEntries} auto, ${stats.checkpointEntries} manual`
+                }
+              >
+                <HardDrive size={11} />
+                <span>{formatBytes(stats.diskBytes)} / {formatBytes(stats.maxDiskBytes)}</span>
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="dsh-lw-btn subtle"
+              style={{ height: 26 }}
+              disabled={busy || !stats || stats.autoEntries === 0}
+              onClick={() => { void handlePruneAuto() }}
+              title={isZh ? '清理所有自动快照并回收磁盘空间（保留全部手动快照）' : 'Clear all automatic snapshots and reclaim disk space (keeps manual checkpoints)'}
+            >
+              <Trash2 size={12} />
+              <span>{isZh ? '清理自动快照' : 'Clear Auto'}</span>
+            </button>
             <input
               className="dsh-lw-input"
-              style={{ width: 170, height: 26, fontSize: 12 }}
+              style={{ width: 150, height: 26, fontSize: 12 }}
               placeholder={isZh ? '快照备注（可选）' : 'Checkpoint label…'}
               value={checkpointLabel}
               onChange={e => setCheckpointLabel(e.target.value)}
@@ -243,6 +313,11 @@ export function HistoryDiffModal({
           </div>
 
           <div className="dsh-lw-history-diff-pane">
+            {msg ? (
+              <div style={{ padding: '4px 12px', fontSize: 11.5, color: 'var(--lw-accent)', background: 'var(--lw-accent-soft)' }}>
+                {msg}
+              </div>
+            ) : null}
             {diff ? (
               <>
                 <div className="dsh-lw-history-diff-bar">
@@ -296,12 +371,6 @@ export function HistoryDiffModal({
                     </button>
                   </div>
                 </div>
-
-                {msg ? (
-                  <div style={{ padding: '4px 12px', fontSize: 11.5, color: 'var(--lw-accent)', background: 'var(--lw-accent-soft)' }}>
-                    {msg}
-                  </div>
-                ) : null}
 
                 <div className="dsh-lw-diff-view">
                   {diffLoading ? (
