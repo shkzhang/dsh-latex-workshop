@@ -364,6 +364,7 @@ function SidebarWorkbenchTab(props: {
     <LatexWorkbench
       workspace={cwd}
       surface="sidebar"
+      visible={tabInfo ? Boolean(tabInfo.tab.visible) : true}
       lang={lang}
       aiStatus={aiStatus}
       onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}

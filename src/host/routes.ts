@@ -97,10 +97,35 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   const wss = new WebSocketServer({ noServer: true })
   const clients = new Map<WebSocket, { workspace?: string }>()
 
+  const syncWorkspaceClientCounts = (): void => {
+    const counts = new Map<string, number>()
+    for (const [ws, meta] of clients) {
+      if (ws.readyState !== 1 || !meta.workspace) continue
+      counts.set(meta.workspace, (counts.get(meta.workspace) ?? 0) + 1)
+    }
+    for (const [wsDir, count] of counts) {
+      deps.workspaceManager.setActiveClientCount(wsDir, count)
+    }
+  }
+
+  const detachWsClient = (ws: WebSocket): void => {
+    const meta = clients.get(ws)
+    clients.delete(ws)
+    if (meta?.workspace) {
+      let remaining = 0
+      for (const [otherWs, otherMeta] of clients) {
+        if (otherWs.readyState === 1 && otherMeta.workspace === meta.workspace) remaining++
+      }
+      deps.workspaceManager.setActiveClientCount(meta.workspace, remaining)
+    }
+  }
+
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const workspace = url.searchParams.get('workspace') ?? undefined
-    clients.set(ws, { workspace: workspace ? path.resolve(workspace) : undefined })
+    const resolvedWs = workspace ? path.resolve(workspace) : undefined
+    clients.set(ws, { workspace: resolvedWs })
+    if (resolvedWs) syncWorkspaceClientCounts()
 
     ws.on('message', raw => {
       try {
@@ -109,6 +134,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
           const abs = path.resolve(msg.workspace)
           clients.set(ws, { workspace: abs })
           const proj = deps.workspaceManager.getOrCreate(abs)
+          syncWorkspaceClientCounts()
           ws.send(JSON.stringify({ type: 'snapshot', workspace: abs, snapshot: proj.getSnapshot() } satisfies WsServerEvent))
         }
       } catch {
@@ -116,8 +142,8 @@ export function mountHostRoutes(deps: HostRouteDeps): {
       }
     })
 
-    ws.on('close', () => { clients.delete(ws) })
-    ws.on('error', () => { clients.delete(ws) })
+    ws.on('close', () => { detachWsClient(ws) })
+    ws.on('error', () => { detachWsClient(ws) })
   })
 
   const broadcast = (event: WsServerEvent): void => {
@@ -300,6 +326,36 @@ async function handleHttp(
     }
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
     return sendJson(res, 200, proj.writeFile(body.file, body.content, Boolean(body.build), { autoSave: Boolean(body.autoSave) }))
+  }
+
+  if (pathname === API_ROUTES.fileUpload && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      targetDir?: string
+      files: Array<{ name: string; contentBase64: string; overwrite?: boolean }>
+    }>(req, 50 * 1024 * 1024)
+    if (!body.workspace || !Array.isArray(body.files) || body.files.length === 0) {
+      return sendJson(res, 400, { error: 'workspace and files array are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const uploaded = proj.uploadFiles(body.targetDir, body.files)
+    return sendJson(res, 200, { uploaded, snapshot: proj.getSnapshot() })
+  }
+
+  if (pathname === API_ROUTES.fileCreate && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      targetDir?: string
+      name: string
+      kind: 'file' | 'dir'
+      content?: string
+    }>(req)
+    if (!body.workspace || !body.name?.trim()) {
+      return sendJson(res, 400, { error: 'workspace and name are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const created = proj.createProjectEntry(body.targetDir, body.name, body.kind === 'dir' ? 'dir' : 'file', body.content ?? '')
+    return sendJson(res, 200, { created, snapshot: proj.getSnapshot() })
   }
 
   if (pathname === API_ROUTES.fileReveal && method === 'POST') {
@@ -810,6 +866,14 @@ async function handleHttp(
     return sendJson(res, 200, { entry, stats: proj.getHistoryStats() })
   }
 
+  if (pathname === API_ROUTES.historyLabel && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; entryId: string; label: string }>(req)
+    if (!body.workspace || !body.entryId) return sendJson(res, 400, { error: 'workspace and entryId are required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const entry = proj.labelHistoryEntry(body.entryId, body.label ?? '')
+    return sendJson(res, 200, { entry, stats: proj.getHistoryStats() })
+  }
+
   if (pathname === API_ROUTES.historyDiff && method === 'POST') {
     const body = await readJsonBody<{ workspace: string; baseId: string; targetId?: string | 'current' }>(req)
     if (!body.workspace || !body.baseId) return sendJson(res, 400, { error: 'workspace and baseId are required' })
@@ -1035,14 +1099,14 @@ export function sanitizeAiCompletion(raw: string, prefix: string, suffix: string
   return text.trim().length === 0 ? '' : text
 }
 
-async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+async function readJsonBody<T>(req: IncomingMessage, maxBytes = 12 * 1024 * 1024): Promise<T> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string)
     total += buf.length
-    if (total > 12 * 1024 * 1024) {
-      throw new Error('Request payload exceeds 12MB limit')
+    if (total > maxBytes) {
+      throw new Error(`Request payload exceeds ${Math.round(maxBytes / (1024 * 1024))}MB limit`)
     }
     chunks.push(buf)
   }

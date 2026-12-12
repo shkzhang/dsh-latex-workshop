@@ -259,6 +259,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'dsh.tab.defaultView': 'latex-pdf',
   'dsh.splitRatio': 0.5,
   'dsh.editor.fontSize': 13,
+  'dsh.editor.fontFamily': '',
   'dsh.editor.wordWrap': true,
   'dsh.editor.autoSave': 'afterDelay',
   'dsh.editor.autoSaveDelay': 1000,

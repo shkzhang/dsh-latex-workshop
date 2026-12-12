@@ -85,6 +85,28 @@ export interface InlineDiffSession {
 
 export type PaneKey = 'latex' | 'html' | 'pdf'
 export type PaneWeights = Record<PaneKey, number>
+export type ActivityTabKey = 'files' | 'search' | 'todos' | 'notes'
+export type BottomToolTabKey = 'outline' | 'recipes' | 'snippets' | 'problems'
+export type DrawerTabKey = 'log' | 'diagnostics' | 'tools'
+
+export interface EditorViewState {
+  line: number
+  col: number
+  scrollTop: number
+  scrollLeft: number
+}
+
+export interface SharedPdfSyncState {
+  fitMode: 'page-fit' | 'page-width' | 'manual'
+  scaleValue: string
+  scrollMode?: number | null
+  spreadMode?: number | null
+  rotation?: number | null
+  page?: number | null
+  scrollTop?: number | null
+  sourceId?: string
+  seq: number
+}
 
 export const MIN_AUTO_SAVE_DELAY_MS = 200
 export const MAX_AUTO_SAVE_DELAY_MS = 60_000
@@ -126,6 +148,17 @@ export interface WorkspaceUiState {
   previewTheme: PreviewTheme
   translationEnabled: boolean
   composerVisible: boolean
+  railOpen: boolean
+  activityTab: ActivityTabKey
+  bottomToolTab: BottomToolTabKey
+  railWidth: number
+  railSplitRatio: number
+  expandedDirs: Record<string, boolean>
+  selectedRecipe: string
+  drawerOpen: boolean
+  drawerTab: DrawerTabKey
+  editorViewStates: Record<string, EditorViewState>
+  pdfSyncState: SharedPdfSyncState | null
   pdfRev: number
   htmlRev: number
   logs: string[]
@@ -203,6 +236,34 @@ export const latexApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, file, content, build, autoSave }),
+    }),
+  uploadFiles: (
+    workspace: string,
+    targetDir: string | undefined,
+    files: Array<{ name: string; contentBase64: string; overwrite?: boolean }>,
+  ) =>
+    fetchJson<{
+      uploaded: Array<{ path: string; relativePath: string; bytes: number }>
+      snapshot: WorkspaceProjectSnapshot
+    }>(API_ROUTES.fileUpload, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, targetDir, files }),
+    }),
+  createProjectEntry: (
+    workspace: string,
+    targetDir: string | undefined,
+    name: string,
+    kind: 'file' | 'dir',
+    content = '',
+  ) =>
+    fetchJson<{
+      created: { path: string; relativePath: string; kind: 'file' | 'dir' }
+      snapshot: WorkspaceProjectSnapshot
+    }>(API_ROUTES.fileCreate, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, targetDir, name, kind, content }),
     }),
   revealInFileManager: (workspace: string, targetPath: string) =>
     fetchJson<{ ok: boolean; path: string }>(API_ROUTES.fileReveal, {
@@ -406,6 +467,12 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, file, label }),
     }),
+  historyLabel: (workspace: string, entryId: string, label: string) =>
+    fetchJson<{ entry: LatexHistoryEntry; stats?: LatexHistoryStorageStats }>(API_ROUTES.historyLabel, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, entryId, label }),
+    }),
   historyDiff: (workspace: string, baseId: string, targetId: string | 'current' = 'current') =>
     fetchJson<LatexHistoryDiff>(API_ROUTES.historyDiff, {
       method: 'POST',
@@ -503,16 +570,27 @@ class WorkspaceClientStore {
   private initialized = false
   private toastTimer: ReturnType<typeof setTimeout> | null = null
   private buildFlashTimer: ReturnType<typeof setTimeout> | null = null
+  private persistTimer: ReturnType<typeof setTimeout> | null = null
+  private idleDisconnectTimer: ReturnType<typeof setTimeout> | null = null
   private autoSaveTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private savingFiles = new Set<string>()
   private resyncInFlight = new Set<string>()
   private windowListenersAttached = false
   private wsConnectedOnce = false
+  private restoredOpenFiles: string[] = []
+  private restoredActiveFile: string | null = null
 
   constructor(workspace: string) {
     const saved = readPersistedLayout(workspace)
     const initialPanes: VisiblePanes = saved?.visiblePanes
       ?? (saved?.viewMode ? viewModeToPanes(saved.viewMode) : { latex: true, html: false, pdf: true })
+
+    this.restoredOpenFiles = Array.isArray(saved?.openFiles)
+      ? saved.openFiles.filter((f): f is string => typeof f === 'string' && f.length > 0)
+      : []
+    this.restoredActiveFile = typeof saved?.activeFile === 'string' && saved.activeFile.length > 0
+      ? saved.activeFile
+      : null
 
     this.state = {
       workspace,
@@ -527,6 +605,23 @@ class WorkspaceClientStore {
       previewTheme: saved?.previewTheme ?? (detectHostDarkTheme() ? 'dark' : 'normal'),
       translationEnabled: saved?.translationEnabled ?? false,
       composerVisible: false,
+      railOpen: typeof saved?.railOpen === 'boolean' ? saved.railOpen : true,
+      activityTab: isValidActivityTab(saved?.activityTab) ? saved.activityTab : 'files',
+      bottomToolTab: isValidBottomToolTab(saved?.bottomToolTab) ? saved.bottomToolTab : 'outline',
+      railWidth: typeof saved?.railWidth === 'number' && Number.isFinite(saved.railWidth)
+        ? Math.max(168, Math.min(460, saved.railWidth))
+        : 236,
+      railSplitRatio: typeof saved?.railSplitRatio === 'number' && Number.isFinite(saved.railSplitRatio)
+        ? Math.max(0.24, Math.min(0.82, saved.railSplitRatio))
+        : 0.54,
+      expandedDirs: saved?.expandedDirs && typeof saved.expandedDirs === 'object' ? { ...saved.expandedDirs } : {},
+      selectedRecipe: typeof saved?.selectedRecipe === 'string' ? saved.selectedRecipe : '',
+      drawerOpen: typeof saved?.drawerOpen === 'boolean' ? saved.drawerOpen : false,
+      drawerTab: isValidDrawerTab(saved?.drawerTab) ? saved.drawerTab : 'diagnostics',
+      editorViewStates: saved?.editorViewStates && typeof saved.editorViewStates === 'object'
+        ? { ...saved.editorViewStates }
+        : {},
+      pdfSyncState: null,
       pdfRev: 1,
       htmlRev: 1,
       logs: [],
@@ -547,6 +642,7 @@ class WorkspaceClientStore {
   getSnapshot = (): WorkspaceUiState => this.state
 
   subscribe = (listener: Listener): (() => void) => {
+    this.cancelIdleDisconnect()
     this.listeners.add(listener)
     this.attachWindowLifecycleListeners()
     if (!this.initialized) {
@@ -557,6 +653,7 @@ class WorkspaceClientStore {
     }
     return () => {
       this.listeners.delete(listener)
+      this.scheduleIdleDisconnectIfUnused()
     }
   }
 
@@ -583,11 +680,38 @@ class WorkspaceClientStore {
   }
 
   subscribeNavigate = (listener: (payload: NavigateHighlightPayload) => void): (() => void) => {
+    this.cancelIdleDisconnect()
     this.navigateListeners.add(listener)
     if (!this.ws) this.connectWs()
     return () => {
       this.navigateListeners.delete(listener)
+      this.scheduleIdleDisconnectIfUnused()
     }
+  }
+
+  private cancelIdleDisconnect(): void {
+    if (this.idleDisconnectTimer) {
+      clearTimeout(this.idleDisconnectTimer)
+      this.idleDisconnectTimer = null
+    }
+  }
+
+  private scheduleIdleDisconnectIfUnused(): void {
+    if (this.listeners.size > 0 || this.navigateListeners.size > 0) return
+    this.cancelIdleDisconnect()
+    this.idleDisconnectTimer = setTimeout(() => {
+      this.idleDisconnectTimer = null
+      if (this.listeners.size > 0 || this.navigateListeners.size > 0) return
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer)
+        this.reconnectTimer = null
+      }
+      if (this.ws) {
+        const socket = this.ws
+        this.ws = null
+        try { socket.close() } catch { /* ignore */ }
+      }
+    }, 15_000)
   }
 
   private emit(): void {
@@ -625,9 +749,25 @@ class WorkspaceClientStore {
         annotations: annRes.annotations,
         loading: false,
       }))
-      const initialFile = this.state.activeFile ?? snap.activeFile ?? snap.rootFile ?? snap.files[0]?.path ?? null
-      if (initialFile) {
-        await this.openFile(initialFile)
+      const knownPaths = new Set(snap.files.map(f => f.path))
+      const validRestoredTabs = this.restoredOpenFiles.filter(f => knownPaths.has(f))
+      const preferredActive = this.state.activeFile
+        ?? (this.restoredActiveFile && knownPaths.has(this.restoredActiveFile) ? this.restoredActiveFile : null)
+        ?? validRestoredTabs[0]
+        ?? snap.activeFile
+        ?? snap.rootFile
+        ?? snap.files[0]?.path
+        ?? null
+      if (validRestoredTabs.length > 0 && this.state.openFiles.length === 0) {
+        this.setState(s => ({
+          ...s,
+          openFiles: preferredActive && !validRestoredTabs.includes(preferredActive)
+            ? [...validRestoredTabs, preferredActive]
+            : validRestoredTabs,
+        }))
+      }
+      if (preferredActive) {
+        await this.openFile(preferredActive)
       }
     } catch (err) {
       this.setState(s => ({ ...s, loading: false }))
@@ -673,6 +813,7 @@ class WorkspaceClientStore {
     latexApi.setActiveFile(this.state.workspace, filePath)
       .then(snap => this.setState(s => ({ ...s, snapshot: snap })))
       .catch(() => {})
+    this.persistLayout()
 
     if (!existing || existing.loading) {
       try {
@@ -707,6 +848,7 @@ class WorkspaceClientStore {
       const nextActive = s.activeFile === filePath ? (openFiles[openFiles.length - 1] ?? null) : s.activeFile
       return { ...s, openFiles, activeFile: nextActive }
     })
+    this.persistLayout()
   }
 
   private clearAutoSaveTimer(filePath: string): void {
@@ -1184,6 +1326,93 @@ class WorkspaceClientStore {
     this.setState(s => ({ ...s, composerVisible }))
   }
 
+  setRailOpen(railOpen: boolean): void {
+    if (this.state.railOpen === railOpen) return
+    this.setState(s => ({ ...s, railOpen }))
+    this.persistLayout()
+  }
+
+  setActivityTab(activityTab: ActivityTabKey): void {
+    if (this.state.activityTab === activityTab) return
+    this.setState(s => ({ ...s, activityTab }))
+    this.persistLayout()
+  }
+
+  setBottomToolTab(bottomToolTab: BottomToolTabKey): void {
+    if (this.state.bottomToolTab === bottomToolTab) return
+    this.setState(s => ({ ...s, bottomToolTab }))
+    this.persistLayout()
+  }
+
+  setRailWidth(railWidth: number): void {
+    const clamped = Math.max(168, Math.min(460, Math.round(railWidth)))
+    if (this.state.railWidth === clamped) return
+    this.setState(s => ({ ...s, railWidth: clamped }))
+    this.schedulePersistLayout()
+  }
+
+  setRailSplitRatio(railSplitRatio: number): void {
+    const clamped = Math.max(0.24, Math.min(0.82, railSplitRatio))
+    if (Math.abs(this.state.railSplitRatio - clamped) < 0.002) return
+    this.setState(s => ({ ...s, railSplitRatio: clamped }))
+    this.schedulePersistLayout()
+  }
+
+  setExpandedDirs(updater: Record<string, boolean> | ((prev: Record<string, boolean>) => Record<string, boolean>)): void {
+    this.setState(s => ({
+      ...s,
+      expandedDirs: typeof updater === 'function' ? updater(s.expandedDirs) : updater,
+    }))
+    this.persistLayout()
+  }
+
+  setSelectedRecipe(selectedRecipe: string): void {
+    if (this.state.selectedRecipe === selectedRecipe) return
+    this.setState(s => ({ ...s, selectedRecipe }))
+    this.persistLayout()
+  }
+
+  setDrawerState(patch: { open?: boolean; tab?: DrawerTabKey }): void {
+    this.setState(s => ({
+      ...s,
+      drawerOpen: patch.open !== undefined ? patch.open : s.drawerOpen,
+      drawerTab: patch.tab !== undefined ? patch.tab : s.drawerTab,
+    }))
+    this.persistLayout()
+  }
+
+  setEditorViewState(filePath: string, viewState: EditorViewState): void {
+    const prev = this.state.editorViewStates[filePath]
+    if (
+      prev &&
+      prev.line === viewState.line &&
+      prev.col === viewState.col &&
+      prev.scrollTop === viewState.scrollTop &&
+      prev.scrollLeft === viewState.scrollLeft
+    ) {
+      return
+    }
+    const nextMap = { ...this.state.editorViewStates, [filePath]: viewState }
+    // Keep at most 40 file view states to keep localStorage tiny
+    const keys = Object.keys(nextMap)
+    if (keys.length > 40) {
+      delete nextMap[keys[0]!]
+    }
+    this.state = { ...this.state, editorViewStates: nextMap }
+    this.schedulePersistLayout()
+  }
+
+  publishPdfSyncState(next: Omit<SharedPdfSyncState, 'seq'>): void {
+    this.setState(s => ({
+      ...s,
+      pdfSyncState: { ...next, seq: ++this.seq },
+    }))
+  }
+
+  applySnapshot(snapshot: WorkspaceProjectSnapshot): void {
+    this.setState(s => ({ ...s, snapshot, logs: snapshot.recentLogs }))
+  }
+
   async refreshAnnotations(): Promise<void> {
     try {
       const res = await latexApi.listAnnotations(this.state.workspace)
@@ -1309,7 +1538,19 @@ class WorkspaceClientStore {
     this.setState(s => ({ ...s, inlineDiff: null }))
   }
 
+  private schedulePersistLayout(): void {
+    if (this.persistTimer) clearTimeout(this.persistTimer)
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null
+      this.persistLayout()
+    }, 220)
+  }
+
   private persistLayout(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+    }
     try {
       localStorage.setItem(layoutStorageKey(this.state.workspace), JSON.stringify({
         visiblePanes: this.state.visiblePanes,
@@ -1317,6 +1558,18 @@ class WorkspaceClientStore {
         splitRatio: this.state.splitRatio,
         previewTheme: this.state.previewTheme,
         translationEnabled: this.state.translationEnabled,
+        openFiles: this.state.openFiles,
+        activeFile: this.state.activeFile,
+        railOpen: this.state.railOpen,
+        activityTab: this.state.activityTab,
+        bottomToolTab: this.state.bottomToolTab,
+        railWidth: this.state.railWidth,
+        railSplitRatio: this.state.railSplitRatio,
+        expandedDirs: this.state.expandedDirs,
+        selectedRecipe: this.state.selectedRecipe,
+        drawerOpen: this.state.drawerOpen,
+        drawerTab: this.state.drawerTab,
+        editorViewStates: this.state.editorViewStates,
       }))
     } catch { /* ignore */ }
   }
@@ -1459,6 +1712,18 @@ function normalizePaneWeights(raw?: Partial<PaneWeights>): PaneWeights {
   }
 }
 
+function isValidActivityTab(v: unknown): v is ActivityTabKey {
+  return v === 'files' || v === 'search' || v === 'todos' || v === 'notes'
+}
+
+function isValidBottomToolTab(v: unknown): v is BottomToolTabKey {
+  return v === 'outline' || v === 'recipes' || v === 'snippets' || v === 'problems'
+}
+
+function isValidDrawerTab(v: unknown): v is DrawerTabKey {
+  return v === 'log' || v === 'diagnostics' || v === 'tools'
+}
+
 function readPersistedLayout(workspace: string): Partial<{
   viewMode: ViewMode
   visiblePanes: VisiblePanes
@@ -1466,6 +1731,18 @@ function readPersistedLayout(workspace: string): Partial<{
   splitRatio: number
   previewTheme: PreviewTheme
   translationEnabled: boolean
+  openFiles: string[]
+  activeFile: string | null
+  railOpen: boolean
+  activityTab: ActivityTabKey
+  bottomToolTab: BottomToolTabKey
+  railWidth: number
+  railSplitRatio: number
+  expandedDirs: Record<string, boolean>
+  selectedRecipe: string
+  drawerOpen: boolean
+  drawerTab: DrawerTabKey
+  editorViewStates: Record<string, EditorViewState>
 }> | null {
   try {
     const raw = localStorage.getItem(layoutStorageKey(workspace))

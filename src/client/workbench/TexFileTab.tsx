@@ -166,6 +166,7 @@ export function TexFileTab({
           content={buf.content}
           lang={lang}
           fontSize={state.config['dsh.editor.fontSize']}
+          fontFamily={state.config['dsh.editor.fontFamily']}
           wordWrap={state.config['dsh.editor.wordWrap']}
           syncKeybinding={
             (state.config['dsh.editor.synctex.keybinding'] ?? 'follow') === 'follow'

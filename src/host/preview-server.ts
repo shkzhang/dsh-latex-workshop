@@ -338,16 +338,25 @@ let currentScaleValue = params.get('scale') || (currentFitMode === 'page-width' 
 const parsedScrollMode = params.has('scrollMode') ? Number(params.get('scrollMode')) : NaN;
 const parsedSpreadMode = params.has('spreadMode') ? Number(params.get('spreadMode')) : NaN;
 const parsedRotation = params.has('rotation') ? Number(params.get('rotation')) : NaN;
+const parsedInitPage = params.has('page') ? Number(params.get('page')) : NaN;
+const parsedInitScrollTop = params.has('scrollTop') ? Number(params.get('scrollTop')) : NaN;
 let currentScrollMode = Number.isInteger(parsedScrollMode) && parsedScrollMode >= 0 && parsedScrollMode <= 3 ? parsedScrollMode : null;
 let currentSpreadMode = Number.isInteger(parsedSpreadMode) && parsedSpreadMode >= 0 && parsedSpreadMode <= 2 ? parsedSpreadMode : null;
 let currentRotation = Number.isInteger(parsedRotation) && parsedRotation % 90 === 0 ? ((parsedRotation % 360) + 360) % 360 : null;
+let pendingRestorePage = Number.isInteger(parsedInitPage) && parsedInitPage >= 1 ? parsedInitPage : null;
+let pendingRestoreScrollTop = Number.isFinite(parsedInitScrollTop) && parsedInitScrollTop > 0 ? Math.round(parsedInitScrollTop) : null;
 let settingScaleProgrammatically = false;
 let suppressSelectionBarUntil = 0;
+let scrollEmitTimer = null;
 const workspace = params.get('workspace') || '';
 const pdfFilePath = params.get('pdfPath') || '';
 const hideBuiltinToolbar = params.get('hideToolbar') === '1';
 
 function emitPdfViewState() {
+  const app = window.PDFViewerApplication;
+  const container = document.getElementById('viewerContainer');
+  const page = app && app.pdfViewer ? Number(app.page || app.pdfViewer.currentPageNumber || 1) : 1;
+  const scrollTop = container ? Math.max(0, Math.round(container.scrollTop)) : 0;
   window.parent.postMessage({
     type: 'dsh-lw-pdf-view-state-changed',
     fitMode: currentFitMode,
@@ -355,6 +364,8 @@ function emitPdfViewState() {
     scrollMode: currentScrollMode,
     spreadMode: currentSpreadMode,
     rotation: currentRotation,
+    page: Math.max(1, page),
+    scrollTop,
   }, '*');
 }
 
@@ -432,6 +443,23 @@ function scheduleInitialPaint(app) {
   const kick = (attempt) => {
     const ok = applyFitAndPaint(app, currentFitMode, true, targetScale);
     const container = document.getElementById('viewerContainer');
+    if (ok && (pendingRestorePage !== null || pendingRestoreScrollTop !== null)) {
+      settingScaleProgrammatically = true;
+      try {
+        const total = Number(app.pagesCount || app.pdfViewer?.pagesCount || 0);
+        if (pendingRestorePage !== null && total > 0) {
+          app.page = Math.max(1, Math.min(total, pendingRestorePage));
+        }
+        if (container && pendingRestoreScrollTop !== null) {
+          container.scrollTop = pendingRestoreScrollTop;
+        }
+      } catch { /* ignore */ }
+      if (attempt >= 2) {
+        pendingRestorePage = null;
+        pendingRestoreScrollTop = null;
+      }
+      setTimeout(() => { settingScaleProgrammatically = false; }, 160);
+    }
     if (container && ok) {
       container.dispatchEvent(new Event('scroll'));
     }
@@ -1123,7 +1151,21 @@ function bootViewerBridge() {
       });
       app.eventBus.on('pagechanging', () => {
         emitPdfPageInfo(app);
+        if (!settingScaleProgrammatically) {
+          emitPdfViewState();
+        }
       });
+      const vcForScroll = document.getElementById('viewerContainer');
+      if (vcForScroll) {
+        vcForScroll.addEventListener('scroll', () => {
+          if (settingScaleProgrammatically) return;
+          if (scrollEmitTimer) clearTimeout(scrollEmitTimer);
+          scrollEmitTimer = setTimeout(() => {
+            scrollEmitTimer = null;
+            if (!settingScaleProgrammatically) emitPdfViewState();
+          }, 260);
+        }, { passive: true });
+      }
       app.eventBus.on('scalechanging', ev => {
         emitPdfPageInfo(app);
         if (settingScaleProgrammatically) return;
@@ -1348,6 +1390,31 @@ window.addEventListener('message', ev => {
       const target = Math.max(1, Math.min(total, cur + delta));
       app.page = target;
       emitPdfPageInfo(app);
+    }
+  } else if (msg.type === 'dsh-lw-pdf-sync-state') {
+    const app = window.PDFViewerApplication;
+    const container = document.getElementById('viewerContainer');
+    if (app && app.pdfViewer) {
+      settingScaleProgrammatically = true;
+      try {
+        if (typeof msg.fitMode === 'string') currentFitMode = msg.fitMode;
+        if (typeof msg.scaleValue === 'string' && msg.scaleValue) {
+          currentScaleValue = msg.scaleValue;
+          if (app.pdfViewer.currentScaleValue !== msg.scaleValue) {
+            app.pdfViewer.currentScaleValue = msg.scaleValue;
+          }
+        }
+        if (typeof msg.page === 'number' && msg.page >= 1) {
+          const total = Number(app.pagesCount || app.pdfViewer.pagesCount || 1);
+          const clamped = Math.max(1, Math.min(total, Math.floor(msg.page)));
+          if (app.page !== clamped) app.page = clamped;
+        }
+        if (container && typeof msg.scrollTop === 'number' && Math.abs(container.scrollTop - msg.scrollTop) > 12) {
+          container.scrollTop = msg.scrollTop;
+        }
+        emitPdfPageInfo(app);
+      } catch { /* ignore */ }
+      setTimeout(() => { settingScaleProgrammatically = false; }, 180);
     }
   } else if (msg.type === 'dsh-lw-pdf-zoom') {
     const app = window.PDFViewerApplication;

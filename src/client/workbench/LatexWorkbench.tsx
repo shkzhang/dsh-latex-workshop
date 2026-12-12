@@ -23,8 +23,10 @@ import {
   Crosshair,
   Eye,
   FileCode2,
+  FilePlus,
   FileText,
   FolderOpen,
+  FolderPlus,
   History,
   ImagePlus,
   Languages,
@@ -50,6 +52,7 @@ import {
   Sun,
   Trash2,
   Unlock,
+  Upload,
   User,
   Wand2,
   X,
@@ -66,8 +69,16 @@ import type {
 import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/html-sync.js'
 import { protectLatexForTranslation, restoreLatexAfterTranslation } from '../../shared/latex-rich-text.js'
 import { API_ROUTES, isImagePreviewPath, isMediaVisiblePath, isPdfPath } from '../../shared/routes.js'
-import { getWorkspaceStore, latexApi, type PaneKey } from '../api.js'
+import {
+  getWorkspaceStore,
+  latexApi,
+  type ActivityTabKey,
+  type BottomToolTabKey,
+  type DrawerTabKey,
+  type PaneKey,
+} from '../api.js'
 import { attachHeaderDeadSpaceReclaim } from '../header-reclaim.js'
+import { attachTooltipDelegation } from '../tooltip-manager.js'
 import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
 import { HtmlPreviewPane, type HtmlAnnotateRequest } from '../preview/HtmlPreviewPane.js'
@@ -93,6 +104,7 @@ export interface AiWorkStatus {
 export interface LatexWorkbenchProps {
   workspace: string | undefined
   surface: 'sidebar' | 'tab'
+  visible?: boolean
   lang: PluginLang
   initialFile?: string
   aiStatus?: AiWorkStatus
@@ -103,9 +115,9 @@ export interface LatexWorkbenchProps {
   onOpenFullTab?: () => void
 }
 
-type ActivityTab = 'files' | 'search' | 'todos' | 'notes'
-type BottomToolTab = 'outline' | 'recipes' | 'snippets' | 'problems'
-type DrawerTab = 'log' | 'diagnostics' | 'tools'
+type ActivityTab = ActivityTabKey
+type BottomToolTab = BottomToolTabKey
+type DrawerTab = DrawerTabKey
 
 interface DirTreeNode {
   name: string
@@ -177,6 +189,7 @@ function formatElapsed(sec: number): string {
 export function LatexWorkbench({
   workspace,
   surface,
+  visible = true,
   lang,
   initialFile,
   aiStatus,
@@ -187,30 +200,9 @@ export function LatexWorkbench({
   onOpenFullTab,
 }: LatexWorkbenchProps) {
   const isZh = lang === 'zh'
-  const [railOpen, setRailOpen] = useState<boolean>(() => {
-    try {
-      const saved = window.localStorage.getItem('dsh-latex-workshop:rail-open')
-      if (saved === '1') return true
-      if (saved === '0') return false
-    } catch { /* ignore */ }
-    return surface === 'tab'
-  })
-  const [activityTab, setActivityTab] = useState<ActivityTab>('files')
-  const [bottomToolTab, setBottomToolTab] = useState<BottomToolTab>('outline')
-  const [railSplitRatio, setRailSplitRatio] = useState<number>(() => {
-    try {
-      const saved = Number(window.localStorage.getItem('dsh-latex-workshop:rail-split-ratio'))
-      if (Number.isFinite(saved) && saved >= 0.2 && saved <= 0.8) return saved
-    } catch { /* ignore */ }
-    return 0.5
-  })
   const [resizingRailSplit, setResizingRailSplit] = useState(false)
   const [todoItems, setTodoItems] = useState<TodoCommentItem[]>([])
   const [todoLoading, setTodoLoading] = useState(false)
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
-  const [drawerOpen, setDrawerOpen] = useState(false)
-  const [drawerTab, setDrawerTab] = useState<DrawerTab>('diagnostics')
-  const [selectedRecipe, setSelectedRecipe] = useState<string>('')
   const [buildMenuOpen, setBuildMenuOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [noteFilter, setNoteFilter] = useState<'open' | 'resolved' | 'all'>('open')
@@ -239,17 +231,15 @@ export function LatexWorkbench({
   const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null)
   const [focusedNoteSeq, setFocusedNoteSeq] = useState(0)
   const [resizingIdx, setResizingIdx] = useState<number | null>(null)
-  const [railWidth, setRailWidth] = useState<number>(() => {
-    try {
-      const saved = Number(window.localStorage.getItem('dsh-latex-workshop:rail-width'))
-      if (Number.isFinite(saved) && saved >= 170 && saved <= 480) return Math.round(saved)
-    } catch { /* ignore */ }
-    return 228
-  })
   const [resizingRail, setResizingRail] = useState(false)
   const [treeCtxMenu, setTreeCtxMenu] = useState<{ x: number; y: number; node: DirTreeNode } | null>(null)
+  const [dropTargetDir, setDropTargetDir] = useState<string | null>(null)
+  const [createDraft, setCreateDraft] = useState<{ kind: 'file' | 'dir'; dir: string; name: string } | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const railRef = useRef<HTMLElement | null>(null)
+  const treeDropRef = useRef<HTMLDivElement | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const uploadTargetDirRef = useRef<string>('')
   const panesRef = useRef<HTMLDivElement | null>(null)
   const buildMenuRef = useRef<HTMLDivElement | null>(null)
   const noteCardRefs = useRef<Map<string, HTMLDivElement>>(new Map())
@@ -261,11 +251,212 @@ export function LatexWorkbench({
     store ? store.getSnapshot : getNullState,
   )
 
+  const railOpen = state?.railOpen ?? (surface === 'tab')
+  const activityTab: ActivityTab = state?.activityTab ?? 'files'
+  const bottomToolTab: BottomToolTab = state?.bottomToolTab ?? 'outline'
+  const railWidth = state?.railWidth ?? 236
+  const railSplitRatio = state?.railSplitRatio ?? 0.54
+  const expandedDirs = state?.expandedDirs ?? {}
+  const selectedRecipe = state?.selectedRecipe ?? ''
+  const drawerOpen = state?.drawerOpen ?? false
+  const drawerTab: DrawerTab = state?.drawerTab ?? 'diagnostics'
+
+  const setActivityTab = useCallback((tab: ActivityTab) => { store?.setActivityTab(tab) }, [store])
+  const setBottomToolTab = useCallback((tab: BottomToolTab) => { store?.setBottomToolTab(tab) }, [store])
+  const setRailWidth = useCallback((w: number) => { store?.setRailWidth(w) }, [store])
+  const setRailSplitRatio = useCallback((r: number) => { store?.setRailSplitRatio(r) }, [store])
+  const setExpandedDirs = useCallback(
+    (updater: Record<string, boolean> | ((prev: Record<string, boolean>) => Record<string, boolean>)) => {
+      store?.setExpandedDirs(updater)
+    },
+    [store],
+  )
+  const setSelectedRecipe = useCallback((recipe: string) => { store?.setSelectedRecipe(recipe) }, [store])
+  const setDrawerOpen = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    if (!store) return
+    const val = typeof next === 'function' ? next(store.getSnapshot().drawerOpen) : next
+    store.setDrawerState({ open: val })
+  }, [store])
+  const setDrawerTab = useCallback((tab: DrawerTab) => { store?.setDrawerState({ tab }) }, [store])
+
   const hasWorkbenchRoot = Boolean(workspace && state)
   useEffect(() => {
     if (surface !== 'tab' || !hasWorkbenchRoot || !rootRef.current) return
     return attachHeaderDeadSpaceReclaim(rootRef.current)
   }, [surface, hasWorkbenchRoot])
+
+  useEffect(() => {
+    if (!hasWorkbenchRoot || !rootRef.current) return
+    return attachTooltipDelegation(rootRef.current)
+  }, [hasWorkbenchRoot])
+
+  // Upload FileList (from <input type="file"> or drag-and-drop) into target directory inside paperDir
+  const uploadFileListToDir = useCallback(async (fileList: FileList | File[], targetRelDir: string) => {
+    if (!workspace || !store) return
+    const filesArr = Array.from(fileList)
+    if (filesArr.length === 0) return
+    try {
+      const encoded = await Promise.all(filesArr.map(async f => {
+        const buf = await f.arrayBuffer()
+        const bytes = new Uint8Array(buf)
+        let bin = ''
+        const chunk = 0x8000
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+        }
+        return {
+          name: f.name,
+          contentBase64: btoa(bin),
+          overwrite: false,
+        }
+      }))
+      const res = await latexApi.uploadFiles(workspace, targetRelDir || undefined, encoded)
+      if (res.snapshot) {
+        store.applySnapshot(res.snapshot)
+      }
+      if (targetRelDir) {
+        store.setExpandedDirs(prev => ({ ...prev, [targetRelDir]: true }))
+      }
+      const destLabel = targetRelDir || (isZh ? '论文根目录' : 'paper root')
+      store.showToast(
+        isZh
+          ? `已添加 ${res.uploaded.length} 个文件到 ${destLabel}`
+          : `Added ${res.uploaded.length} file(s) to ${destLabel}`,
+        2400,
+      )
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3500)
+    }
+  }, [workspace, store, isZh])
+
+  const openFilePickerForDir = useCallback((targetRelDir = '') => {
+    uploadTargetDirRef.current = targetRelDir
+    const input = fileInputRef.current
+    if (!input) return
+    input.value = ''
+    input.click()
+  }, [])
+
+  const submitCreateDraft = useCallback(async () => {
+    if (!workspace || !store || !createDraft || !createDraft.name.trim()) {
+      setCreateDraft(null)
+      return
+    }
+    try {
+      const res = await latexApi.createProjectEntry(
+        workspace,
+        createDraft.dir || undefined,
+        createDraft.name.trim(),
+        createDraft.kind,
+        '',
+      )
+      if (res.snapshot) store.applySnapshot(res.snapshot)
+      if (createDraft.dir) {
+        store.setExpandedDirs(prev => ({ ...prev, [createDraft.dir]: true }))
+      }
+      if (res.created.kind === 'dir') {
+        store.setExpandedDirs(prev => ({ ...prev, [res.created.relativePath]: true }))
+        store.showToast(isZh ? `已创建文件夹 ${res.created.relativePath}` : `Created folder ${res.created.relativePath}`, 2000)
+      } else {
+        void store.openFile(res.created.path)
+        store.showToast(isZh ? `已新建文件 ${res.created.relativePath}` : `Created file ${res.created.relativePath}`, 2000)
+      }
+      setCreateDraft(null)
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3200)
+    }
+  }, [workspace, store, createDraft, isZh])
+
+  // Capture-phase drag-and-drop interception for the Paper File Tree:
+  // Bypasses DSH's document bubble-phase DropOverlay cleanly whenever files are dragged over our directory tree!
+  useEffect(() => {
+    if (!hasWorkbenchRoot || !railOpen || activityTab !== 'files') {
+      setDropTargetDir(null)
+      return
+    }
+    let suppressedDshOverlay = false
+
+    const isFileDrag = (ev: DragEvent): boolean =>
+      Boolean(ev.dataTransfer && Array.from(ev.dataTransfer.types).includes('Files'))
+
+    const resolveDropDirAtPoint = (ev: DragEvent): string | null => {
+      const zone = treeDropRef.current
+      if (!zone) return null
+      const rect = zone.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return null
+      const inside = ev.clientX >= rect.left && ev.clientX <= rect.right && ev.clientY >= rect.top && ev.clientY <= rect.bottom
+      if (!inside) return null
+      const hitEl = document.elementFromPoint(ev.clientX, ev.clientY)
+      const dirEl = hitEl instanceof Element ? hitEl.closest<HTMLElement>('[data-lw-drop-dir]') : null
+      if (dirEl && zone.contains(dirEl)) {
+        return dirEl.dataset.lwDropDir ?? ''
+      }
+      return ''
+    }
+
+    const onCaptureDragEnterOrOver = (ev: DragEvent): void => {
+      if (!isFileDrag(ev)) return
+      const targetDir = resolveDropDirAtPoint(ev)
+      if (targetDir === null) {
+        if (suppressedDshOverlay) {
+          suppressedDshOverlay = false
+          setDropTargetDir(null)
+        }
+        return
+      }
+      ev.preventDefault()
+      ev.stopImmediatePropagation()
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy'
+      if (!suppressedDshOverlay) {
+        suppressedDshOverlay = true
+        // Dismiss DSH's fullscreen chat DropOverlay if the drag crossed the chat area first
+        window.dispatchEvent(new Event('dragend'))
+      }
+      setDropTargetDir(prev => (prev === targetDir ? prev : targetDir))
+    }
+
+    const onCaptureDrop = (ev: DragEvent): void => {
+      if (!isFileDrag(ev)) return
+      const targetDir = resolveDropDirAtPoint(ev)
+      if (targetDir === null) {
+        setDropTargetDir(null)
+        suppressedDshOverlay = false
+        return
+      }
+      ev.preventDefault()
+      ev.stopImmediatePropagation()
+      suppressedDshOverlay = false
+      setDropTargetDir(null)
+      window.dispatchEvent(new Event('dragend'))
+      const files = ev.dataTransfer?.files
+      if (files && files.length > 0) {
+        void uploadFileListToDir(files, targetDir)
+      }
+    }
+
+    const onDragLeaveOrEnd = (ev: Event): void => {
+      if (ev instanceof DragEvent) {
+        const leftViewport = ev.clientX <= 0 || ev.clientY <= 0
+          || ev.clientX >= window.innerWidth || ev.clientY >= window.innerHeight
+        if (!leftViewport && resolveDropDirAtPoint(ev) !== null) return
+      }
+      suppressedDshOverlay = false
+      setDropTargetDir(null)
+    }
+
+    window.addEventListener('dragenter', onCaptureDragEnterOrOver, true)
+    window.addEventListener('dragover', onCaptureDragEnterOrOver, true)
+    window.addEventListener('drop', onCaptureDrop, true)
+    window.addEventListener('dragleave', onDragLeaveOrEnd, true)
+    window.addEventListener('dragend', onDragLeaveOrEnd, false)
+    return () => {
+      window.removeEventListener('dragenter', onCaptureDragEnterOrOver, true)
+      window.removeEventListener('dragover', onCaptureDragEnterOrOver, true)
+      window.removeEventListener('drop', onCaptureDrop, true)
+      window.removeEventListener('dragleave', onDragLeaveOrEnd, true)
+      window.removeEventListener('dragend', onDragLeaveOrEnd, false)
+    }
+  }, [hasWorkbenchRoot, railOpen, activityTab, uploadFileListToDir])
 
   useEffect(() => {
     if (store && initialFile) {
@@ -397,9 +588,8 @@ export function LatexWorkbench({
   }, [workspace, state?.snapshot?.files.length, refreshTodos])
 
   const setRailOpenPersisted = useCallback((next: boolean) => {
-    setRailOpen(next)
-    try { window.localStorage.setItem('dsh-latex-workshop:rail-open', next ? '1' : '0') } catch { /* ignore */ }
-  }, [])
+    store?.setRailOpen(next)
+  }, [store])
 
   const selectActivityTab = useCallback((tab: ActivityTab) => {
     if (railOpen && activityTab === tab) {
@@ -459,7 +649,7 @@ export function LatexWorkbench({
     }
     const onUp = (): void => {
       setResizingRail(false)
-      try { window.localStorage.setItem('dsh-latex-workshop:rail-width', String(latestW)) } catch { /* ignore */ }
+      setRailWidth(latestW)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -489,7 +679,7 @@ export function LatexWorkbench({
       setResizingRailSplit(false)
       document.body.style.cursor = prevCursor
       document.body.style.userSelect = prevSelect
-      try { window.localStorage.setItem('dsh-latex-workshop:rail-split-ratio', latestRatio.toFixed(3)) } catch { /* ignore */ }
+      setRailSplitRatio(latestRatio)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
@@ -800,50 +990,6 @@ export function LatexWorkbench({
   const renderLatexPane = () => {
     return (
       <div className="dsh-lw-latex-pane">
-        {/* Overleaf-style Connected File Tab Strip (top-rounded tabs flowing into the formatting bar below) */}
-        <div className="dsh-lw-editor-tabstrip" role="tablist">
-          <div className="dsh-lw-editor-tabs-scroll">
-            {state.openFiles.map(fp => {
-              const buf = state.buffers[fp]
-              const name = fp.split('/').pop() ?? fp
-              const isRoot = snap?.rootFile === fp
-              const isActive = fp === activeFile
-              return (
-                <div
-                  key={fp}
-                  role="tab"
-                  aria-selected={isActive}
-                  className={`dsh-lw-filetab ${isActive ? 'active' : ''}`}
-                  onClick={() => { void store.openFile(fp) }}
-                  title={fp}
-                >
-                  <DshFileTypeIcon path={fp} size={13} />
-                  <span className="dsh-lw-filetab-name">{name}{buf?.dirty ? ' •' : ''}</span>
-                  {isRoot ? <span className="dsh-lw-root-dot" title="Root .tex" /> : null}
-                  {state.openFiles.length > 1 ? (
-                    <button
-                      type="button"
-                      className="dsh-lw-filetab-close"
-                      onClick={ev => { ev.stopPropagation(); store.closeFile(fp) }}
-                    >×</button>
-                  ) : null}
-                </div>
-              )
-            })}
-          </div>
-          {activeFile && activeBuf?.dirty ? (
-            <button
-              type="button"
-              className="dsh-lw-btn icon-only"
-              style={{ width: 24, height: 24, flexShrink: 0, marginRight: 6 }}
-              onClick={() => { void store.saveFile(activeFile, true) }}
-              title={isZh ? '保存当前文件 (Cmd+S)' : 'Save (Cmd+S)'}
-            >
-              <Save size={12} />
-            </button>
-          ) : null}
-        </div>
-
         {state.inlineDiff && activeFile && state.inlineDiff.file === activeFile ? (
           <InlineSourceDiffView
             entry={state.inlineDiff.entry}
@@ -879,6 +1025,7 @@ export function LatexWorkbench({
                 content={activeBuf.content}
                 lang={lang}
                 fontSize={state.config['dsh.editor.fontSize']}
+                fontFamily={state.config['dsh.editor.fontFamily']}
                 wordWrap={state.config['dsh.editor.wordWrap']}
                 showToolbar={true}
                 syncKeybinding={editorSyncKeybinding}
@@ -887,6 +1034,8 @@ export function LatexWorkbench({
                 diagnostics={activeDiags}
                 completions={state.completions}
                 jumpTo={state.jumpTarget?.file === activeFile ? state.jumpTarget : null}
+                initialViewState={state.editorViewStates[activeFile] ?? null}
+                onViewStateChange={vs => store.setEditorViewState(activeFile, vs)}
                 insertSnippet={insertSnippet}
                 attentionHighlight={state.attentionHighlight?.file === activeFile ? state.attentionHighlight : null}
                 annotations={activeFileAnnotations}
@@ -931,33 +1080,67 @@ export function LatexWorkbench({
       data-dsh-latex-full={surface === 'tab' ? 'true' : undefined}
       data-dsh-latex-composer={surface === 'tab' ? (state.composerVisible ? 'visible' : 'hidden') : undefined}
     >
-      {/* Streamlined Overleaf-Style Global Header Bar */}
-      <div className="dsh-lw-topbar">
-        {/* Project / Root Indicator */}
-        <div className="dsh-lw-topbar-project">
-          {rootProjects.length > 1 ? (
-            <select
-              className="dsh-lw-select compact-root"
-              value={snap?.rootFile ?? ''}
-              onChange={ev => {
-                const val = ev.target.value
-                void store.setRootFile(val || null, Boolean(val))
-              }}
-              title={isZh ? '切换论文主文件' : 'Switch Root .tex'}
-            >
-              {rootProjects.map(proj => (
-                <option key={proj.path} value={proj.path}>{proj.relativePath}</option>
-              ))}
-            </select>
-          ) : (
-            <span className="dsh-lw-project-pill" title={snap?.rootFile || snap?.paperDir || workspace}>
-              <FileText size={13} />
-              <span>{snap?.paperDirRelative && snap.paperDirRelative !== '.' ? snap.paperDirRelative : (snap?.rootFile?.split('/').pop() ?? 'LaTeX')}</span>
-            </span>
-          )}
-        </div>
+      {/* Hidden multi-file picker for uploading/importing files into paperDir */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: 'none' }}
+        onChange={ev => {
+          const fl = ev.target.files
+          if (fl && fl.length > 0) {
+            void uploadFileListToDir(fl, uploadTargetDirRef.current)
+          }
+          ev.target.value = ''
+        }}
+      />
 
-        <div className="dsh-lw-spacer" />
+      {/* Ultra-Compact Single-Row Topbar: Connected File Tabs on Left + Compile/Views on Right */}
+      <div className="dsh-lw-topbar">
+        <div className="dsh-lw-topbar-tabs" role="tablist" aria-label={isZh ? '已打开文件标签' : 'Open file tabs'}>
+          {state.openFiles.map(fp => {
+            const buf = state.buffers[fp]
+            const name = fp.split('/').pop() ?? fp
+            const isRoot = snap?.rootFile === fp
+            const isActive = fp === activeFile
+            return (
+              <div
+                key={fp}
+                role="tab"
+                aria-selected={isActive}
+                className={`dsh-lw-filetab ${isActive ? 'active' : ''}`}
+                onClick={() => {
+                  if (!state.visiblePanes.latex) store.togglePane('latex')
+                  void store.openFile(fp)
+                }}
+                title={`${fp}${buf?.dirty ? (isZh ? '（未保存）' : ' (unsaved)') : ''}`}
+              >
+                <DshFileTypeIcon path={fp} size={13} />
+                <span className="dsh-lw-filetab-name">{name}{buf?.dirty ? ' •' : ''}</span>
+                {isRoot ? <span className="dsh-lw-root-dot" title={isZh ? '当前主文件 (Root .tex)' : 'Root .tex'} /> : null}
+                {state.openFiles.length > 1 ? (
+                  <button
+                    type="button"
+                    className="dsh-lw-filetab-close"
+                    title={isZh ? `关闭 ${name}` : `Close ${name}`}
+                    onClick={ev => { ev.stopPropagation(); store.closeFile(fp) }}
+                  >×</button>
+                ) : null}
+              </div>
+            )
+          })}
+          {activeFile && activeBuf?.dirty ? (
+            <button
+              type="button"
+              className="dsh-lw-btn icon-only"
+              style={{ width: 24, height: 24, flexShrink: 0, alignSelf: 'center', marginLeft: 2 }}
+              onClick={() => { void store.saveFile(activeFile, true) }}
+              title={isZh ? '保存当前文件 (⌘S)' : 'Save current file (⌘S)'}
+            >
+              <Save size={12} />
+            </button>
+          ) : null}
+        </div>
 
         {/* Animated Split Compile Button (morphs into spinner -> green ✓ 64ms -> idle) */}
         <div className="dsh-lw-compile-split" ref={buildMenuRef}>
@@ -1228,22 +1411,95 @@ export function LatexWorkbench({
                         <span className="dsh-lw-rail-path-sub">{snap.paperDirRelative}</span>
                       ) : null}
                     </span>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                      <span className="dsh-lw-rail-count">{snap?.files.length ?? 0}</span>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn icon-only"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => openFilePickerForDir('')}
+                        title={isZh ? '导入 / 上传文件到论文目录（也支持直接拖拽文件到此）' : 'Import / Upload files (or drag & drop here)'}
+                      >
+                        <Upload size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn icon-only"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => setCreateDraft({ kind: 'file', dir: '', name: '' })}
+                        title={isZh ? '新建文件（如 sections/06_appendix.tex）' : 'New File'}
+                      >
+                        <FilePlus size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn icon-only"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => setCreateDraft({ kind: 'dir', dir: '', name: '' })}
+                        title={isZh ? '新建子文件夹' : 'New Folder'}
+                      >
+                        <FolderPlus size={11} />
+                      </button>
                       {allDirPaths.length > 0 ? (
                         <button
                           type="button"
                           className="dsh-lw-btn icon-only"
                           style={{ width: 20, height: 20 }}
                           onClick={toggleAllDirs}
-                          title={anyDirExpanded ? (isZh ? '全部折叠' : 'Collapse All') : (isZh ? '全部展开' : 'Expand All')}
+                          title={anyDirExpanded ? (isZh ? '折叠全部文件夹' : 'Collapse All Folders') : (isZh ? '展开全部文件夹' : 'Expand All Folders')}
                         >
                           {anyDirExpanded ? <ChevronsDownUp size={12} /> : <ChevronsUpDown size={12} />}
                         </button>
                       ) : null}
+                      <span className="dsh-lw-rail-count" title={isZh ? `共 ${snap?.files.length ?? 0} 个可见文件` : `${snap?.files.length ?? 0} visible files`}>
+                        {snap?.files.length ?? 0}
+                      </span>
                     </div>
                   </div>
-                  <div className="dsh-lw-rail-body">
+                  <div
+                    ref={treeDropRef}
+                    className={`dsh-lw-rail-body dsh-lw-tree-dropzone ${dropTargetDir === '' ? 'drag-over-root' : ''}`}
+                    data-lw-drop-dir=""
+                  >
+                    {createDraft ? (
+                      <div className="dsh-lw-tree-create-row">
+                        {createDraft.kind === 'dir' ? <FolderPlus size={12} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} /> : <FilePlus size={12} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} />}
+                        <input
+                          autoFocus
+                          placeholder={
+                            createDraft.kind === 'dir'
+                              ? (isZh ? `新建文件夹${createDraft.dir ? ` (${createDraft.dir}/)` : ''}…` : 'Folder name…')
+                              : (isZh ? `新建文件${createDraft.dir ? ` (${createDraft.dir}/)` : ''}…` : 'File name (e.g. sec.tex)…')
+                          }
+                          value={createDraft.name}
+                          onChange={ev => setCreateDraft(prev => (prev ? { ...prev, name: ev.target.value } : null))}
+                          onKeyDown={ev => {
+                            if (ev.key === 'Enter') void submitCreateDraft()
+                            if (ev.key === 'Escape') setCreateDraft(null)
+                          }}
+                          onBlur={() => {
+                            if (!createDraft.name.trim()) setCreateDraft(null)
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="dsh-lw-btn icon-only"
+                          style={{ width: 20, height: 20 }}
+                          onMouseDown={ev => { ev.preventDefault(); void submitCreateDraft() }}
+                          title={isZh ? '确认创建 (Enter)' : 'Create (Enter)'}
+                        >
+                          <Check size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="dsh-lw-btn icon-only"
+                          style={{ width: 20, height: 20 }}
+                          onMouseDown={ev => { ev.preventDefault(); setCreateDraft(null) }}
+                          title={isZh ? '取消 (Esc)' : 'Cancel (Esc)'}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    ) : null}
                     {fileTree.length === 0 ? (
                       <div className="dsh-lw-sidepanel-empty">{tText(lang, 'noRootFile')}</div>
                     ) : (
@@ -1251,6 +1507,7 @@ export function LatexWorkbench({
                         nodes={fileTree}
                         activeFile={activeFile}
                         expandedDirs={expandedDirs}
+                        dropTargetDir={dropTargetDir}
                         onToggleDir={toggleDir}
                         onOpenFile={fp => {
                           if (isMediaVisiblePath(fp)) {
@@ -1266,6 +1523,13 @@ export function LatexWorkbench({
                         }}
                       />
                     )}
+                    {dropTargetDir !== null ? (
+                      <div className="dsh-lw-drop-banner">
+                        {isZh
+                          ? `释放文件以添加到 ${dropTargetDir ? `${dropTargetDir}/` : '论文根目录'}`
+                          : `Drop files to add into ${dropTargetDir ? `${dropTargetDir}/` : 'paper root'}`}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 
@@ -1273,10 +1537,7 @@ export function LatexWorkbench({
                 <div
                   className={`dsh-lw-rail-vsplitter ${resizingRailSplit ? 'dragging' : ''}`}
                   onMouseDown={startRailSplitResize}
-                  onDoubleClick={() => {
-                    setRailSplitRatio(0.5)
-                    try { window.localStorage.setItem('dsh-latex-workshop:rail-split-ratio', '0.5') } catch { /* ignore */ }
-                  }}
+                  onDoubleClick={() => setRailSplitRatio(0.5)}
                   title={isZh ? '拖拽调整目录树与下方功能区比例（双击恢复 1:1）' : 'Drag to resize file tree / outline split (double-click to reset)'}
                 >
                   <span className="dsh-lw-rail-vsplitter-grip" />
@@ -1291,6 +1552,12 @@ export function LatexWorkbench({
                         type="button"
                         className={bottomToolTab === tab ? 'active' : ''}
                         onClick={() => setBottomToolTab(tab)}
+                        title={
+                          tab === 'outline' ? (isZh ? '查看带层级编号的论文大纲目录' : 'Document outline')
+                            : tab === 'recipes' ? (isZh ? '执行编译指令与清理/字数工具' : 'Build commands & tools')
+                            : tab === 'snippets' ? (isZh ? '插入数学符号、公式与 TikZ 模板' : 'Math symbols & TikZ snippets')
+                            : (isZh ? `查看编译与语法诊断问题 (${errorCount + warnCount})` : `Problems (${errorCount + warnCount})`)
+                        }
                       >
                         <span>
                           {tab === 'outline' ? tText(lang, 'railOutline')
@@ -1550,14 +1817,35 @@ export function LatexWorkbench({
                 </div>
               </div>
             ) : null}
+            {/* Compact Bottom-Left Root / Main File Selector Footer */}
+            <div className="dsh-lw-rail-root-footer" title={snap?.rootFile || snap?.paperDir || workspace}>
+              <span className="dsh-lw-rail-root-label">{isZh ? '主文件' : 'Main'}</span>
+              {rootProjects.length > 1 ? (
+                <select
+                  className="dsh-lw-rail-root-select"
+                  value={snap?.rootFile ?? ''}
+                  onChange={ev => {
+                    const val = ev.target.value
+                    void store.setRootFile(val || null, Boolean(val))
+                  }}
+                  title={isZh ? '切换当前编译与预览的论文主文件 (.tex)' : 'Switch root .tex file'}
+                >
+                  {rootProjects.map(proj => (
+                    <option key={proj.path} value={proj.path}>{proj.relativePath}</option>
+                  ))}
+                </select>
+              ) : (
+                <span className="dsh-lw-rail-root-static">
+                  <FileText size={12} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} />
+                  <span>{snap?.paperDirRelative && snap.paperDirRelative !== '.' ? `${snap.paperDirRelative}/${snap?.rootFile?.split('/').pop() ?? ''}` : (snap?.rootFile?.split('/').pop() ?? 'LaTeX')}</span>
+                </span>
+              )}
+            </div>
           </aside>
           <div
             className={`dsh-lw-resizer ${resizingRail ? 'dragging' : ''}`}
             onMouseDown={startRailResize}
-            onDoubleClick={() => {
-              setRailWidth(236)
-              try { window.localStorage.setItem('dsh-latex-workshop:rail-width', '236') } catch { /* ignore */ }
-            }}
+            onDoubleClick={() => setRailWidth(236)}
             title={isZh ? '拖拽调整侧边栏宽度（双击恢复默认）' : 'Drag to resize sidebar (double-click to reset)'}
           />
           </>
@@ -1581,48 +1869,59 @@ export function LatexWorkbench({
                   >
                     {paneKey === 'latex' ? renderLatexPane() : null}
                     {paneKey === 'html' ? (
-                      <HtmlPreviewPane
-                        workspace={workspace}
-                        htmlPath={snap?.build.htmlPath}
-                        htmlExists={Boolean(snap?.build.htmlExists)}
-                        htmlRev={state.htmlRev}
-                        theme={state.previewTheme}
-                        translationEnabled={state.translationEnabled}
-                        synctexKeybinding={pdfHtmlSyncKeybinding}
-                        outline={snap?.outline ?? []}
-                        scrollHeading={scrollHeading}
-                        syncToHtml={htmlSyncTarget}
-                        lang={lang}
-                        onBuildHtml={() => { void triggerBuild('html') }}
-                        onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
-                        onHtmlSync={anchor => { void handleHtmlSync(anchor) }}
-                        onQuote={handleQuote}
-                        onQuoteSideChat={handleQuoteSideChat}
-                        onAnnotate={openNoteFromHtml}
-                      />
+                      visible ? (
+                        <HtmlPreviewPane
+                          workspace={workspace}
+                          htmlPath={snap?.build.htmlPath}
+                          htmlExists={Boolean(snap?.build.htmlExists)}
+                          htmlRev={state.htmlRev}
+                          theme={state.previewTheme}
+                          translationEnabled={state.translationEnabled}
+                          synctexKeybinding={pdfHtmlSyncKeybinding}
+                          outline={snap?.outline ?? []}
+                          scrollHeading={scrollHeading}
+                          syncToHtml={htmlSyncTarget}
+                          lang={lang}
+                          onBuildHtml={() => { void triggerBuild('html') }}
+                          onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
+                          onHtmlSync={anchor => { void handleHtmlSync(anchor) }}
+                          onQuote={handleQuote}
+                          onQuoteSideChat={handleQuoteSideChat}
+                          onAnnotate={openNoteFromHtml}
+                        />
+                      ) : (
+                        <div className="dsh-lw-empty">{isZh ? 'HTML 预览已休眠以节省内存' : 'HTML preview suspended while hidden'}</div>
+                      )
                     ) : null}
                     {paneKey === 'pdf' ? (
-                      <PdfPreviewPane
-                        workspace={workspace}
-                        pdfPath={snap?.build.pdfPath}
-                        pdfExists={Boolean(snap?.build.pdfExists)}
-                        pdfRev={state.pdfRev}
-                        theme={state.previewTheme}
-                        translationEnabled={state.translationEnabled}
-                        synctexKeybinding={pdfHtmlSyncKeybinding}
-                        syncForward={state.syncForward}
-                        lang={lang}
-                        onBuildPdf={() => { void triggerBuild('pdf') }}
-                        onReverseSync={handleReverseSync}
-                        onQuote={handleQuote}
-                        onQuoteSideChat={handleQuoteSideChat}
-                        onAnnotate={openNoteFromPdf}
-                        onRevealPdf={targetPdf => {
-                          void latexApi.revealInFileManager(workspace, targetPdf).catch(err => {
-                            store.showToast(err instanceof Error ? err.message : String(err), 2400)
-                          })
-                        }}
-                      />
+                      visible ? (
+                        <PdfPreviewPane
+                          workspace={workspace}
+                          pdfPath={snap?.build.pdfPath}
+                          pdfExists={Boolean(snap?.build.pdfExists)}
+                          pdfRev={state.pdfRev}
+                          theme={state.previewTheme}
+                          translationEnabled={state.translationEnabled}
+                          synctexKeybinding={pdfHtmlSyncKeybinding}
+                          syncForward={state.syncForward}
+                          sharedPdfState={state.pdfSyncState}
+                          instanceId={surface}
+                          onPublishPdfState={next => store.publishPdfSyncState(next)}
+                          lang={lang}
+                          onBuildPdf={() => { void triggerBuild('pdf') }}
+                          onReverseSync={handleReverseSync}
+                          onQuote={handleQuote}
+                          onQuoteSideChat={handleQuoteSideChat}
+                          onAnnotate={openNoteFromPdf}
+                          onRevealPdf={targetPdf => {
+                            void latexApi.revealInFileManager(workspace, targetPdf).catch(err => {
+                              store.showToast(err instanceof Error ? err.message : String(err), 2400)
+                            })
+                          }}
+                        />
+                      ) : (
+                        <div className="dsh-lw-empty">{isZh ? 'PDF 预览已休眠以节省内存' : 'PDF preview suspended while hidden'}</div>
+                      )
                     ) : null}
                   </div>
                   {nextKey ? (
@@ -1647,6 +1946,7 @@ export function LatexWorkbench({
                 className={`dsh-lw-btn ${drawerOpen && drawerTab === 'diagnostics' ? 'active' : ''}`}
                 style={{ height: 20, padding: '0 6px', fontSize: 11.5 }}
                 onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('diagnostics') }}
+                title={isZh ? '展开或查看编译错误与警告列表' : 'Show compiler errors & warnings'}
               >
                 <AlertCircle size={11} />
                 <span>{tText(lang, 'drawerDiagnostics')}</span>
@@ -1658,6 +1958,7 @@ export function LatexWorkbench({
                 className={`dsh-lw-btn ${drawerOpen && drawerTab === 'log' ? 'active' : ''}`}
                 style={{ height: 20, padding: '0 6px', fontSize: 11.5 }}
                 onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('log') }}
+                title={isZh ? '展开或查看完整编译输出日志' : 'Show full build logs'}
               >
                 {tText(lang, 'drawerLog')}
               </button>
@@ -1666,6 +1967,7 @@ export function LatexWorkbench({
                 className={`dsh-lw-btn ${drawerOpen && drawerTab === 'tools' ? 'active' : ''}`}
                 style={{ height: 20, padding: '0 6px', fontSize: 11.5 }}
                 onClick={ev => { ev.stopPropagation(); setDrawerOpen(true); setDrawerTab('tools') }}
+                title={isZh ? '字数统计 (TeXcount) 与引用检查 (CheckCites)' : 'Word count & citation checker'}
               >
                 {tText(lang, 'drawerTools')}
               </button>
@@ -2042,6 +2344,33 @@ export function LatexWorkbench({
               icon: <FolderOpen size={13} />,
               onSelect: () => toggleDir(node.path),
             },
+            {
+              type: 'item',
+              id: 'upload-to-dir',
+              label: isZh ? '导入 / 上传文件到此目录…' : 'Import / Upload Files Here…',
+              icon: <Upload size={13} />,
+              onSelect: () => openFilePickerForDir(node.path),
+            },
+            {
+              type: 'item',
+              id: 'new-file-in-dir',
+              label: isZh ? '在此目录新建文件…' : 'New File Here…',
+              icon: <FilePlus size={13} />,
+              onSelect: () => {
+                setExpandedDirs(prev => ({ ...prev, [node.path]: true }))
+                setCreateDraft({ kind: 'file', dir: node.path, name: '' })
+              },
+            },
+            {
+              type: 'item',
+              id: 'new-folder-in-dir',
+              label: isZh ? '在此目录新建子文件夹…' : 'New Folder Here…',
+              icon: <FolderPlus size={13} />,
+              onSelect: () => {
+                setExpandedDirs(prev => ({ ...prev, [node.path]: true }))
+                setCreateDraft({ kind: 'dir', dir: node.path, name: '' })
+              },
+            },
             { type: 'separator', id: 'sep-dir-1' },
             {
               type: 'item',
@@ -2172,6 +2501,7 @@ function ScopedDirectoryTree({
   nodes,
   activeFile,
   expandedDirs,
+  dropTargetDir,
   onToggleDir,
   onOpenFile,
   onContextMenu,
@@ -2180,6 +2510,7 @@ function ScopedDirectoryTree({
   nodes: DirTreeNode[]
   activeFile: string | null
   expandedDirs: Record<string, boolean>
+  dropTargetDir: string | null
   onToggleDir: (dirPath: string) => void
   onOpenFile: (filePath: string) => void
   onContextMenu?: (ev: React.MouseEvent, node: DirTreeNode) => void
@@ -2190,13 +2521,16 @@ function ScopedDirectoryTree({
       {nodes.map(node => {
         if (node.type === 'dir') {
           const isOpen = expandedDirs[node.path] ?? false
+          const isDropTarget = dropTargetDir === node.path
           return (
-            <div key={node.path} className="dsh-lw-tree-branch">
+            <div key={node.path} className="dsh-lw-tree-branch" data-lw-drop-dir={node.path}>
               <button
                 type="button"
-                className={`dsh-lw-tree-row dir ${isOpen ? 'open' : ''}`}
+                className={`dsh-lw-tree-row dir ${isOpen ? 'open' : ''} ${isDropTarget ? 'drop-target' : ''}`}
+                data-lw-drop-dir={node.path}
                 onClick={() => onToggleDir(node.path)}
                 onContextMenu={ev => onContextMenu?.(ev, node)}
+                title={node.path}
               >
                 <span className="dsh-lw-tree-caret">
                   {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
@@ -2205,11 +2539,12 @@ function ScopedDirectoryTree({
                 <span className="dsh-lw-tree-name">{node.name}</span>
               </button>
               {isOpen ? (
-                <div className="dsh-lw-tree-children">
+                <div className="dsh-lw-tree-children" data-lw-drop-dir={node.path}>
                   <ScopedDirectoryTree
                     nodes={node.children}
                     activeFile={activeFile}
                     expandedDirs={expandedDirs}
+                    dropTargetDir={dropTargetDir}
                     onToggleDir={onToggleDir}
                     onOpenFile={onOpenFile}
                     onContextMenu={onContextMenu}
@@ -2223,11 +2558,13 @@ function ScopedDirectoryTree({
 
         const f = node.file!
         const isActive = activeFile === f.path
+        const parentRelDir = f.relativePath.includes('/') ? f.relativePath.slice(0, f.relativePath.lastIndexOf('/')) : ''
         return (
           <button
             key={f.path}
             type="button"
             className={`dsh-lw-tree-row file ${isActive ? 'active' : ''}`}
+            data-lw-drop-dir={parentRelDir}
             onClick={() => onOpenFile(f.path)}
             onContextMenu={ev => onContextMenu?.(ev, node)}
             title={f.relativePath}

@@ -85,6 +85,7 @@ export interface LatexCodeEditorProps {
   content: string
   lang?: PluginLang
   fontSize?: number
+  fontFamily?: string
   wordWrap?: boolean
   showToolbar?: boolean
   syncKeybinding?: 'ctrl-click' | 'double-click'
@@ -100,6 +101,8 @@ export interface LatexCodeEditorProps {
     files: CompletionEntry[]
   }
   jumpTo?: { line: number; column: number; seq: number } | null
+  initialViewState?: { line: number; col: number; scrollTop: number; scrollLeft: number } | null
+  onViewStateChange?: (viewState: { line: number; col: number; scrollTop: number; scrollLeft: number }) => void
   insertSnippet?: { text: string; seq: number } | null
   attentionHighlight?: EditorAttentionTarget | null
   annotations?: LatexAnnotation[]
@@ -430,6 +433,7 @@ export function LatexCodeEditor({
   content,
   lang = 'zh',
   fontSize = 13,
+  fontFamily = '',
   wordWrap = true,
   showToolbar = true,
   syncKeybinding = 'ctrl-click',
@@ -438,6 +442,8 @@ export function LatexCodeEditor({
   diagnostics,
   completions,
   jumpTo,
+  initialViewState,
+  onViewStateChange,
   insertSnippet,
   attentionHighlight,
   annotations,
@@ -490,6 +496,10 @@ export function LatexCodeEditor({
   const completionsRef = useRef(completions)
   const wrapCompartment = useRef(new Compartment())
   const themeCompartment = useRef(new Compartment())
+  const lintGutterCompartment = useRef(new Compartment())
+  const onViewStateChangeRef = useRef(onViewStateChange)
+  const initialViewStateRef = useRef(initialViewState)
+  const viewStateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const applyingExternal = useRef(false)
   const [flashingBanner, setFlashingBanner] = useState(false)
   const [editorCtxMenu, setEditorCtxMenu] = useState<{
@@ -536,6 +546,8 @@ export function LatexCodeEditor({
   attentionRef.current = attentionHighlight
   diagnosticsRef.current = diagnostics
   completionsRef.current = completions
+  onViewStateChangeRef.current = onViewStateChange
+  initialViewStateRef.current = initialViewState
 
   const triggerAttentionFlashAndDismiss = (): void => {
     const target = attentionRef.current
@@ -903,12 +915,12 @@ export function LatexCodeEditor({
           icons: true,
           defaultKeymap: true,
         }),
-        lintGutter(),
+        lintGutterCompartment.current.of([]),
         attentionField,
         annotationsField,
         ghostTextField,
         wrapCompartment.current.of(wordWrap ? EditorView.lineWrapping : []),
-        themeCompartment.current.of(buildEditorTheme(fontSize)),
+        themeCompartment.current.of(buildEditorTheme(fontSize, fontFamily)),
         Prec.highest(
           keymap.of([
             {
@@ -1042,13 +1054,25 @@ export function LatexCodeEditor({
             return false
           },
           dblclick: (event, view) => {
+            // Re-evaluate floating selection popup after browser/CodeMirror finalizes word/line selection
+            requestAnimationFrame(() => {
+              if (viewRef.current === view) {
+                refreshSelectionPopup(view)
+              }
+            })
             if (syncKeybindingRef.current !== 'double-click' || !onSyncRef.current) return false
             const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
             if (pos === null) return false
             const line = view.state.doc.lineAt(pos)
-            suppressSelectionPopupUntilRef.current = Date.now() + 280
-            setSelectionPopup(null)
             onSyncRef.current(line.number, pos - line.from)
+            return false
+          },
+          mouseup: (_event, view) => {
+            requestAnimationFrame(() => {
+              if (viewRef.current === view) {
+                refreshSelectionPopup(view)
+              }
+            })
             return false
           },
           mousemove: (event, view) => {
@@ -1071,10 +1095,11 @@ export function LatexCodeEditor({
                 setNoteHover(prev => (prev ? null : prev))
                 return false
               }
-              const wrapRect = container.getBoundingClientRect()
-              const rawTop = event.clientY - wrapRect.top + 14
-              const top = Math.max(8, Math.min(Math.max(8, wrapRect.height - 96), rawTop))
-              const left = Math.max(8, Math.min(Math.max(8, wrapRect.width - 336), contentRect.left - wrapRect.left + 6))
+              const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+              const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+              const rawTop = event.clientY + 14
+              const top = rawTop + 120 > vh ? Math.max(8, event.clientY - 120) : Math.max(8, rawTop)
+              const left = Math.max(8, Math.min(Math.max(8, vw - 344), contentRect.left + 6))
               setNoteHover(prev => {
                 if (
                   prev &&
@@ -1096,8 +1121,10 @@ export function LatexCodeEditor({
             setNoteHover(null)
             return false
           },
-          scroll: () => {
+          scroll: (_event, view) => {
             setNoteHover(null)
+            setSelectionPopup(null)
+            scheduleViewStateEmit(view)
             return false
           },
           blur: (_event, view) => {
@@ -1183,40 +1210,113 @@ export function LatexCodeEditor({
             }
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
-            if (Date.now() < suppressSelectionPopupUntilRef.current) {
-              setSelectionPopup(null)
-              return
-            }
-            const sel = update.state.selection.main
-            if (sel.empty || (!onQuoteRef.current && !onQuoteSideRef.current && !onAnnotateRef.current && !onTranslateRef.current)) {
-              setSelectionPopup(null)
-              return
-            }
-            const text = update.state.sliceDoc(sel.from, sel.to).trim()
-            if (text.length < 2) {
-              setSelectionPopup(null)
-              return
-            }
-            const coords = update.view.coordsAtPos(sel.to) ?? update.view.coordsAtPos(sel.from)
-            const wrapRect = container.getBoundingClientRect()
-            if (!coords) {
-              setSelectionPopup(null)
-              return
-            }
-            const startLine = update.state.doc.lineAt(sel.from).number
-            const endLine = update.state.doc.lineAt(sel.to).number
-            const top = Math.max(8, Math.min(wrapRect.height - 40, coords.bottom - wrapRect.top + 6))
-            const left = Math.max(8, Math.min(Math.max(8, wrapRect.width - 375), coords.left - wrapRect.left))
-            setSelectionPopup({ top, left, text, startLine, endLine })
+            refreshSelectionPopup(update.view)
+          }
+          if (update.selectionSet && !applyingExternal.current) {
+            scheduleViewStateEmit(update.view)
           }
         }),
       ],
     })
 
+    const emitCurrentViewState = (v: EditorView): void => {
+      if (!onViewStateChangeRef.current) return
+      const head = v.state.selection.main.head
+      const lineObj = v.state.doc.lineAt(head)
+      onViewStateChangeRef.current({
+        line: lineObj.number,
+        col: Math.max(0, head - lineObj.from),
+        scrollTop: Math.max(0, Math.round(v.scrollDOM.scrollTop)),
+        scrollLeft: Math.max(0, Math.round(v.scrollDOM.scrollLeft)),
+      })
+    }
+
+    const scheduleViewStateEmit = (v: EditorView): void => {
+      if (!onViewStateChangeRef.current) return
+      if (viewStateTimerRef.current) clearTimeout(viewStateTimerRef.current)
+      viewStateTimerRef.current = setTimeout(() => {
+        viewStateTimerRef.current = null
+        if (viewRef.current === v) {
+          emitCurrentViewState(v)
+        }
+      }, 220)
+    }
+
+    const refreshSelectionPopup = (v: EditorView): void => {
+      if (Date.now() < suppressSelectionPopupUntilRef.current) {
+        setSelectionPopup(null)
+        return
+      }
+      const sel = v.state.selection.main
+      if (sel.empty || (!onQuoteRef.current && !onQuoteSideRef.current && !onAnnotateRef.current && !onTranslateRef.current)) {
+        setSelectionPopup(null)
+        return
+      }
+      const rawSelected = v.state.sliceDoc(sel.from, sel.to)
+      const text = rawSelected.trim()
+      if (text.length < 1) {
+        setSelectionPopup(null)
+        return
+      }
+      // When triple-clicking a whole line, sel.to sits at col 0 of the next line after '\n'.
+      // Anchor at sel.to - 1 so coordinates and endLine match the actually selected line!
+      const effectiveEnd = sel.to > sel.from && rawSelected.endsWith('\n') ? sel.to - 1 : sel.to
+      const endCoords = v.coordsAtPos(effectiveEnd) ?? v.coordsAtPos(sel.from)
+      const startCoords = v.coordsAtPos(sel.from) ?? endCoords
+      if (!endCoords || !startCoords) {
+        setSelectionPopup(null)
+        return
+      }
+      const startLine = v.state.doc.lineAt(sel.from).number
+      const endLine = v.state.doc.lineAt(Math.max(sel.from, effectiveEnd)).number
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+      const estWidth = 372
+      const barHeight = 34
+      const preferTop = endCoords.bottom + 8
+      const top = preferTop + barHeight > vh - 8
+        ? Math.max(8, startCoords.top - barHeight - 8)
+        : Math.max(8, preferTop)
+      const anchorX = Math.min(startCoords.left, endCoords.left)
+      const left = Math.max(8, Math.min(Math.max(8, vw - estWidth - 8), anchorX))
+      setSelectionPopup({ top, left, text, startLine, endLine })
+    }
+
     const view = new EditorView({ state, parent: container })
     viewRef.current = view
 
+    // Restore persisted cursor & scroll position for this file when no explicit jumpTo is pending
+    const savedPos = initialViewStateRef.current
+    if (savedPos && !jumpTo) {
+      requestAnimationFrame(() => {
+        if (viewRef.current !== view) return
+        try {
+          const lineNum = Math.max(1, Math.min(view.state.doc.lines, savedPos.line || 1))
+          const lineObj = view.state.doc.line(lineNum)
+          const pos = Math.min(lineObj.to, lineObj.from + Math.max(0, savedPos.col || 0))
+          applyingExternal.current = true
+          view.dispatch({ selection: { anchor: pos } })
+          applyingExternal.current = false
+          if (typeof savedPos.scrollTop === 'number' && savedPos.scrollTop > 0) {
+            view.scrollDOM.scrollTop = savedPos.scrollTop
+          } else if (lineNum > 1) {
+            view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'center' }) })
+          }
+          if (typeof savedPos.scrollLeft === 'number' && savedPos.scrollLeft > 0) {
+            view.scrollDOM.scrollLeft = savedPos.scrollLeft
+          }
+        } catch {
+          applyingExternal.current = false
+        }
+      })
+    }
+
     return () => {
+      if (viewStateTimerRef.current) {
+        clearTimeout(viewStateTimerRef.current)
+        viewStateTimerRef.current = null
+      }
+      emitCurrentViewState(view)
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
       if (aiTimerRef.current) clearTimeout(aiTimerRef.current)
       if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
@@ -1293,6 +1393,9 @@ export function LatexCodeEditor({
       })
     }
     view.dispatch(setDiagnostics(view.state, items))
+    view.dispatch({
+      effects: lintGutterCompartment.current.reconfigure(items.length > 0 ? lintGutter() : []),
+    })
   }, [diagnostics, filePath])
 
   useEffect(() => {
@@ -1301,10 +1404,10 @@ export function LatexCodeEditor({
     view.dispatch({
       effects: [
         wrapCompartment.current.reconfigure(wordWrap ? EditorView.lineWrapping : []),
-        themeCompartment.current.reconfigure(buildEditorTheme(fontSize)),
+        themeCompartment.current.reconfigure(buildEditorTheme(fontSize, fontFamily)),
       ],
     })
-  }, [fontSize, wordWrap])
+  }, [fontSize, fontFamily, wordWrap])
 
   useEffect(() => {
     const view = viewRef.current
@@ -1696,6 +1799,7 @@ export function LatexCodeEditor({
             <button
               type="button"
               className="dsh-lw-quote-bar-btn"
+              title={isZh ? '将选中内容引用到主对话输入框' : 'Quote selection to main chat composer'}
               onMouseDown={ev => {
                 ev.preventDefault()
                 onQuoteSelection({
@@ -1715,6 +1819,7 @@ export function LatexCodeEditor({
             <button
               type="button"
               className="dsh-lw-quote-bar-btn"
+              title={isZh ? '将选中内容引用到侧边聊天' : 'Quote selection to side chat'}
               onMouseDown={ev => {
                 ev.preventDefault()
                 onQuoteSideChat({
@@ -1734,6 +1839,7 @@ export function LatexCodeEditor({
             <button
               type="button"
               className="dsh-lw-quote-bar-btn"
+              title={isZh ? '为选中内容添加仅存插件的审阅备注' : 'Add plugin-only review note'}
               onMouseDown={ev => {
                 ev.preventDefault()
                 onAddAnnotation({
@@ -1753,6 +1859,7 @@ export function LatexCodeEditor({
             <button
               type="button"
               className="dsh-lw-quote-bar-btn"
+              title={isZh ? '翻译选中内容并渲染 LaTeX 公式' : 'Translate selected LaTeX with math rendering'}
               onMouseDown={ev => {
                 ev.preventDefault()
                 onTranslateSelection({
@@ -1967,7 +2074,9 @@ export function LatexCodeEditor({
   }
 }
 
-function buildEditorTheme(fontSize: number) {
+function buildEditorTheme(fontSize: number, fontFamily = '') {
+  const resolvedFont = fontFamily.trim()
+    || 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace'
   return EditorView.theme({
     '&': {
       height: '100%',
@@ -1975,14 +2084,35 @@ function buildEditorTheme(fontSize: number) {
       backgroundColor: 'var(--lw-bg)',
       color: 'var(--lw-fg)',
     },
+    '.cm-scroller': {
+      fontFamily: resolvedFont,
+      lineHeight: '1.58',
+    },
     '.cm-content': {
       caretColor: 'var(--lw-accent)',
-      padding: '8px 0',
+      padding: '6px 0',
+      fontFamily: resolvedFont,
     },
     '.cm-gutters': {
       backgroundColor: 'var(--lw-bg)',
       color: 'var(--lw-fg-tertiary)',
       borderRight: '0.5px solid var(--lw-border)',
+      minWidth: '0',
+      fontVariantNumeric: 'tabular-nums',
+    },
+    '.cm-lineNumbers .cm-gutterElement': {
+      padding: '0 4px 0 6px',
+      minWidth: '0',
+      fontSize: '0.88em',
+    },
+    '.cm-foldGutter .cm-gutterElement': {
+      padding: '0 2px 0 0',
+      minWidth: '10px',
+      fontSize: '10px',
+      opacity: '0.65',
+    },
+    '.cm-gutter-lint': {
+      width: '12px',
     },
     '.cm-activeLine': {
       backgroundColor: 'var(--lw-hover)',

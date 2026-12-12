@@ -126,6 +126,7 @@ export function TodoPanel({
               type="button"
               className={`dsh-lw-notes-pill ${filter === id ? 'active' : ''}`}
               onClick={() => setFilter(id)}
+              title={isZh ? `按 ${label} 筛选待办注释` : `Filter TODOs by ${label}`}
             >
               {label}
             </button>

@@ -49,10 +49,28 @@ export interface SnapshotThrottleInput {
   force?: boolean
   hasPrevious: boolean
   sameHash: boolean
+  structuralChange?: boolean
   addedLines: number
   removedLines: number
   charDelta: number
   elapsedMs: number
+}
+
+const STRUCTURAL_MARKER_RE = /\\(?:part|chapter|section|subsection|subsubsection|paragraph)\*?\{[^}\n]{1,120}\}|\\(?:begin|end)\{(?:figure|table|equation|align|gather|theorem|lemma|proposition|corollary|proof|algorithm|abstract)\*?\}|\\bibliography\{[^}\n]+\}/g
+
+/**
+ * Detects whether an edit added, removed, or renamed a structural LaTeX landmark
+ * (section headings, key math/float/theorem environments, or bibliography) so
+ * history checkpoints align cleanly with real paper milestones.
+ */
+export function hasStructuralLatexChange(before: string, after: string): boolean {
+  const prevMarks = before.match(STRUCTURAL_MARKER_RE) ?? []
+  const nextMarks = after.match(STRUCTURAL_MARKER_RE) ?? []
+  if (prevMarks.length !== nextMarks.length) return true
+  for (let i = 0; i < prevMarks.length; i++) {
+    if (prevMarks[i] !== nextMarks[i]) return true
+  }
+  return false
 }
 
 /**
@@ -91,7 +109,8 @@ export function shouldRecordVersionSnapshot(input: SnapshotThrottleInput): boole
   if (
     input.source === 'checkpoint' ||
     input.source === 'restore-backup' ||
-    input.source === 'ai-change'
+    input.source === 'ai-change' ||
+    input.structuralChange
   ) {
     return true
   }
@@ -200,12 +219,14 @@ export class LatexHistoryStore {
     let added = 0
     let removed = 0
     let charDelta = 0
+    let structuralChange = false
     if (prevForFile) {
       const prevContent = this.readBlob(prevForFile.hash) ?? ''
       const stats = countLineDelta(prevContent, content)
       added = stats.added
       removed = stats.removed
       charDelta = computeTextChangeMagnitude(prevContent, content)
+      structuralChange = hasStructuralLatexChange(prevContent, content)
     } else {
       added = content.length === 0 ? 0 : content.split(/\r?\n/).length
       charDelta = content.length
@@ -219,6 +240,7 @@ export class LatexHistoryStore {
         force: options?.force,
         hasPrevious: Boolean(prevForFile),
         sameHash,
+        structuralChange,
         addedLines: added,
         removedLines: removed,
         charDelta,
@@ -255,6 +277,22 @@ export class LatexHistoryStore {
 
   getEntry(id: string): LatexHistoryEntry | undefined {
     return this.entries.find(e => e.id === id)
+  }
+
+  labelEntry(id: string, label: string): LatexHistoryEntry {
+    const idx = this.entries.findIndex(e => e.id === id)
+    if (idx < 0) {
+      throw new Error(`History snapshot "${id}" not found`)
+    }
+    const trimmed = label.trim()
+    const current = this.entries[idx]!
+    const updated: LatexHistoryEntry = {
+      ...current,
+      label: trimmed || undefined,
+    }
+    this.entries[idx] = updated
+    this.saveIndex()
+    return updated
   }
 
   readEntryContent(id: string): string | null {
@@ -322,7 +360,7 @@ export class LatexHistoryStore {
     let checkpointEntries = 0
     const uniqueLogical = new Map<string, number>()
     for (const entry of this.entries) {
-      if (entry.source === 'checkpoint') checkpointEntries++
+      if (entry.source === 'checkpoint' || Boolean(entry.label)) checkpointEntries++
       else autoEntries++
       if (!uniqueLogical.has(entry.hash)) {
         uniqueLogical.set(entry.hash, entry.bytes)
@@ -380,7 +418,7 @@ export class LatexHistoryStore {
     let keptAuto = 0
     const kept: LatexHistoryEntry[] = []
     for (const entry of this.entries) {
-      if (entry.source === 'checkpoint') {
+      if (entry.source === 'checkpoint' || Boolean(entry.label)) {
         kept.push(entry)
         continue
       }
@@ -411,11 +449,12 @@ export class LatexHistoryStore {
     let autoCount = 0
     const kept: LatexHistoryEntry[] = []
 
-    // 1. Retention age + entry count cap (manual checkpoints & just-recorded entry are protected)
+    // 1. Retention age + entry count cap (manual checkpoints, labeled versions & just-recorded entry are protected)
     for (const entry of this.entries) {
-      if (entry.source === 'checkpoint' || entry.id === protectedEntryId) {
+      const isProtectedLabel = entry.source === 'checkpoint' || Boolean(entry.label)
+      if (isProtectedLabel || entry.id === protectedEntryId) {
         kept.push(entry)
-        if (entry.source !== 'checkpoint') autoCount++
+        if (!isProtectedLabel) autoCount++
         continue
       }
       if (entry.timestamp < cutoff) {
@@ -444,7 +483,7 @@ export class LatexHistoryStore {
     if (totalBlobDiskBytes > this.maxDiskBytes) {
       for (let i = kept.length - 1; i >= 0 && totalBlobDiskBytes > this.maxDiskBytes; i--) {
         const candidate = kept[i]!
-        if (candidate.source === 'checkpoint' || candidate.id === protectedEntryId) continue
+        if (candidate.source === 'checkpoint' || Boolean(candidate.label) || candidate.id === protectedEntryId) continue
         kept.splice(i, 1)
         const nextCount = (hashRefCounts.get(candidate.hash) ?? 1) - 1
         if (nextCount <= 0) {

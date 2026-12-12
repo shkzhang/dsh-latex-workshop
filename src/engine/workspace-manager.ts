@@ -69,6 +69,9 @@ export class WorkspaceProject {
   private mediaRefreshTimer: ReturnType<typeof setTimeout> | null = null
   private autoBuildTimer: ReturnType<typeof setTimeout> | null = null
   private lastAutoBuildAt = 0
+  private lastActivityAt = Date.now()
+  private activeClientCount = 0
+  private watchersSleeping = false
 
   constructor(
     workspace: string,
@@ -98,8 +101,44 @@ export class WorkspaceProject {
   }
 
   onConfigUpdated(): void {
+    this.touchActivity()
     this.refreshDerivedState()
     this.syncWatcher()
+  }
+
+  touchActivity(): void {
+    this.lastActivityAt = Date.now()
+    if (this.watchersSleeping) {
+      this.watchersSleeping = false
+      this.syncWatcher()
+      this.startStatPoller()
+    }
+  }
+
+  setActiveClientCount(count: number): void {
+    this.activeClientCount = Math.max(0, count)
+    if (this.activeClientCount > 0) {
+      this.touchActivity()
+    }
+  }
+
+  isWatchersSleeping(): boolean {
+    return this.watchersSleeping
+  }
+
+  suspendIfIdle(idleMs: number, now = Date.now()): boolean {
+    if (this.watchersSleeping) return false
+    if (this.activeClientCount > 0) return false
+    const buildState = this.builder.getState()
+    if (buildState.pdfBuilding || buildState.htmlBuilding) return false
+    if (now - this.lastActivityAt < idleMs) return false
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+    this.closeWatchers()
+    this.watchersSleeping = true
+    return true
   }
 
   getRootFile(): string | null {
@@ -220,6 +259,102 @@ export class WorkspaceProject {
       throw new Error('Failed to create history checkpoint')
     }
     return entry
+  }
+
+  labelHistoryEntry(entryId: string, label: string): LatexHistoryEntry {
+    return this.history.labelEntry(entryId, label)
+  }
+
+  uploadFiles(
+    targetDir: string | undefined,
+    files: Array<{ name: string; contentBase64: string; overwrite?: boolean }>,
+  ): Array<{ path: string; relativePath: string; bytes: number }> {
+    this.touchActivity()
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const destDir = targetDir && targetDir.trim()
+      ? this.assertInsideWorkspace(path.isAbsolute(targetDir) ? targetDir : path.join(paperDir, targetDir))
+      : paperDir
+    fs.mkdirSync(destDir, { recursive: true })
+
+    const uploaded: Array<{ path: string; relativePath: string; bytes: number }> = []
+    for (const item of files) {
+      const rawName = (item.name ?? '').trim()
+      if (!rawName) continue
+      const safeBase = path.basename(rawName).replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
+      if (!safeBase || safeBase === '.' || safeBase === '..') continue
+
+      let destPath = this.assertInsideWorkspace(path.join(destDir, safeBase))
+      if (!item.overwrite && fs.existsSync(destPath)) {
+        const ext = path.extname(safeBase)
+        const stem = ext ? safeBase.slice(0, -ext.length) : safeBase
+        let n = 1
+        while (fs.existsSync(destPath) && n < 1000) {
+          destPath = this.assertInsideWorkspace(path.join(destDir, `${stem}-${n}${ext}`))
+          n++
+        }
+      }
+
+      const buf = Buffer.from(item.contentBase64 || '', 'base64')
+      fs.writeFileSync(destPath, buf)
+      const stat = fs.statSync(destPath)
+      if (isTexFamilyPath(destPath)) {
+        this.knownTexFiles.add(destPath)
+        this.knownFileStats.set(destPath, { mtimeMs: stat.mtimeMs, size: stat.size })
+      }
+      uploaded.push({
+        path: destPath,
+        relativePath: path.relative(paperDir, destPath).split(path.sep).join('/'),
+        bytes: stat.size,
+      })
+    }
+
+    if (uploaded.length > 0) {
+      this.refreshDerivedState()
+      this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    }
+    return uploaded
+  }
+
+  createProjectEntry(
+    targetDir: string | undefined,
+    name: string,
+    kind: 'file' | 'dir',
+    content = '',
+  ): { path: string; relativePath: string; kind: 'file' | 'dir' } {
+    this.touchActivity()
+    const trimmed = name.trim()
+    if (!trimmed) throw new Error('Name is required')
+    const config = this.getConfig(this.workspace)
+    const paperDir = this.resolvePaperDir(config)
+    const baseDir = targetDir && targetDir.trim()
+      ? this.assertInsideWorkspace(path.isAbsolute(targetDir) ? targetDir : path.join(paperDir, targetDir))
+      : paperDir
+    const normalized = trimmed.replace(/^[/\\]+/, '')
+    if (!normalized || normalized.includes('..')) {
+      throw new Error('Invalid file or directory name')
+    }
+    const destPath = this.assertInsideWorkspace(path.join(baseDir, normalized))
+    if (kind === 'dir') {
+      fs.mkdirSync(destPath, { recursive: true })
+    } else {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true })
+      if (!fs.existsSync(destPath)) {
+        fs.writeFileSync(destPath, content, 'utf-8')
+      }
+      const stat = fs.statSync(destPath)
+      if (isTexFamilyPath(destPath)) {
+        this.knownTexFiles.add(destPath)
+        this.knownFileStats.set(destPath, { mtimeMs: stat.mtimeMs, size: stat.size })
+      }
+    }
+    this.refreshDerivedState()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
+    return {
+      path: destPath,
+      relativePath: path.relative(paperDir, destPath).split(path.sep).join('/'),
+      kind,
+    }
   }
 
   diffHistory(baseId: string, targetId: string | 'current' = 'current'): LatexHistoryDiff {
@@ -905,13 +1040,24 @@ export class WorkspaceProject {
   }
 }
 
+const IDLE_WATCHER_SLEEP_MS = 5 * 60 * 1000
+const IDLE_SWEEP_INTERVAL_MS = 60 * 1000
+
 export class WorkspaceManager {
   private readonly projects = new Map<string, WorkspaceProject>()
+  private readonly idleSweepTimer: ReturnType<typeof setInterval>
 
   constructor(
     private readonly getConfig: (workspace: string) => LatexWorkshopConfig,
     private readonly emit: WorkspaceEventListener,
-  ) {}
+  ) {
+    this.idleSweepTimer = setInterval(() => {
+      this.suspendIdleProjects()
+    }, IDLE_SWEEP_INTERVAL_MS)
+    if (typeof this.idleSweepTimer.unref === 'function') {
+      this.idleSweepTimer.unref()
+    }
+  }
 
   getOrCreate(workspace: string): WorkspaceProject {
     const abs = path.resolve(workspace)
@@ -919,11 +1065,29 @@ export class WorkspaceManager {
     if (!project) {
       project = new WorkspaceProject(abs, this.getConfig, this.emit)
       this.projects.set(abs, project)
+    } else {
+      project.touchActivity()
     }
     return project
   }
 
+  setActiveClientCount(workspace: string, count: number): void {
+    const proj = this.projects.get(path.resolve(workspace))
+    proj?.setActiveClientCount(count)
+  }
+
+  suspendIdleProjects(idleMs = IDLE_WATCHER_SLEEP_MS, now = Date.now()): number {
+    let suspended = 0
+    for (const proj of this.projects.values()) {
+      if (proj.suspendIfIdle(idleMs, now)) {
+        suspended++
+      }
+    }
+    return suspended
+  }
+
   disposeAll(): void {
+    clearInterval(this.idleSweepTimer)
     for (const proj of this.projects.values()) {
       proj.dispose()
     }

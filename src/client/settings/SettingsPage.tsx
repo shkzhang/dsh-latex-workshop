@@ -903,6 +903,61 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             />
           </SettingRow>
 
+          <SettingRow
+            label={isZh ? '源码编辑器字体' : 'Editor Font Family'}
+            desc={isZh ? '选择预设等宽/学术衬线字体，或直接输入本机已安装的 CSS font-family（留空使用系统等宽字体）。' : 'Choose a preset monospace/serif stack or enter any locally installed CSS font-family.'}
+          >
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%', maxWidth: 420 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                {[
+                  { label: isZh ? '系统等宽' : 'System Mono', value: '' },
+                  { label: 'JetBrains Mono', value: "'JetBrains Mono', ui-monospace, Menlo, monospace" },
+                  { label: 'Fira Code', value: "'Fira Code', ui-monospace, Menlo, monospace" },
+                  { label: 'SF Mono', value: "'SF Mono', Menlo, Monaco, Consolas, monospace" },
+                  { label: 'Georgia 衬线', value: "Georgia, 'Noto Serif SC', 'Songti SC', serif" },
+                  { label: isZh ? '无衬线' : 'Sans', value: "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif" },
+                ].map(opt => {
+                  const active = (config['dsh.editor.fontFamily'] ?? '') === opt.value
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      className={`dsh-lw-notes-pill ${active ? 'active' : ''}`}
+                      onClick={() => setAndSave('dsh.editor.fontFamily', opt.value)}
+                      title={opt.value || (isZh ? '恢复系统默认等宽字体' : 'Default system monospace')}
+                    >
+                      {opt.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <input
+                className="dsh-lw-input"
+                placeholder={isZh ? "自定义字体，例如: 'Maple Mono', 'PingFang SC', monospace" : "Custom CSS font-family, e.g. 'JetBrains Mono', monospace"}
+                value={config['dsh.editor.fontFamily'] ?? ''}
+                onChange={e => setAutoSave('dsh.editor.fontFamily', e.target.value)}
+                onBlur={() => { void persistConfig(latestConfigRef.current) }}
+              />
+              <div
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: 6,
+                  border: '0.5px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-layer1)',
+                  fontSize: config['dsh.editor.fontSize'] || 13,
+                  fontFamily: (config['dsh.editor.fontFamily'] ?? '').trim()
+                    || 'ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace',
+                  color: 'var(--dsw-alias-label-primary)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {`\\section{Introduction} $E = mc^2$ — ${isZh ? '论文写作字体实时预览' : 'Live LaTeX Font Preview'}`}
+              </div>
+            </div>
+          </SettingRow>
+
           <SettingRow label={isZh ? '自动折行' : 'Word Wrap'} desc={isZh ? '长段落自动在视口内折行显示，减少横向滚动。' : 'Wrap long LaTeX lines.'}>
             <ToggleSwitch checked={config['dsh.editor.wordWrap']} onChange={v => setAndSave('dsh.editor.wordWrap', v)} label="Word wrap" />
           </SettingRow>

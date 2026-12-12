@@ -12,7 +12,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, FolderOpen, Minus, Plus, RefreshCw } from 'lucide-react'
 import { API_ROUTES } from '../../shared/routes.js'
 import type { PreviewTheme } from '../../shared/types.js'
-import type { SyncForwardEvent } from '../api.js'
+import type { SharedPdfSyncState, SyncForwardEvent } from '../api.js'
 import { latexApi } from '../api.js'
 import { tText, type PluginLang } from '../i18n.js'
 import type { LatexQuotePayload } from '../quote-bridge.js'
@@ -25,6 +25,8 @@ export interface PersistedPdfViewState {
   scrollMode?: number | null
   spreadMode?: number | null
   rotation?: number | null
+  page?: number | null
+  scrollTop?: number | null
 }
 
 export interface PdfAnnotateRequest {
@@ -43,6 +45,9 @@ export interface PdfPreviewPaneProps {
   translationEnabled: boolean
   synctexKeybinding: 'ctrl-click' | 'double-click'
   syncForward: SyncForwardEvent | null
+  sharedPdfState?: SharedPdfSyncState | null
+  instanceId?: string
+  onPublishPdfState?: (state: Omit<SharedPdfSyncState, 'seq'>) => void
   lang: PluginLang
   onBuildPdf: () => void
   onReverseSync: (file: string, line: number, column: number) => void
@@ -83,7 +88,21 @@ export function loadPersistedPdfViewState(workspace: string): PersistedPdfViewSt
       const rotation = typeof parsed.rotation === 'number' && Number.isInteger(parsed.rotation) && parsed.rotation % 90 === 0
         ? ((parsed.rotation % 360) + 360) % 360
         : null
-      return { fitMode, scaleValue, scrollMode, spreadMode, rotation }
+      const page = typeof parsed.page === 'number' && Number.isInteger(parsed.page) && parsed.page >= 1
+        ? parsed.page
+        : null
+      const scrollTop = typeof parsed.scrollTop === 'number' && Number.isFinite(parsed.scrollTop) && parsed.scrollTop >= 0
+        ? Math.round(parsed.scrollTop)
+        : null
+      return {
+        fitMode,
+        scaleValue,
+        scrollMode,
+        spreadMode,
+        rotation,
+        ...(page !== null ? { page } : {}),
+        ...(scrollTop !== null ? { scrollTop } : {}),
+      }
     } catch {
       // Ignore malformed persisted state.
     }
@@ -135,6 +154,9 @@ export function PdfPreviewPane({
   translationEnabled,
   synctexKeybinding,
   syncForward,
+  sharedPdfState,
+  instanceId = 'pdf',
+  onPublishPdfState,
   lang,
   onBuildPdf,
   onReverseSync,
@@ -179,6 +201,12 @@ export function PdfPreviewPane({
     }
     if (saved.rotation !== null && saved.rotation !== undefined) {
       qs.set('rotation', String(saved.rotation))
+    }
+    if (saved.page !== null && saved.page !== undefined && saved.page >= 1) {
+      qs.set('page', String(saved.page))
+    }
+    if (saved.scrollTop !== null && saved.scrollTop !== undefined && saved.scrollTop > 0) {
+      qs.set('scrollTop', String(saved.scrollTop))
     }
     return `${API_ROUTES.viewerHtml}?${qs.toString()}`
   }
@@ -277,11 +305,31 @@ export function PdfPreviewPane({
   }, [syncForward?.seq])
 
   useEffect(() => {
+    if (!sharedPdfState || sharedPdfState.sourceId === instanceId) return
+    setFitMode(sharedPdfState.fitMode)
+    if (typeof sharedPdfState.page === 'number' && sharedPdfState.page >= 1) {
+      setCurrentPage(sharedPdfState.page)
+      setPageDraft(String(sharedPdfState.page))
+    }
+    iframeRef.current?.contentWindow?.postMessage(
+      {
+        type: 'dsh-lw-pdf-sync-state',
+        fitMode: sharedPdfState.fitMode,
+        scaleValue: sharedPdfState.scaleValue,
+        page: sharedPdfState.page,
+        scrollTop: sharedPdfState.scrollTop,
+      },
+      '*',
+    )
+  }, [sharedPdfState?.seq, instanceId])
+
+  useEffect(() => {
     const onMessage = (ev: MessageEvent): void => {
       if (ev.source !== iframeRef.current?.contentWindow) return
       const msg = ev.data as {
         type?: string
         page?: number
+        scrollTop?: number
         x?: number
         y?: number
         file?: string
@@ -337,10 +385,13 @@ export function PdfPreviewPane({
           scrollMode: msg.scrollMode !== undefined ? msg.scrollMode : savedStateRef.current.scrollMode,
           spreadMode: msg.spreadMode !== undefined ? msg.spreadMode : savedStateRef.current.spreadMode,
           rotation: msg.rotation !== undefined ? msg.rotation : savedStateRef.current.rotation,
+          page: typeof msg.page === 'number' && msg.page >= 1 ? Math.floor(msg.page) : savedStateRef.current.page,
+          scrollTop: typeof msg.scrollTop === 'number' && msg.scrollTop >= 0 ? Math.round(msg.scrollTop) : savedStateRef.current.scrollTop,
         }
         savedStateRef.current = next
         setFitMode(nextFit)
         savePersistedPdfViewState(workspace, next)
+        onPublishPdfState?.({ ...next, sourceId: instanceId })
         return
       }
       if (msg.type === 'dsh-lw-synctex-backward-resolved' && msg.file && msg.line) {

@@ -134,6 +134,7 @@ export interface LatexWorkshopConfig {
   'dsh.tab.defaultView': ViewMode
   'dsh.splitRatio': number
   'dsh.editor.fontSize': number
+  'dsh.editor.fontFamily': string
   'dsh.editor.wordWrap': boolean
   'dsh.editor.autoSave': EditorAutoSaveMode
   'dsh.editor.autoSaveDelay': number
