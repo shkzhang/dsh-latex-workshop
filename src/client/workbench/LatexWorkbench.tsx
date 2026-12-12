@@ -16,6 +16,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -52,6 +53,7 @@ import {
   Square,
   StickyNote,
   Sun,
+  SunMoon,
   Trash2,
   Unlock,
   Upload,
@@ -72,8 +74,11 @@ import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/h
 import { protectLatexForTranslation, restoreLatexAfterTranslation } from '../../shared/latex-rich-text.js'
 import { API_ROUTES, isImagePreviewPath, isMediaVisiblePath, isPdfPath } from '../../shared/routes.js'
 import {
+  detectHostDarkTheme,
   getWorkspaceStore,
   latexApi,
+  resolvePreviewTheme,
+  subscribeHostDarkTheme,
   type ActivityTabKey,
   type BottomToolTabKey,
   type DrawerTabKey,
@@ -91,7 +96,13 @@ import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
 import { HistoryDiffModal } from './HistoryDiffModal.js'
 import { InlineSourceDiffView } from './InlineSourceDiffView.js'
 import { LatexTranslationContent } from './LatexTranslationRenderer.js'
-import { ProjectSearchPanel } from './ProjectSearchPanel.js'
+import {
+  ProjectSearchPanel,
+  applyReplaceAllToContent,
+  applyReplaceSingleToContent,
+  type ReplaceRequestOptions,
+  type SingleMatchTarget,
+} from './ProjectSearchPanel.js'
 import { SymbolTikzPanel } from './SymbolTikzPanel.js'
 import { TodoPanel, fetchWorkspaceTodos } from './TodoPanel.js'
 
@@ -209,6 +220,7 @@ export function LatexWorkbench({
   onOpenFullTab,
 }: LatexWorkbenchProps) {
   const isZh = lang === 'zh'
+  const [hostDark, setHostDark] = useState<boolean>(() => detectHostDarkTheme())
   const [resizingRailSplit, setResizingRailSplit] = useState(false)
   const [todoItems, setTodoItems] = useState<TodoCommentItem[]>([])
   const [todoLoading, setTodoLoading] = useState(false)
@@ -892,10 +904,83 @@ export function LatexWorkbench({
     }
   }
 
+  useEffect(() => subscribeHostDarkTheme(setHostDark), [])
+
   const cycleTheme = (): void => {
-    const order: PreviewTheme[] = ['normal', 'dark', 'sepia']
+    const order: PreviewTheme[] = ['auto', 'normal', 'dark', 'sepia']
     const next = order[(order.indexOf(state.previewTheme) + 1) % order.length]!
     store.setPreviewTheme(next)
+  }
+
+  const effectivePreviewTheme = resolvePreviewTheme(state.previewTheme, hostDark)
+  const previewThemeLabel = state.previewTheme === 'auto'
+    ? (isZh
+      ? `自动（当前${hostDark ? '深色' : '浅色'}）`
+      : `Auto (${hostDark ? 'Dark' : 'Light'})`)
+    : state.previewTheme === 'dark'
+      ? tText(lang, 'themeDark')
+      : state.previewTheme === 'sepia'
+        ? tText(lang, 'themeSepia')
+        : tText(lang, 'themeNormal')
+
+  const handleReplaceAllInFiles = async (
+    targetFiles: string[],
+    opts: ReplaceRequestOptions,
+  ): Promise<{ replacedCount: number; fileCount: number }> => {
+    if (!workspace) return { replacedCount: 0, fileCount: 0 }
+    let replacedCount = 0
+    let fileCount = 0
+    const curBuffers = store.getSnapshot().buffers
+    for (const fp of targetFiles) {
+      const existingBuf = curBuffers[fp]
+      let original: string
+      if (existingBuf) {
+        original = existingBuf.content
+      } else {
+        const readRes = await latexApi.readFile(workspace, fp)
+        original = readRes.content
+      }
+      const { nextContent, count } = applyReplaceAllToContent(original, opts)
+      if (count <= 0 || nextContent === original) continue
+      replacedCount += count
+      fileCount++
+      if (existingBuf) {
+        store.updateBufferContent(fp, nextContent)
+        if (fp !== activeFile) {
+          await store.saveFile(fp, false)
+        }
+      } else {
+        await latexApi.writeFile(workspace, fp, nextContent, false, false)
+      }
+    }
+    return { replacedCount, fileCount }
+  }
+
+  const handleReplaceSingleMatch = async (
+    target: SingleMatchTarget,
+    opts: ReplaceRequestOptions,
+  ): Promise<boolean> => {
+    if (!workspace) return false
+    const curBuffers = store.getSnapshot().buffers
+    const existingBuf = curBuffers[target.file]
+    let original: string
+    if (existingBuf) {
+      original = existingBuf.content
+    } else {
+      const readRes = await latexApi.readFile(workspace, target.file)
+      original = readRes.content
+    }
+    const { nextContent, replaced } = applyReplaceSingleToContent(original, target, opts)
+    if (!replaced || nextContent === original) return false
+    if (existingBuf) {
+      store.updateBufferContent(target.file, nextContent)
+      if (target.file !== activeFile) {
+        await store.saveFile(target.file, false)
+      }
+    } else {
+      await latexApi.writeFile(workspace, target.file, nextContent, false, false)
+    }
+    return true
   }
 
   const toggleDir = (dirPath: string): void => {
@@ -1427,11 +1512,17 @@ export function LatexWorkbench({
 
           <button
             type="button"
-            className="dsh-lw-btn icon-only"
+            className={`dsh-lw-btn icon-only ${state.previewTheme === 'auto' ? 'active' : ''}`}
             onClick={cycleTheme}
-            title={`${isZh ? '预览主题' : 'Preview Theme'}: ${state.previewTheme}`}
+            title={`${isZh ? '预览主题' : 'Preview Theme'}: ${previewThemeLabel}（${isZh ? '点击切换 自动/浅色/深色/护眼' : 'Click to cycle Auto/Light/Dark/Sepia'}）`}
           >
-            {state.previewTheme === 'dark' ? <Moon size={14} /> : state.previewTheme === 'sepia' ? <BookOpen size={14} /> : <Sun size={14} />}
+            {state.previewTheme === 'auto'
+              ? <SunMoon size={14} />
+              : state.previewTheme === 'dark'
+                ? <Moon size={14} />
+                : state.previewTheme === 'sepia'
+                  ? <BookOpen size={14} />
+                  : <Sun size={14} />}
           </button>
 
           {surface === 'sidebar' && onOpenFullTab ? (
@@ -1458,7 +1549,7 @@ export function LatexWorkbench({
             type="button"
             className={`dsh-lw-act-btn ${railOpen && activityTab === 'search' ? 'active' : ''}`}
             onClick={() => selectActivityTab('search')}
-            title={isZh ? '项目全文搜索' : 'Project Search'}
+            title={isZh ? '搜索与替换（支持当前文件 / 全部文件）' : 'Search & Replace (Current / All Files)'}
           >
             <Search size={16} />
           </button>
@@ -1873,11 +1964,14 @@ export function LatexWorkbench({
               <ProjectSearchPanel
                 workspace={workspace}
                 lang={lang}
+                activeFile={activeFile}
                 getBufferOverrides={getBufferOverrides}
                 onJumpToMatch={(file, line, col) => {
                   if (!state.visiblePanes.latex) store.togglePane('latex')
                   void store.openFile(file, line, col)
                 }}
+                onReplaceAllInFiles={handleReplaceAllInFiles}
+                onReplaceSingleMatch={handleReplaceSingleMatch}
                 onClose={() => setRailOpenPersisted(false)}
               />
             ) : null}
@@ -2062,13 +2156,42 @@ export function LatexWorkbench({
             </div>
           </aside>
           <div
-            className={`dsh-lw-resizer ${resizingRail ? 'dragging' : ''}`}
+            className={`dsh-lw-resizer dsh-lw-rail-seam open ${resizingRail ? 'dragging' : ''}`}
             onMouseDown={startRailResize}
             onDoubleClick={() => setRailWidth(236)}
             title={isZh ? '拖拽调整侧边栏宽度（双击恢复默认）' : 'Drag to resize sidebar (double-click to reset)'}
-          />
+          >
+            <span className="dsh-lw-rail-seam-grip top" aria-hidden="true" />
+            <button
+              type="button"
+              className="dsh-lw-rail-seam-btn"
+              onMouseDown={ev => ev.stopPropagation()}
+              onDoubleClick={ev => ev.stopPropagation()}
+              onClick={ev => {
+                ev.stopPropagation()
+                setRailOpenPersisted(false)
+              }}
+              title={isZh ? '收起侧边栏' : 'Collapse Sidebar'}
+              aria-label={isZh ? '收起侧边栏' : 'Collapse Sidebar'}
+            >
+              <ChevronLeft size={12} />
+            </button>
+            <span className="dsh-lw-rail-seam-grip bottom" aria-hidden="true" />
+          </div>
           </>
-        ) : null}
+        ) : (
+          <div className="dsh-lw-rail-seam collapsed">
+            <button
+              type="button"
+              className="dsh-lw-rail-seam-btn"
+              onClick={() => setRailOpenPersisted(true)}
+              title={isZh ? '展开侧边栏' : 'Expand Sidebar'}
+              aria-label={isZh ? '展开侧边栏' : 'Expand Sidebar'}
+            >
+              <ChevronRight size={12} />
+            </button>
+          </div>
+        )}
 
         {/* Center/Right Multi-Pane Viewports + Slim Bottom Drawer */}
         <div className="dsh-lw-workspace-area">
@@ -2094,7 +2217,7 @@ export function LatexWorkbench({
                           htmlPath={snap?.build.htmlPath}
                           htmlExists={Boolean(snap?.build.htmlExists)}
                           htmlRev={state.htmlRev}
-                          theme={state.previewTheme}
+                          theme={effectivePreviewTheme}
                           translationEnabled={state.translationEnabled}
                           synctexKeybinding={pdfHtmlSyncKeybinding}
                           outline={snap?.outline ?? []}
@@ -2119,7 +2242,7 @@ export function LatexWorkbench({
                           pdfPath={snap?.build.pdfPath}
                           pdfExists={Boolean(snap?.build.pdfExists)}
                           pdfRev={state.pdfRev}
-                          theme={state.previewTheme}
+                          theme={effectivePreviewTheme}
                           translationEnabled={state.translationEnabled}
                           synctexKeybinding={pdfHtmlSyncKeybinding}
                           syncForward={state.syncForward}
@@ -2235,22 +2358,167 @@ export function LatexWorkbench({
                 ) : null}
 
                 {drawerTab === 'tools' ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div className="dsh-lw-toolbar-group">
-                      <button type="button" className="dsh-lw-btn subtle" onClick={() => { void store.runWordCount() }}><Calculator size={12} /> {tText(lang, 'wordcount')}</button>
-                      <button type="button" className="dsh-lw-btn subtle" onClick={() => { void store.runCheckCites() }}><BookOpen size={12} /> {tText(lang, 'checkcites')}</button>
-                      <button type="button" className="dsh-lw-btn subtle" onClick={() => { void store.runClean() }}><Trash2 size={12} /> {tText(lang, 'clean')}</button>
+                  <div className="dsh-lw-tools-panel">
+                    <div className="dsh-lw-toolbar-group" style={{ flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn subtle"
+                        onClick={() => { void store.runWordCount() }}
+                        title={isZh ? '运行 TeXcount 统计论文字数、标题与公式数量' : 'Run TeXcount word & math counter'}
+                      >
+                        <Calculator size={12} />
+                        <span>{isZh ? '统计字数' : 'Word Count'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn subtle"
+                        onClick={() => { void store.runCheckCites() }}
+                        title={isZh ? '运行 CheckCites 检查未使用或未定义的参考文献引用' : 'Check unused and undefined citations'}
+                      >
+                        <BookOpen size={12} />
+                        <span>{isZh ? '检查引用' : 'Check Citations'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn subtle"
+                        onClick={() => { void store.runClean() }}
+                        title={isZh ? '清理 .aux / .log / .out 等编译临时文件' : 'Clean LaTeX auxiliary files'}
+                      >
+                        <Trash2 size={12} />
+                        <span>{isZh ? '清理辅助文件' : 'Clean Aux Files'}</span>
+                      </button>
                     </div>
-                    {state.wordcount ? (
-                      <div>
-                        <strong>TeXcount:</strong> Words {state.wordcount.words} · Headers {state.wordcount.headers} · Captions {state.wordcount.captions} · Inline Math {state.wordcount.mathInline} · Display Math {state.wordcount.mathDisplay}
+
+                    {!state.wordcount && !state.checkcites ? (
+                      <div className="dsh-lw-tools-empty">
+                        {isZh
+                          ? '点击上方按钮运行字数统计（TeXcount）或参考文献引用检查（CheckCites）。'
+                          : 'Click above to run TeXcount word statistics or CheckCites citation audit.'}
                       </div>
-                    ) : null}
-                    {state.checkcites ? (
-                      <div>
-                        <strong>CheckCites:</strong> Unused ({state.checkcites.unused.length}): {state.checkcites.unused.join(', ') || 'none'} | Undefined ({state.checkcites.undefinedCites.length}): {state.checkcites.undefinedCites.join(', ') || 'none'}
+                    ) : (
+                      <div className="dsh-lw-tools-grid">
+                        {state.wordcount ? (() => {
+                          const wc = state.wordcount
+                          const totalWords = wc.words + wc.headers + wc.captions
+                          const totalMath = wc.mathInline + wc.mathDisplay
+                          return (
+                            <div className="dsh-lw-stat-card">
+                              <div className="dsh-lw-stat-head">
+                                <span className="dsh-lw-stat-title">
+                                  <Calculator size={12} />
+                                  <span>{isZh ? '字数统计' : 'Word Count'}</span>
+                                  <span className="dsh-lw-stat-sub">TeXcount</span>
+                                </span>
+                                <span className="dsh-lw-stat-pill">
+                                  {isZh ? `共 ${totalWords.toLocaleString()} 词 · ${totalMath} 公式` : `${totalWords.toLocaleString()} total · ${totalMath} math`}
+                                </span>
+                              </div>
+                              <div className="dsh-lw-stat-metrics">
+                                <div className="dsh-lw-metric-tile primary">
+                                  <span className="dsh-lw-metric-val">{wc.words.toLocaleString()}</span>
+                                  <span className="dsh-lw-metric-lbl">{isZh ? '正文字数' : 'Body Words'}</span>
+                                </div>
+                                <div className="dsh-lw-metric-tile">
+                                  <span className="dsh-lw-metric-val">{wc.headers.toLocaleString()}</span>
+                                  <span className="dsh-lw-metric-lbl">{isZh ? '标题字数' : 'Headers'}</span>
+                                </div>
+                                <div className="dsh-lw-metric-tile">
+                                  <span className="dsh-lw-metric-val">{wc.captions.toLocaleString()}</span>
+                                  <span className="dsh-lw-metric-lbl">{isZh ? '图表标题' : 'Captions'}</span>
+                                </div>
+                                <div className="dsh-lw-metric-tile">
+                                  <span className="dsh-lw-metric-val">{wc.mathInline.toLocaleString()}</span>
+                                  <span className="dsh-lw-metric-lbl">{isZh ? '行内公式' : 'Inline Math'}</span>
+                                </div>
+                                <div className="dsh-lw-metric-tile">
+                                  <span className="dsh-lw-metric-val">{wc.mathDisplay.toLocaleString()}</span>
+                                  <span className="dsh-lw-metric-lbl">{isZh ? '行间公式' : 'Display Math'}</span>
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })() : null}
+
+                        {state.checkcites ? (() => {
+                          const cc = state.checkcites
+                          const issueTotal = cc.unused.length + cc.undefinedCites.length
+                          return (
+                            <div className="dsh-lw-stat-card">
+                              <div className="dsh-lw-stat-head">
+                                <span className="dsh-lw-stat-title">
+                                  <BookOpen size={12} />
+                                  <span>{isZh ? '参考文献引用检查' : 'Citation Audit'}</span>
+                                  <span className="dsh-lw-stat-sub">CheckCites</span>
+                                </span>
+                                <span className={`dsh-lw-stat-pill ${issueTotal === 0 ? 'ok' : 'warn'}`}>
+                                  {issueTotal === 0
+                                    ? (isZh ? '全部引用正常' : 'All Citations OK')
+                                    : (isZh ? `发现 ${issueTotal} 处问题` : `${issueTotal} issue(s)`)}
+                                </span>
+                              </div>
+                              <div className="dsh-lw-cite-rows">
+                                <div className="dsh-lw-cite-row">
+                                  <span className="dsh-lw-cite-label">
+                                    {isZh ? `未使用文献 (${cc.unused.length})` : `Unused (${cc.unused.length})`}
+                                  </span>
+                                  {cc.unused.length === 0 ? (
+                                    <span className="dsh-lw-cite-ok">
+                                      <CheckCircle2 size={11} />
+                                      <span>{isZh ? '无未引用条目' : 'None'}</span>
+                                    </span>
+                                  ) : (
+                                    <div className="dsh-lw-cite-chips">
+                                      {cc.unused.map(key => (
+                                        <button
+                                          key={`u:${key}`}
+                                          type="button"
+                                          className="dsh-lw-cite-chip unused"
+                                          onClick={() => {
+                                            void navigator.clipboard?.writeText(key).catch(() => {})
+                                            store.showToast(isZh ? `已复制文献键：${key}` : `Copied cite key: ${key}`, 1600)
+                                          }}
+                                          title={isZh ? '点击复制文献键' : 'Click to copy key'}
+                                        >
+                                          {key}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="dsh-lw-cite-row">
+                                  <span className="dsh-lw-cite-label">
+                                    {isZh ? `未定义引用 (${cc.undefinedCites.length})` : `Undefined (${cc.undefinedCites.length})`}
+                                  </span>
+                                  {cc.undefinedCites.length === 0 ? (
+                                    <span className="dsh-lw-cite-ok">
+                                      <CheckCircle2 size={11} />
+                                      <span>{isZh ? '无缺失引用' : 'None'}</span>
+                                    </span>
+                                  ) : (
+                                    <div className="dsh-lw-cite-chips">
+                                      {cc.undefinedCites.map(key => (
+                                        <button
+                                          key={`m:${key}`}
+                                          type="button"
+                                          className="dsh-lw-cite-chip undef"
+                                          onClick={() => {
+                                            void navigator.clipboard?.writeText(key).catch(() => {})
+                                            store.showToast(isZh ? `已复制缺失引用键：${key}` : `Copied undefined key: ${key}`, 1600)
+                                          }}
+                                          title={isZh ? '点击复制缺失引用键' : 'Click to copy key'}
+                                        >
+                                          {key}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })() : null}
                       </div>
-                    ) : null}
+                    )}
                   </div>
                 ) : null}
               </div>
@@ -2449,7 +2717,7 @@ export function LatexWorkbench({
         const assetUrl = `${API_ROUTES.fileAsset}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(mediaPreview.path)}&t=${Math.floor(mediaPreview.mtimeMs || 0)}`
         const isImg = isImagePreviewPath(mediaPreview.path)
         const isPdf = isPdfPath(mediaPreview.path)
-        const pdfViewerUrl = `${API_ROUTES.viewerHtml}?file=${encodeURIComponent(assetUrl)}&fit=page-fit&hideToolbar=1&modal=1&theme=${encodeURIComponent(state.previewTheme)}`
+        const pdfViewerUrl = `${API_ROUTES.viewerHtml}?file=${encodeURIComponent(assetUrl)}&fit=page-fit&hideToolbar=1&modal=1&theme=${encodeURIComponent(effectivePreviewTheme)}`
         const includeSnippet = `\\includegraphics[width=\\linewidth]{${mediaPreview.relativePath}}`
         return (
           <div className="dsh-lw-modal-backdrop" onMouseDown={() => setMediaPreview(null)}>

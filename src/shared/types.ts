@@ -18,7 +18,8 @@ export interface VisiblePanes {
   pdf: boolean
 }
 
-export type PreviewTheme = 'normal' | 'dark' | 'sepia'
+export type PreviewTheme = 'auto' | 'normal' | 'dark' | 'sepia'
+export type ResolvedPreviewTheme = 'normal' | 'dark' | 'sepia'
 export type SidebarOpenMode = 'native-tabs' | 'workbench-tabs'
 export type AutoBuildMode = 'onFileChange' | 'onSave' | 'never'
 export type EditorAutoSaveMode = 'off' | 'afterDelay' | 'onFocusChange'

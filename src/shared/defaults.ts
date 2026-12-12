@@ -178,7 +178,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
     },
   ],
   'html.outDir': '.output',
-  'html.theme': 'normal',
+  'html.theme': 'auto',
   'html.viewer': 'tab',
   'htmlPdf.build.parallel.enabled': true,
 
@@ -221,7 +221,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   },
   'view.pdf.translation.enabled': true,
 
-  'view.pdf.theme': 'normal',
+  'view.pdf.theme': 'auto',
   'view.pdf.zoom': 'page-width',
   'view.pdf.invert': 0,
   'view.pdf.synctex.keybinding': 'ctrl-click',

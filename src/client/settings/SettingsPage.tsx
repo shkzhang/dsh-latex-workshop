@@ -623,11 +623,12 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
 
           <SettingRow
             label={isZh ? 'PDF 默认预览主题' : 'Default PDF Theme'}
-            desc={isZh ? '控制 PDF.js 预览页面的默认滤镜色调。' : 'Color filter for PDF.js viewport.'}
+            desc={isZh ? '控制 PDF.js 预览页面的默认滤镜色调，自动模式会随当前界面明暗主题实时切换。' : 'Color filter for PDF.js viewport. Auto adapts to the current UI theme.'}
           >
             <SegmentedPills<PreviewTheme>
               value={config['view.pdf.theme']}
               options={[
+                { value: 'auto', label: isZh ? '自动' : 'Auto' },
                 { value: 'normal', label: isZh ? '浅色' : 'Light' },
                 { value: 'dark', label: isZh ? '深色' : 'Dark' },
                 { value: 'sepia', label: isZh ? '护眼' : 'Sepia' },
@@ -638,11 +639,12 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
 
           <SettingRow
             label={isZh ? 'HTML 默认预览主题' : 'Default HTML Theme'}
-            desc={isZh ? '控制 Pandoc / make4ht HTML 预览界面的默认配色。' : 'Color scheme for HTML5 preview.'}
+            desc={isZh ? '控制 Pandoc / make4ht HTML 预览界面的默认配色，自动模式会随当前界面明暗主题实时切换。' : 'Color scheme for HTML5 preview. Auto adapts to the current UI theme.'}
           >
             <SegmentedPills<PreviewTheme>
               value={config['html.theme']}
               options={[
+                { value: 'auto', label: isZh ? '自动' : 'Auto' },
                 { value: 'normal', label: isZh ? '浅色' : 'Light' },
                 { value: 'dark', label: isZh ? '深色' : 'Dark' },
                 { value: 'sepia', label: isZh ? '护眼' : 'Sepia' },

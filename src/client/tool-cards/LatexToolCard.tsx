@@ -79,9 +79,9 @@ export function LatexToolCard(props: { block?: ToolCardBlock }) {
     const w = meta.latexWordcount
     return (
       <div className="dsh-lw-toolcard">
-        <strong>TeXcount Word Count</strong>
+        <strong>字数统计 (TeXcount)</strong>
         <div>
-          Text: <b>{w.words ?? 0}</b> · Headers: <b>{w.headers ?? 0}</b> · Captions: <b>{w.captions ?? 0}</b> · Math: <b>{(w.mathInline ?? 0) + (w.mathDisplay ?? 0)}</b>
+          正文 <b>{w.words ?? 0}</b> · 标题 <b>{w.headers ?? 0}</b> · 图表标题 <b>{w.captions ?? 0}</b> · 公式 <b>{(w.mathInline ?? 0) + (w.mathDisplay ?? 0)}</b>
         </div>
       </div>
     )

@@ -513,8 +513,16 @@ async function openPdfSource(app, url) {
   }
 }
 
+function resolveEffectiveTheme(theme) {
+  const t = theme || 'auto';
+  if (t === 'auto') {
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'normal';
+  }
+  return t;
+}
+
 function applyTheme(theme) {
-  currentTheme = theme || 'normal';
+  currentTheme = resolveEffectiveTheme(theme);
   const viewer = document.getElementById('viewer');
   const outer = document.getElementById('outerContainer');
   if (!viewer || !outer) return;
@@ -1941,7 +1949,10 @@ export function buildHtmlPreviewHead(
   }
 
   function applyTheme(t) {
-    const name = t || 'normal';
+    let name = t || 'auto';
+    if (name === 'auto') {
+      name = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'normal';
+    }
     document.documentElement.classList.remove('dsh-theme-normal', 'dsh-theme-dark', 'dsh-theme-sepia');
     document.documentElement.classList.add('dsh-theme-' + name);
     document.body.classList.remove('dsh-theme-normal', 'dsh-theme-dark', 'dsh-theme-sepia');

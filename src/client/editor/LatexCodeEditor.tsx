@@ -30,7 +30,6 @@ import {
   Percent,
   Redo2,
   Scissors,
-  Search,
   Sigma,
   Sparkles,
   Table2,
@@ -54,7 +53,7 @@ import {
   lineNumbers,
 } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands'
-import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search'
+import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { HighlightStyle, StreamLanguage, bracketMatching, foldGutter, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import {
@@ -562,6 +561,73 @@ const adaptiveLatexHighlight = HighlightStyle.define([
   { tag: [tags.bracket, tags.operator, tags.escape], class: 'cm-tex-bracket' },
 ])
 
+export interface AiTriggerCheckInput {
+  immediate?: boolean
+  isDeleteOrUndo?: boolean
+  insertedLength?: number
+  deletedLength?: number
+  prefix: string
+  beforeOnLine: string
+  afterOnLine: string
+}
+
+/**
+ * Decides whether inline AI ghost-text completion should auto-trigger on an edit.
+ * Prevents the jarring anti-pattern of firing completions immediately after Backspace/Delete,
+ * Undo/Redo, large pastes, LaTeX command/reference autocomplete, or mid-word cursor positions.
+ */
+export function shouldAutoTriggerAiCompletion(input: AiTriggerCheckInput): boolean {
+  if (input.immediate) {
+    return input.prefix.trim().length > 0
+  }
+  if (input.isDeleteOrUndo) return false
+  const inserted = input.insertedLength ?? 0
+  const deleted = input.deletedLength ?? 0
+  if (inserted === 0 && deleted > 0) return false
+  // Don't fire immediately after pasting a large block
+  if (inserted > 120) return false
+  if (input.prefix.trim().length < 4) return false
+
+  // Don't race with LaTeX command or \ref/\cite/\input autocomplete
+  if (
+    /\\[a-zA-Z@*]*$/.test(input.beforeOnLine) ||
+    /\\(?:begin|end|[a-z]*cite[a-z]*|(?:eq|page|auto|c|C|name|v)?ref\*?|input|include|subfile|includegraphics|usepackage|RequirePackage)\{[^}]*$/.test(
+      input.beforeOnLine,
+    )
+  ) {
+    return false
+  }
+
+  // Only suggest when cursor is at end-of-line or right before whitespace / closing punctuation
+  if (/^[A-Za-z0-9_\u4e00-\u9fff]/.test(input.afterOnLine)) {
+    return false
+  }
+
+  return true
+}
+
+function buildSearchPhrases(lang: PluginLang) {
+  if (lang !== 'zh') return EditorState.phrases.of({})
+  return EditorState.phrases.of({
+    Find: '查找',
+    Replace: '替换',
+    next: '下一个',
+    previous: '上一个',
+    all: '全选',
+    'match case': '区分大小写',
+    regexp: '正则',
+    'by word': '全词',
+    replace: '替换',
+    'replace all': '全部替换',
+    close: '关闭',
+    'Find/replace': '查找与替换',
+    'current match': '当前匹配',
+    'replaced $ matches': '已替换 $ 处',
+    'replaced match on line $': '已替换第 $ 行匹配',
+    'on line': '第',
+  })
+}
+
 export function LatexCodeEditor({
   workspace,
   filePath,
@@ -621,7 +687,10 @@ export function LatexCodeEditor({
   const aiErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestAiCompletionRef = useRef<(view: EditorView, immediate?: boolean) => void>(() => {})
   const [aiStatus, setAiStatus] = useState<'idle' | 'loading' | 'active' | 'error'>('idle')
+  const aiStatusRef = useRef<'idle' | 'loading' | 'active' | 'error'>('idle')
+  aiStatusRef.current = aiStatus
   const [aiErrorMsg, setAiErrorMsg] = useState<string | null>(null)
+  const [aiAnchor, setAiAnchor] = useState<{ top: number; left: number; below: boolean } | null>(null)
   const annotationsRef = useRef(annotations)
   const attentionRef = useRef(attentionHighlight)
   const flashingRef = useRef(false)
@@ -631,6 +700,7 @@ export function LatexCodeEditor({
   const completionsRef = useRef(completions)
   const wrapCompartment = useRef(new Compartment())
   const themeCompartment = useRef(new Compartment())
+  const phrasesCompartment = useRef(new Compartment())
   const lintGutterCompartment = useRef(new Compartment())
   const onViewStateChangeRef = useRef(onViewStateChange)
   const initialViewStateRef = useRef(initialViewState)
@@ -861,7 +931,54 @@ export function LatexCodeEditor({
       return null
     }
 
-    const scheduleAiCompletion = (view: EditorView, immediate = false): void => {
+    const updateAiAnchorFromView = (v: EditorView, targetPos?: number): void => {
+      const hostEl = hostRef.current
+      if (!hostEl) return
+      const pos = Math.max(0, Math.min(v.state.doc.length, targetPos ?? v.state.selection.main.head))
+      const coords = v.coordsAtPos(pos)
+      if (!coords) return
+      const hostRect = hostEl.getBoundingClientRect()
+      const relTop = coords.top - hostRect.top
+      const relBottom = coords.bottom - hostRect.top
+      const relLeft = coords.left - hostRect.left
+      const pillHeight = 26
+      const showBelow = relTop < pillHeight + 8
+      const top = showBelow
+        ? Math.min(hostRect.height - pillHeight - 4, relBottom + 5)
+        : Math.max(4, relTop - pillHeight - 5)
+      const maxLeft = Math.max(8, hostRect.width - 236)
+      const left = Math.max(8, Math.min(maxLeft, relLeft))
+      setAiAnchor({ top: Math.round(top), left: Math.round(left), below: showBelow })
+    }
+
+    const cancelPendingAiCompletion = (clearGhost = false, view?: EditorView): void => {
+      if (aiTimerRef.current) {
+        clearTimeout(aiTimerRef.current)
+        aiTimerRef.current = null
+      }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort()
+        aiAbortRef.current = null
+      }
+      aiReqIdRef.current++
+      if (clearGhost && view) {
+        const curGhost = view.state.field(ghostTextField, false)
+        if (curGhost) {
+          view.dispatch({ effects: setGhostTextEffect.of(null) })
+        }
+      }
+      if (aiStatusRef.current !== 'idle') {
+        setAiStatus('idle')
+        setAiErrorMsg(null)
+        setAiAnchor(null)
+      }
+    }
+
+    const scheduleAiCompletion = (
+      view: EditorView,
+      immediate = false,
+      editMeta?: { insertedText?: string; insertedLength?: number; deletedLength?: number; isDeleteOrUndo?: boolean },
+    ): void => {
       if (aiTimerRef.current) {
         clearTimeout(aiTimerRef.current)
         aiTimerRef.current = null
@@ -873,22 +990,28 @@ export function LatexCodeEditor({
 
       const snapPos = sel.from
       const docLen = view.state.doc.length
-      if (!immediate && snapPos < 8) return
-
       const line = view.state.doc.lineAt(snapPos)
       const beforeOnLine = line.text.slice(0, snapPos - line.from)
-      // Don't race with LaTeX command/path autocomplete when user is actively typing `\cmd` or `\ref{`
-      if (
-        !immediate &&
-        (/\\[a-zA-Z@*]*$/.test(beforeOnLine) ||
-          /\\(?:begin|end|ref|eqref|cref|cite[a-z]*|input|include|includegraphics|usepackage)\{[^}]*$/.test(beforeOnLine))
-      ) {
-        return
-      }
-
+      const afterOnLine = line.text.slice(snapPos - line.from)
       const prefix = view.state.sliceDoc(Math.max(0, snapPos - 3200), snapPos)
       const suffix = view.state.sliceDoc(snapPos, Math.min(docLen, snapPos + 1000))
-      if (!prefix.trim()) return
+
+      if (
+        !shouldAutoTriggerAiCompletion({
+          immediate,
+          isDeleteOrUndo: editMeta?.isDeleteOrUndo,
+          insertedLength: editMeta?.insertedLength ?? (immediate ? 1 : 1),
+          deletedLength: editMeta?.deletedLength ?? 0,
+          prefix,
+          beforeOnLine,
+          afterOnLine,
+        })
+      ) {
+        if (editMeta?.isDeleteOrUndo || ((editMeta?.insertedLength ?? 1) === 0 && (editMeta?.deletedLength ?? 0) > 0)) {
+          cancelPendingAiCompletion(true, view)
+        }
+        return
+      }
 
       // Instant 0ms LRU cache hit
       const cacheKey = `${prefix.slice(-160)}<<|>>${suffix.slice(0, 80)}`
@@ -897,10 +1020,14 @@ export function LatexCodeEditor({
         view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: cached }) })
         setAiStatus('active')
         setAiErrorMsg(null)
+        updateAiAnchorFromView(view, snapPos)
         return
       }
 
-      const delay = immediate ? 0 : Math.max(120, Math.min(2000, aiDebounceRef.current || 250))
+      const baseDelay = Math.max(120, Math.min(1800, aiDebounceRef.current || 220))
+      const insertedTxt = editMeta?.insertedText ?? ''
+      const isNaturalBoundary = /[\s.,;:}\]$。，；：\n]$/.test(insertedTxt)
+      const delay = immediate ? 0 : (isNaturalBoundary ? Math.max(120, Math.round(baseDelay * 0.8)) : baseDelay)
       const wsPath = workspaceRef.current
       const fPath = filePathRef.current
       const lineNum = line.number
@@ -917,14 +1044,31 @@ export function LatexCodeEditor({
         // Re-snapshot live cursor right when firing (handles fast typing gracefully)
         const firePos = activeView.state.selection.main.head
         const fireDocLen = activeView.state.doc.length
+        const fireLine = activeView.state.doc.lineAt(firePos)
+        const fireBefore = fireLine.text.slice(0, firePos - fireLine.from)
+        const fireAfter = fireLine.text.slice(firePos - fireLine.from)
         const firePrefix = activeView.state.sliceDoc(Math.max(0, firePos - 3200), firePos)
         const fireSuffix = activeView.state.sliceDoc(firePos, Math.min(fireDocLen, firePos + 1000))
+        if (
+          !immediate &&
+          !shouldAutoTriggerAiCompletion({
+            immediate: false,
+            insertedLength: 1,
+            deletedLength: 0,
+            prefix: firePrefix,
+            beforeOnLine: fireBefore,
+            afterOnLine: fireAfter,
+          })
+        ) {
+          return
+        }
         const fireCacheKey = `${firePrefix.slice(-160)}<<|>>${fireSuffix.slice(0, 80)}`
         const fireCached = aiCacheRef.current.get(fireCacheKey)
         if (fireCached) {
           activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: fireCached }) })
           setAiStatus('active')
           setAiErrorMsg(null)
+          updateAiAnchorFromView(activeView, firePos)
           return
         }
 
@@ -935,6 +1079,7 @@ export function LatexCodeEditor({
         aiAbortRef.current = ac
         setAiStatus('loading')
         setAiErrorMsg(null)
+        updateAiAnchorFromView(activeView, firePos)
 
         let latestCompletion = ''
         void latexApi
@@ -953,20 +1098,26 @@ export function LatexCodeEditor({
               if (!curView) return
               if (frame.disabled) {
                 setAiStatus('idle')
+                setAiAnchor(null)
                 return
               }
               if (frame.error) {
                 setAiStatus('error')
                 setAiErrorMsg(frame.error)
+                updateAiAnchorFromView(curView, firePos)
                 if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
                 aiErrorTimerRef.current = setTimeout(() => {
                   setAiStatus('idle')
                   setAiErrorMsg(null)
+                  setAiAnchor(null)
                 }, 4000)
                 return
               }
               if (!frame.completion) {
-                if (frame.done && !latestCompletion) setAiStatus('idle')
+                if (frame.done && !latestCompletion) {
+                  setAiStatus('idle')
+                  setAiAnchor(null)
+                }
                 return
               }
               latestCompletion = frame.completion
@@ -994,8 +1145,10 @@ export function LatexCodeEditor({
                   effects: setGhostTextEffect.of({ pos: displayPos, text: displayText }),
                 })
                 setAiStatus('active')
+                updateAiAnchorFromView(curView, displayPos)
               } else if (frame.done) {
                 setAiStatus('idle')
+                setAiAnchor(null)
               }
 
               if (frame.done && latestCompletion) {
@@ -1012,16 +1165,20 @@ export function LatexCodeEditor({
           .then(() => {
             if (!ac.signal.aborted && aiReqIdRef.current === reqId && !latestCompletion) {
               setAiStatus('idle')
+              setAiAnchor(null)
             }
           })
           .catch(err => {
             if (ac.signal.aborted || aiReqIdRef.current !== reqId) return
             setAiStatus('error')
             setAiErrorMsg(err instanceof Error ? err.message : String(err))
+            const curView = viewRef.current
+            if (curView) updateAiAnchorFromView(curView, firePos)
             if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
             aiErrorTimerRef.current = setTimeout(() => {
               setAiStatus('idle')
               setAiErrorMsg(null)
+              setAiAnchor(null)
             }, 4000)
           })
       }, delay)
@@ -1057,6 +1214,7 @@ export function LatexCodeEditor({
         ghostTextField,
         wrapCompartment.current.of(wordWrap ? EditorView.lineWrapping : []),
         themeCompartment.current.of(buildEditorTheme(fontSize, fontFamily)),
+        phrasesCompartment.current.of(buildSearchPhrases(lang)),
         Prec.highest(
           keymap.of([
             {
@@ -1071,6 +1229,7 @@ export function LatexCodeEditor({
                   effects: setGhostTextEffect.of(null),
                 })
                 setAiStatus('idle')
+                setAiAnchor(null)
                 return true
               },
             },
@@ -1088,6 +1247,11 @@ export function LatexCodeEditor({
                   effects: setGhostTextEffect.of(rest ? { pos: ghost.pos + word.length, text: rest } : null),
                 })
                 setAiStatus(rest ? 'active' : 'idle')
+                if (rest) {
+                  updateAiAnchorFromView(view, ghost.pos + word.length)
+                } else {
+                  setAiAnchor(null)
+                }
                 return true
               },
             },
@@ -1095,9 +1259,8 @@ export function LatexCodeEditor({
               key: 'Escape',
               run: view => {
                 const ghost = view.state.field(ghostTextField, false)
-                if (!ghost) return false
-                view.dispatch({ effects: setGhostTextEffect.of(null) })
-                setAiStatus('idle')
+                if (!ghost && aiStatusRef.current !== 'loading') return false
+                cancelPendingAiCompletion(true, view)
                 return true
               },
             },
@@ -1276,6 +1439,7 @@ export function LatexCodeEditor({
               view.dispatch({ effects: setGhostTextEffect.of(null) })
             }
             setAiStatus('idle')
+            setAiAnchor(null)
             onBlurRef.current?.()
             return false
           },
@@ -1310,19 +1474,33 @@ export function LatexCodeEditor({
           if (update.docChanged && !applyingExternal.current) {
             onChangeRef.current(update.state.doc.toString())
 
+            // Measure exact edit characteristics so we distinguish genuine typing from Delete/Undo
+            let insertedText = ''
+            let insertedLength = 0
+            let deletedLength = 0
+            let changeCount = 0
+            update.changes.iterChanges((fA, tA, _fB, _tB, ins) => {
+              changeCount++
+              deletedLength += Math.max(0, tA - fA)
+              const s = ins.toString()
+              insertedLength += s.length
+              if (changeCount === 1) insertedText = s
+            })
+            const isDeleteOrUndo = update.transactions.some(
+              tr =>
+                tr.isUserEvent('delete') ||
+                tr.isUserEvent('undo') ||
+                tr.isUserEvent('redo') ||
+                tr.effects.some(e => e.is(setGhostTextEffect) && e.value === null),
+            )
+
             // Instant zero-char LaTeX autocomplete trigger when typing `\`, `{`, `,`, or `/`
             const sel = update.state.selection.main
             if (sel.empty && completionStatus(update.state) === null) {
-              let insertedChar = ''
-              let changeCount = 0
-              update.changes.iterChanges((_fA, _tA, _fB, _tB, ins) => {
-                changeCount++
-                insertedChar = ins.toString()
-              })
-              if (changeCount === 1 && (insertedChar === '\\' || insertedChar === '{' || insertedChar === ',' || insertedChar === '/')) {
+              if (changeCount === 1 && (insertedText === '\\' || insertedText === '{' || insertedText === ',' || insertedText === '/')) {
                 const before = update.state.sliceDoc(Math.max(0, sel.from - 60), sel.from)
                 const shouldOpenBasic =
-                  insertedChar === '\\' ||
+                  insertedText === '\\' ||
                   /\\(?:begin|end|[a-z]*cite[a-z]*|(?:eq|page|auto|c|C|name|v)?ref\*?|usepackage|RequirePackage|input|include|subfile|includegraphics|bibliography|addbibresource)(?:\[[^\]]*\])*\{[^}]*$/.test(before)
                 if (shouldOpenBasic) {
                   queueMicrotask(() => {
@@ -1332,18 +1510,36 @@ export function LatexCodeEditor({
               }
             }
 
-            // If speculative prefix-match kept ghost text alive, keep status active without re-requesting!
+            // If speculative prefix-match kept ghost text alive, keep status active & track cursor!
             const currentGhost = update.state.field(ghostTextField, false)
             if (currentGhost && currentGhost.text) {
               setAiStatus('active')
+              updateAiAnchorFromView(update.view, currentGhost.pos)
+            } else if (isDeleteOrUndo || (insertedLength === 0 && deletedLength > 0)) {
+              cancelPendingAiCompletion(false)
             } else {
-              scheduleAiCompletion(update.view, false)
+              scheduleAiCompletion(update.view, false, {
+                insertedText,
+                insertedLength,
+                deletedLength,
+                isDeleteOrUndo,
+              })
             }
           } else if (update.selectionSet) {
             const currentGhost = update.state.field(ghostTextField, false)
             if (!currentGhost) {
-              setAiStatus(prev => (prev === 'active' ? 'idle' : prev))
+              if (aiStatusRef.current === 'loading') {
+                cancelPendingAiCompletion(false)
+              } else if (aiStatusRef.current === 'active') {
+                setAiStatus('idle')
+                setAiAnchor(null)
+              }
+            } else {
+              updateAiAnchorFromView(update.view, currentGhost.pos)
             }
+          }
+          if ((update.viewportChanged || update.geometryChanged) && aiStatusRef.current !== 'idle') {
+            updateAiAnchorFromView(update.view)
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
             refreshSelectionPopup(update.view)
@@ -1421,6 +1617,13 @@ export function LatexCodeEditor({
     const view = new EditorView({ state, parent: container })
     viewRef.current = view
 
+    const onEditorScroll = (): void => {
+      if (aiStatusRef.current !== 'idle') {
+        updateAiAnchorFromView(view)
+      }
+    }
+    view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
+
     // Restore persisted cursor & scroll position for this file when no explicit jumpTo is pending
     const savedPos = initialViewStateRef.current
     if (savedPos && !jumpTo) {
@@ -1458,6 +1661,7 @@ export function LatexCodeEditor({
       if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
       if (aiAbortRef.current) aiAbortRef.current.abort()
       flashingRef.current = false
+      view.scrollDOM.removeEventListener('scroll', onEditorScroll)
       view.destroy()
       viewRef.current = null
     }
@@ -1541,9 +1745,10 @@ export function LatexCodeEditor({
       effects: [
         wrapCompartment.current.reconfigure(wordWrap ? EditorView.lineWrapping : []),
         themeCompartment.current.reconfigure(buildEditorTheme(fontSize, fontFamily)),
+        phrasesCompartment.current.reconfigure(buildSearchPhrases(lang)),
       ],
     })
-  }, [fontSize, fontFamily, wordWrap])
+  }, [fontSize, fontFamily, wordWrap, lang])
 
   useEffect(() => {
     const view = viewRef.current
@@ -1836,23 +2041,6 @@ export function LatexCodeEditor({
 
           <div className="dsh-lw-fmt-spacer" />
 
-          {onSyncForward ? (
-            <button
-              type="button"
-              className="dsh-lw-fmt-btn"
-              onMouseDown={ev => {
-                ev.preventDefault()
-                const v = viewRef.current
-                if (!v) return
-                const sel = v.state.selection.main
-                const ln = v.state.doc.lineAt(sel.head)
-                onSyncForward(ln.number, sel.head - ln.from)
-              }}
-              title={isZh ? '同步光标位置到 PDF / HTML 预览' : 'Sync Cursor to PDF / HTML Preview'}
-            >
-              <Crosshair size={13} />
-            </button>
-          ) : null}
           {onFormat ? (
             <button
               type="button"
@@ -1863,20 +2051,6 @@ export function LatexCodeEditor({
               <Wand2 size={13} />
             </button>
           ) : null}
-          <button
-            type="button"
-            className="dsh-lw-fmt-btn"
-            onMouseDown={ev => {
-              ev.preventDefault()
-              const v = viewRef.current
-              if (v) {
-                openSearchPanel(v)
-              }
-            }}
-            title={isZh ? '当前文件内查找与替换 (⌘F)' : 'Find in File (⌘F)'}
-          >
-            <Search size={13} />
-          </button>
         </div>
       ) : null}
 
@@ -2024,15 +2198,45 @@ export function LatexCodeEditor({
 
       {aiCompletionEnabled && aiStatus !== 'idle' ? (
         <div
-          className={`dsh-lw-ai-ghost-pill ${aiStatus}`}
+          className={`dsh-lw-ai-ghost-pill ${aiStatus} ${aiAnchor ? 'anchored' : ''} ${aiAnchor?.below ? 'below' : 'above'}`}
+          style={aiAnchor ? { top: aiAnchor.top, left: aiAnchor.left } : undefined}
           title={aiErrorMsg ?? undefined}
+          onMouseDown={ev => ev.preventDefault()}
         >
-          <Sparkles size={11} />
+          <Sparkles size={11} className={aiStatus === 'loading' ? 'dsh-lw-ai-sparkle-pulse' : undefined} />
           {aiStatus === 'loading' ? (
-            <span>{lang === 'zh' ? 'AI 补全生成中…' : 'AI suggesting…'}</span>
+            <span className="dsh-lw-ai-loading-text">
+              {lang === 'zh' ? 'AI 补全中' : 'AI suggesting'}
+              <span className="dsh-lw-ai-dots" aria-hidden="true">
+                <i /><i /><i />
+              </span>
+            </span>
           ) : aiStatus === 'active' ? (
-            <span>
-              <kbd>Tab</kbd> {lang === 'zh' ? '接受' : 'Accept'} · <kbd>⌘→</kbd> {lang === 'zh' ? '逐词' : 'Word'} · <kbd>Esc</kbd>
+            <span className="dsh-lw-ai-accept-row">
+              <button
+                type="button"
+                className="dsh-lw-ai-kbd-btn"
+                onClick={() => {
+                  const v = viewRef.current
+                  if (!v) return
+                  const ghost = v.state.field(ghostTextField, false)
+                  if (!ghost || !ghost.text) return
+                  v.dispatch({
+                    changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
+                    selection: { anchor: ghost.pos + ghost.text.length },
+                    effects: setGhostTextEffect.of(null),
+                  })
+                  setAiStatus('idle')
+                  setAiAnchor(null)
+                  v.focus()
+                }}
+              >
+                <kbd>Tab</kbd> {lang === 'zh' ? '接受' : 'Accept'}
+              </button>
+              <span className="dsh-lw-ai-sep">·</span>
+              <span><kbd>⌘→</kbd> {lang === 'zh' ? '逐词' : 'Word'}</span>
+              <span className="dsh-lw-ai-sep">·</span>
+              <span><kbd>Esc</kbd></span>
             </span>
           ) : (
             <span>{lang === 'zh' ? `AI 补全异常: ${aiErrorMsg ?? ''}` : `AI error: ${aiErrorMsg ?? ''}`}</span>

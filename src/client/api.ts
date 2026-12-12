@@ -589,11 +589,75 @@ export const latexApi = {
     }),
 }
 
-function detectHostDarkTheme(): boolean {
+export function detectHostDarkTheme(): boolean {
   if (typeof document === 'undefined') return false
-  return document.documentElement.hasAttribute('data-ds-dark-theme')
-    || document.body.hasAttribute('data-ds-dark-theme')
+  if (
+    document.documentElement.hasAttribute('data-ds-dark-theme')
+    || document.body?.hasAttribute('data-ds-dark-theme')
     || document.documentElement.classList.contains('dark')
+    || document.body?.classList.contains('dark')
+    || document.documentElement.getAttribute('data-theme') === 'dark'
+  ) {
+    return true
+  }
+  if (
+    document.documentElement.getAttribute('data-theme') === 'light'
+    || document.documentElement.classList.contains('light')
+  ) {
+    return false
+  }
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+export function resolvePreviewTheme(
+  theme: PreviewTheme,
+  hostDark: boolean = detectHostDarkTheme(),
+): 'normal' | 'dark' | 'sepia' {
+  if (theme === 'auto') {
+    return hostDark ? 'dark' : 'normal'
+  }
+  if (theme === 'dark' || theme === 'sepia' || theme === 'normal') {
+    return theme
+  }
+  return hostDark ? 'dark' : 'normal'
+}
+
+export function subscribeHostDarkTheme(onChange: (dark: boolean) => void): () => void {
+  if (typeof document === 'undefined') return () => {}
+  let last = detectHostDarkTheme()
+  const check = (): void => {
+    const next = detectHostDarkTheme()
+    if (next !== last) {
+      last = next
+      onChange(next)
+    }
+  }
+  const obs = typeof MutationObserver !== 'undefined'
+    ? new MutationObserver(check)
+    : null
+  if (obs) {
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-ds-dark-theme', 'class', 'data-theme'],
+    })
+    if (document.body) {
+      obs.observe(document.body, {
+        attributes: true,
+        attributeFilter: ['data-ds-dark-theme', 'class', 'data-theme'],
+      })
+    }
+  }
+  const mq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null
+  const onMq = (): void => check()
+  mq?.addEventListener?.('change', onMq)
+  return () => {
+    obs?.disconnect()
+    mq?.removeEventListener?.('change', onMq)
+  }
 }
 
 class WorkspaceClientStore {
@@ -615,9 +679,11 @@ class WorkspaceClientStore {
   private wsConnectedOnce = false
   private restoredOpenFiles: string[] = []
   private restoredActiveFile: string | null = null
+  private hadSavedPreviewTheme = false
 
   constructor(workspace: string) {
     const saved = readPersistedLayout(workspace)
+    this.hadSavedPreviewTheme = Boolean(saved?.previewTheme)
     const initialPanes: VisiblePanes = saved?.visiblePanes
       ?? (saved?.viewMode ? viewModeToPanes(saved.viewMode) : { latex: true, html: false, pdf: true })
 
@@ -638,7 +704,7 @@ class WorkspaceClientStore {
       visiblePanes: initialPanes,
       paneWeights: normalizePaneWeights(saved?.paneWeights),
       splitRatio: saved?.splitRatio ?? 0.5,
-      previewTheme: saved?.previewTheme ?? (detectHostDarkTheme() ? 'dark' : 'normal'),
+      previewTheme: saved?.previewTheme ?? 'auto',
       translationEnabled: saved?.translationEnabled ?? false,
       composerVisible: false,
       railOpen: typeof saved?.railOpen === 'boolean' ? saved.railOpen : true,
@@ -779,6 +845,9 @@ class WorkspaceClientStore {
       this.setState(s => ({
         ...s,
         config: cfgRes.config,
+        previewTheme: this.hadSavedPreviewTheme
+          ? s.previewTheme
+          : (cfgRes.config['view.pdf.theme'] ?? 'auto'),
         snapshot: snap,
         logs: snap.recentLogs,
         completions: comps,
@@ -1393,6 +1462,7 @@ class WorkspaceClientStore {
   }
 
   setPreviewTheme(previewTheme: PreviewTheme): void {
+    this.hadSavedPreviewTheme = true
     this.setState(s => ({ ...s, previewTheme }))
     this.persistLayout()
   }
