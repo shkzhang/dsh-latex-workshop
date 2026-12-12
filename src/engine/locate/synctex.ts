@@ -115,7 +115,7 @@ export function parseSyncTexViewOutput(stdout: string, pdfFile: string): SyncTex
     v: firstBox?.v,
     width: firstBox?.width,
     height: firstBox?.height,
-    boxes: boxes.length > 0 ? boxes.slice(0, 16) : undefined,
+    boxes: boxes.length > 0 ? boxes.slice(0, 64) : undefined,
   }
 }
 

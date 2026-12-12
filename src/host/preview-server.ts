@@ -943,8 +943,17 @@ function handleSyncHighlight(msg) {
     const viewBox = pageView.viewport.viewBox || [0, 0, 612, 792];
     const vx0 = Number(viewBox[0] || 0);
     const vy1 = Number(viewBox[3] || 792);
-    const pageW = Math.max(40, pageView.div.clientWidth || 600);
-    const pageH = Math.max(40, pageView.div.clientHeight || 800);
+    const canvasWrap = pageView.div.querySelector('.canvasWrapper');
+    const offsetX = canvasWrap ? canvasWrap.offsetLeft : 0;
+    const offsetY = canvasWrap ? canvasWrap.offsetTop : 0;
+    const domW = Math.max(40, (canvasWrap && canvasWrap.clientWidth) || pageView.div.clientWidth || 600);
+    const domH = Math.max(40, (canvasWrap && canvasWrap.clientHeight) || pageView.div.clientHeight || 800);
+    const vpW = Number(pageView.viewport.width || domW);
+    const vpH = Number(pageView.viewport.height || domH);
+    const scaleX = vpW > 0 ? domW / vpW : 1;
+    const scaleY = vpH > 0 ? domH / vpH : 1;
+    const pageW = Math.max(40, pageView.div.clientWidth || domW);
+    const pageH = Math.max(40, pageView.div.clientHeight || domH);
 
     const rawBoxes = Array.isArray(msg.boxes) && msg.boxes.length > 0
       ? msg.boxes
@@ -969,29 +978,57 @@ function handleSyncHighlight(msg) {
     };
 
     if (rawBoxes.length > 0 && typeof pageView.viewport.convertToViewportRectangle === 'function') {
-      // Merge overlapping/adjacent boxes on the same baseline to keep highlights crisp
       const rects = [];
       for (const b of rawBoxes) {
+        const bw = Number(b.width || 0);
+        const bh = Math.max(7, Number(b.height || 10));
+        if (bw <= 0 && bh <= 0) continue;
         const pdfLeft = vx0 + Number(b.h || 0);
-        const pdfRight = pdfLeft + Math.max(16, Number(b.width || 0));
-        const pdfBottom = vy1 - Number(b.v || 0);
-        const pdfTop = vy1 - (Number(b.v || 0) - Math.max(10, Number(b.height || 12)));
+        const pdfRight = pdfLeft + Math.max(12, bw);
+        // SyncTeX v is baseline from top of page; H is ascender above baseline; add ~2.5pt descender padding
+        const descender = Math.min(3.2, bh * 0.28);
+        const pdfBottom = vy1 - (Number(b.v || 0) + descender);
+        const pdfTop = vy1 - (Number(b.v || 0) - bh);
         const [rx1, ry1, rx2, ry2] = pageView.viewport.convertToViewportRectangle([pdfLeft, pdfBottom, pdfRight, pdfTop]);
-        const l = Math.min(rx1, rx2) - 2;
-        const t = Math.min(ry1, ry2) - 2;
-        const w = Math.abs(rx2 - rx1) + 4;
-        const h = Math.abs(ry2 - ry1) + 4;
-        rects.push({ l, t, w, h });
+        const l = offsetX + Math.min(rx1, rx2) * scaleX;
+        const t = offsetY + Math.min(ry1, ry2) * scaleY;
+        const w = Math.abs(rx2 - rx1) * scaleX;
+        const h = Math.abs(ry2 - ry1) * scaleY;
+        if (w >= 2 && h >= 2) rects.push({ l, t, r: l + w, b: t + h, h });
       }
-      for (const r of rects) {
-        appendBox(r.l, r.t, r.w, r.h);
+      // Sort top-to-bottom within each column and merge contiguous line boxes into crisp block highlights
+      rects.sort((a, b) => (Math.abs(a.l - b.l) > 40 ? a.l - b.l : a.t - b.t));
+      const merged = [];
+      for (const rect of rects) {
+        let hit = null;
+        for (const g of merged) {
+          const horizOverlap = Math.min(g.r, rect.r) - Math.max(g.l, rect.l);
+          const sameCol = horizOverlap > 0 && Math.abs(g.l - rect.l) < 42 && Math.abs(g.r - rect.r) < 56;
+          const vGap = rect.t - g.b;
+          if (sameCol && vGap >= -g.lastH && vGap <= Math.max(16, g.lastH * 1.75)) {
+            hit = g;
+            break;
+          }
+        }
+        if (hit) {
+          hit.l = Math.min(hit.l, rect.l);
+          hit.t = Math.min(hit.t, rect.t);
+          hit.r = Math.max(hit.r, rect.r);
+          hit.b = Math.max(hit.b, rect.b);
+          hit.lastH = rect.h;
+        } else {
+          merged.push({ l: rect.l, t: rect.t, r: rect.r, b: rect.b, lastH: rect.h });
+        }
+      }
+      for (const g of merged) {
+        appendBox(g.l - 2, g.t - 1, (g.r - g.l) + 4, (g.b - g.t) + 2);
       }
     } else {
       const pdfX = vx0 + Number(msg.h ?? msg.x ?? 72);
       const pdfY = vy1 - Number(msg.v ?? msg.y ?? 100);
       const [vx, vy] = pageView.viewport.convertToViewportPoint(pdfX, pdfY);
-      const boxW = Math.min(180, Math.max(80, pageW * 0.28));
-      appendBox(vx - boxW / 2, vy - 12, boxW, 24);
+      const boxW = Math.min(180, Math.max(80, domW * 0.24));
+      appendBox(offsetX + vx * scaleX - 4, offsetY + vy * scaleY - 12, boxW, 20);
     }
 
     if (created[0]) {

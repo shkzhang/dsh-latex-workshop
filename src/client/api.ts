@@ -328,7 +328,7 @@ export const latexApi = {
     },
     signal?: AbortSignal,
   ) =>
-    fetchJson<{ completion: string; provider?: string; model?: string; disabled?: boolean; unavailable?: boolean; aborted?: boolean }>(
+    fetchJson<{ completion: string; provider?: string; model?: string; disabled?: boolean; unavailable?: boolean; aborted?: boolean; error?: string }>(
       API_ROUTES.aiComplete,
       {
         method: 'POST',
@@ -337,6 +337,62 @@ export const latexApi = {
         signal,
       },
     ),
+  aiCompleteStream: async (
+    payload: {
+      workspace: string
+      file?: string
+      prefix: string
+      suffix: string
+      line?: number
+      column?: number
+    },
+    onFrame: (frame: { completion: string; provider?: string; model?: string; done?: boolean; error?: string; disabled?: boolean }) => void,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const res = await fetch(API_ROUTES.aiComplete, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, stream: true }),
+      signal,
+    })
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`)
+    }
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('ndjson') || !res.body) {
+      const json = await res.json() as { completion?: string; provider?: string; model?: string; error?: string; disabled?: boolean }
+      onFrame({ completion: json.completion ?? '', provider: json.provider, model: json.model, done: true, error: json.error, disabled: json.disabled })
+      return
+    }
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        let nl = buf.indexOf('\n')
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (line) {
+            try {
+              onFrame(JSON.parse(line) as { completion: string; provider?: string; model?: string; done?: boolean; error?: string; disabled?: boolean })
+            } catch { /* ignore malformed frame */ }
+          }
+          nl = buf.indexOf('\n')
+        }
+      }
+      if (buf.trim()) {
+        try {
+          onFrame(JSON.parse(buf.trim()) as { completion: string; provider?: string; model?: string; done?: boolean; error?: string; disabled?: boolean })
+        } catch { /* ignore */ }
+      }
+    } finally {
+      reader.releaseLock()
+    }
+  },
   historyList: (workspace: string, file?: string) => {
     const qs = new URLSearchParams({ workspace })
     if (file) qs.set('file', file)
@@ -1046,7 +1102,7 @@ class WorkspaceClientStore {
       const target = await latexApi.synctexForward(this.state.workspace, file, line, column)
       this.setState(s => ({
         ...s,
-        syncForward: { pdfFile: target.pdfFile, page: target.page, x: target.x, y: target.y, seq: ++this.seq },
+        syncForward: { ...target, seq: ++this.seq },
       }))
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 3000)

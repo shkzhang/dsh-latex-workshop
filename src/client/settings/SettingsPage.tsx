@@ -1057,12 +1057,12 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 desc={isZh ? '输入停顿多久后触发一次虚影补全请求（延迟越短响应越快，但请求次数更多）。' : 'Idle debounce delay before requesting an inline AI suggestion.'}
               >
                 <SegmentedPills
-                  value={String(config['dsh.completion.ai.debounceMs'] ?? 450)}
+                  value={String(config['dsh.completion.ai.debounceMs'] ?? 250)}
                   options={[
-                    { value: '300', label: '300ms' },
+                    { value: '180', label: '180ms' },
+                    { value: '250', label: '250ms' },
                     { value: '450', label: '450ms' },
                     { value: '700', label: '700ms' },
-                    { value: '1000', label: '1s' },
                   ]}
                   onChange={v => setAndSave('dsh.completion.ai.debounceMs', Number(v))}
                 />

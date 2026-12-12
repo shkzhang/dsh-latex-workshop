@@ -2226,24 +2226,213 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   margin-right: 4px;
 }
 
-/* CodeMirror AI Inline Ghost Text (Cursor/VS Code Tab style) */
+/* CodeMirror VS Code IntelliSense-style LaTeX Autocomplete UI */
+.dsh-lw-editor-wrap .cm-tooltip.cm-tooltip-autocomplete {
+  border: 0.5px solid var(--lw-border-strong) !important;
+  border-radius: 9px !important;
+  background: var(--lw-bg-layer1) !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08) !important;
+  overflow: visible !important;
+  padding: 4px !important;
+  min-width: 260px;
+  max-width: 440px;
+  z-index: 60;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-tooltip.cm-tooltip-autocomplete {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.28) !important;
+}
+.dsh-lw-editor-wrap .cm-tooltip-autocomplete > ul {
+  max-height: 270px !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  font-size: 12.5px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+}
+.dsh-lw-editor-wrap .cm-tooltip-autocomplete > ul > li {
+  display: flex !important;
+  align-items: center !important;
+  gap: 7px !important;
+  padding: 4px 9px !important;
+  border-radius: 6px !important;
+  line-height: 1.45 !important;
+  color: var(--lw-fg) !important;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.dsh-lw-editor-wrap .cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: color-mix(in srgb, var(--lw-accent) 16%, transparent) !important;
+  border-color: color-mix(in srgb, var(--lw-accent) 55%, transparent) !important;
+  color: var(--lw-fg) !important;
+}
+.dsh-lw-editor-wrap .cm-completionLabel {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-editor-wrap .cm-completionMatchedText {
+  text-decoration: none !important;
+  color: var(--lw-accent) !important;
+  font-weight: 700 !important;
+}
+.dsh-lw-editor-wrap .cm-completionDetail {
+  margin-left: 8px !important;
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif) !important;
+  font-size: 11px !important;
+  font-style: normal !important;
+  color: var(--lw-fg-tertiary) !important;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-lw-editor-wrap .cm-completionIcon {
+  width: 16px !important;
+  height: 16px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  opacity: 1 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  font-style: normal !important;
+  flex-shrink: 0;
+  border-radius: 4px;
+}
+.dsh-lw-editor-wrap .cm-completionIcon:after {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+/* Purple macro cube (matching VS Code \cmd icon) */
+.dsh-lw-editor-wrap .cm-completionIcon-function {
+  color: #8b5cf6;
+  background: rgba(139, 92, 246, 0.12);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-function:after { content: "⬡"; font-size: 12px; }
+/* Curly braces {} (matching VS Code environment icon) */
+.dsh-lw-editor-wrap .cm-completionIcon-keyword {
+  color: #4f46e5;
+  background: rgba(79, 70, 229, 0.12);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-keyword:after { content: "{}"; font-size: 9.5px; letter-spacing: -0.5px; }
+/* Blue # label ref icon */
+.dsh-lw-editor-wrap .cm-completionIcon-constant {
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.12);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-constant:after { content: "#"; font-size: 11px; }
+/* Amber @ citation icon */
+.dsh-lw-editor-wrap .cm-completionIcon-variable {
+  color: #d97706;
+  background: rgba(217, 119, 6, 0.13);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-variable:after { content: "@"; font-size: 10.5px; }
+/* Emerald package icon */
+.dsh-lw-editor-wrap .cm-completionIcon-namespace {
+  color: #059669;
+  background: rgba(5, 150, 105, 0.12);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-namespace:after { content: "P"; font-size: 10px; }
+/* Slate file/path icon */
+.dsh-lw-editor-wrap .cm-completionIcon-text {
+  color: #64748b;
+  background: rgba(100, 116, 139, 0.13);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-text:after { content: "/"; font-size: 11px; }
+
+/* Side documentation card (matching VS Code IntelliSense detail popup) */
+.dsh-lw-editor-wrap .cm-completionInfo {
+  border: 0.5px solid var(--lw-border-strong) !important;
+  border-radius: 9px !important;
+  background: var(--lw-bg-layer1) !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.15) !important;
+  padding: 0 !important;
+  min-width: 220px;
+  max-width: 340px !important;
+  max-height: 270px !important;
+  overflow: auto !important;
+  margin-left: 6px !important;
+}
+.dsh-lw-comp-info-card {
+  display: flex;
+  flex-direction: column;
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif);
+  color: var(--lw-fg);
+}
+.dsh-lw-comp-info-head {
+  padding: 8px 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--lw-fg);
+  border-bottom: 0.5px solid var(--lw-border);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dsh-lw-comp-info-body {
+  padding: 8px 11px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--lw-fg-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* CodeMirror AI Inline Ghost Text (Cursor/VS Code Tab style, multi-line aware) */
 .cm-dsh-ghost-text {
-  color: var(--lw-fg-tertiary, #9ca3af);
-  opacity: 0.62;
+  color: var(--lw-fg-tertiary, #71717a);
+  opacity: 0.68;
   font-style: italic;
   pointer-events: none;
   user-select: none;
   white-space: pre-wrap;
 }
-.cm-dsh-ghost-hint {
-  display: inline-block;
-  margin-left: 6px;
-  padding: 0 4px;
-  border-radius: 3px;
+.cm-dsh-ghost-block {
+  color: var(--lw-fg-tertiary, #71717a);
+  opacity: 0.68;
+  font-style: italic;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 0 2px 0 6px;
+  line-height: inherit;
+}
+.dsh-lw-ai-ghost-pill {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
   border: 0.5px solid var(--lw-border-strong);
+  background: color-mix(in srgb, var(--lw-bg-layer1) 90%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+  font-size: 11px;
+  color: var(--lw-fg-secondary);
+  pointer-events: auto;
+  user-select: none;
+}
+.dsh-lw-ai-ghost-pill.loading {
+  color: var(--lw-accent);
+  border-color: color-mix(in srgb, var(--lw-accent) 45%, transparent);
+}
+.dsh-lw-ai-ghost-pill.error {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.4);
+}
+.dsh-lw-ai-ghost-pill kbd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  font-style: normal;
-  opacity: 0.7;
-  vertical-align: baseline;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg);
+  color: var(--lw-fg);
 }
 `

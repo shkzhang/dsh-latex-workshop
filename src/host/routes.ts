@@ -68,6 +68,14 @@ export interface DshLlmBridge {
     maxTokens?: number
     signal?: AbortSignal
   }) => Promise<{ text: string; provider: string; model: string }>
+  streamPrompt?: (opts: {
+    provider?: string
+    model?: string
+    system: string
+    userText: string
+    maxTokens?: number
+    signal?: AbortSignal
+  }) => AsyncIterable<{ delta: string; provider: string; model: string }>
 }
 
 export interface HostRouteDeps {
@@ -462,7 +470,7 @@ async function handleHttp(
     return sendJson(res, 200, result)
   }
 
-  // Completions (static + dynamic workspace \label / \cite / \input)
+  // Completions (static + dynamic workspace \label / \cite / \input / \usepackage / \newcommand)
   if (pathname === API_ROUTES.completions && method === 'GET') {
     const workspace = url.searchParams.get('workspace')
     const staticCat = deps.completionCatalog.getStaticCatalog()
@@ -471,7 +479,24 @@ async function handleHttp(
     }
     const proj = deps.workspaceManager.getOrCreate(workspace)
     const dynamicCat = deps.completionCatalog.getWorkspaceDynamicCompletions(proj.getRootFile(), proj.workspace)
-    return sendJson(res, 200, { ...staticCat, ...dynamicCat })
+    const cmdLabels = new Set(staticCat.commands.map(c => c.label))
+    const envLabels = new Set(staticCat.environments.map(e => e.label))
+    const commands = [
+      ...staticCat.commands,
+      ...dynamicCat.extraCommands.filter(c => !cmdLabels.has(c.label)),
+    ]
+    const environments = [
+      ...staticCat.environments,
+      ...dynamicCat.extraEnvironments.filter(e => !envLabels.has(e.label)),
+    ]
+    return sendJson(res, 200, {
+      ...staticCat,
+      commands,
+      environments,
+      references: dynamicCat.references,
+      citations: dynamicCat.citations,
+      files: dynamicCat.files,
+    })
   }
 
   // DSH available LLM providers & models catalog (for AI inline completion settings)
@@ -492,7 +517,7 @@ async function handleHttp(
     }
   }
 
-  // AI-driven contextual LaTeX inline ghost-text completion (Fill-in-the-Middle)
+  // AI-driven contextual LaTeX inline ghost-text completion (Fill-in-the-Middle, supports streaming NDJSON)
   if (pathname === API_ROUTES.aiComplete && method === 'POST') {
     const body = await readJsonBody<{
       workspace?: string
@@ -501,6 +526,7 @@ async function handleHttp(
       suffix?: string
       line?: number
       column?: number
+      stream?: boolean
     }>(req)
     const cfg = deps.configStore.getConfig(body.workspace)
     if (!cfg['dsh.completion.ai.enabled']) {
@@ -514,22 +540,22 @@ async function handleHttp(
     if (!rawPrefix.trim()) {
       return sendJson(res, 200, { completion: '' })
     }
-    const prefix = rawPrefix.slice(-2400)
-    const suffix = rawSuffix.slice(0, 800)
+    const prefix = rawPrefix.slice(-3200)
+    const suffix = rawSuffix.slice(0, 1000)
     const fileLabel = body.file ? path.basename(body.file) : 'document.tex'
 
     const system = [
-      'You are an inline LaTeX code completion engine (like GitHub Copilot / Cursor Tab).',
-      'Return ONLY the exact text to insert immediately at <CURSOR>.',
-      'Do NOT repeat text that already appears before <CURSOR> or after <CURSOR>.',
-      'Do NOT wrap your answer in markdown code fences, quotes, or explanations.',
-      'Keep completions concise (at most 1-3 lines, idiomatic academic LaTeX, valid syntax and balanced braces/environments).',
-      'If no helpful continuation exists, return an empty string.',
+      'You are a fast, high-precision inline LaTeX paper autocomplete engine (like GitHub Copilot / Cursor Tab).',
+      'Predict the exact continuation to insert at <<<CURSOR>>> given the surrounding paper context.',
+      'Rules:',
+      '1. Output ONLY the exact text to insert at <<<CURSOR>>>. Never repeat any characters from the end of BEFORE_CURSOR or start of AFTER_CURSOR.',
+      '2. If the cursor is mid-word (e.g. "How"), seamlessly finish that word first (e.g. "ever, ...").',
+      '3. Keep output natural, scholarly, and concise (1-4 sentences or a complete LaTeX equation/block matching the paper tone and notation).',
+      '4. Never wrap output in markdown fences, quotes, XML tags, or commentary.',
     ].join('\n')
 
     const userText = [
       `File: ${fileLabel}${body.line ? ` (line ${body.line})` : ''}`,
-      'Complete the LaTeX text at <CURSOR>:',
       '<<<BEFORE_CURSOR>>>',
       prefix,
       '<<<CURSOR>>>',
@@ -540,14 +566,72 @@ async function handleHttp(
     const ac = new AbortController()
     const onClose = () => ac.abort()
     req.on('close', onClose)
-    const timer = setTimeout(() => ac.abort(), 9000)
+    const timer = setTimeout(() => ac.abort(), 18000)
+
+    if (body.stream && typeof deps.dshLlm.streamPrompt === 'function') {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+      })
+      let rawAcc = ''
+      let lastSent = ''
+      let usedProvider = cfg['dsh.completion.ai.provider'] || ''
+      let usedModel = cfg['dsh.completion.ai.model'] || ''
+      try {
+        for await (const chunk of deps.dshLlm.streamPrompt({
+          provider: cfg['dsh.completion.ai.provider'] || undefined,
+          model: cfg['dsh.completion.ai.model'] || undefined,
+          system,
+          userText,
+          maxTokens: 180,
+          signal: ac.signal,
+        })) {
+          if (ac.signal.aborted) break
+          rawAcc += chunk.delta
+          if (chunk.provider) usedProvider = chunk.provider
+          if (chunk.model) usedModel = chunk.model
+          const cleaned = sanitizeAiCompletion(rawAcc, prefix, suffix)
+          if (cleaned && cleaned !== lastSent) {
+            lastSent = cleaned
+            res.write(`${JSON.stringify({ completion: cleaned, provider: usedProvider, model: usedModel, done: false })}\n`)
+          }
+          // Stop early once we have a clean complete multi-line or paragraph block
+          if (rawAcc.length >= 460 || rawAcc.split('\n').length > 7) {
+            ac.abort()
+            break
+          }
+        }
+        const finalClean = sanitizeAiCompletion(rawAcc, prefix, suffix)
+        if (!res.writableEnded) {
+          res.write(`${JSON.stringify({ completion: finalClean, provider: usedProvider, model: usedModel, done: true })}\n`)
+          res.end()
+        }
+      } catch (err) {
+        if (!res.writableEnded) {
+          res.write(
+            `${JSON.stringify({
+              completion: lastSent,
+              done: true,
+              error: ac.signal.aborted ? undefined : (err instanceof Error ? err.message : String(err)),
+            })}\n`,
+          )
+          res.end()
+        }
+      } finally {
+        clearTimeout(timer)
+        req.off('close', onClose)
+      }
+      return
+    }
+
     try {
       const resp = await deps.dshLlm.runPrompt({
         provider: cfg['dsh.completion.ai.provider'] || undefined,
         model: cfg['dsh.completion.ai.model'] || undefined,
         system,
         userText,
-        maxTokens: 160,
+        maxTokens: 180,
         signal: ac.signal,
       })
       const completion = sanitizeAiCompletion(resp.text, prefix, suffix)

@@ -269,7 +269,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'dsh.completion.ai.enabled': false,
   'dsh.completion.ai.provider': '',
   'dsh.completion.ai.model': '',
-  'dsh.completion.ai.debounceMs': 450,
+  'dsh.completion.ai.debounceMs': 250,
 
   extra: {},
 }

@@ -65,6 +65,27 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
     return { providers, available: true }
   }
 
+  const resolveProviderModel = async (
+    rawProvider?: string,
+    rawModel?: string,
+  ): Promise<{ provider: string; model: string }> => {
+    let provider = (rawProvider ?? '').trim()
+    let model = (rawModel ?? '').trim()
+    if (!provider || !model) {
+      const catalog = await listProviders(false)
+      const firstWithModel = catalog.providers.find(p => p.models.length > 0)
+      if (firstWithModel) {
+        if (!provider) provider = firstWithModel.id
+        if (!model) {
+          const matchingProv = catalog.providers.find(p => p.id === provider) ?? firstWithModel
+          model = matchingProv.models[0]?.id ?? ''
+          provider = matchingProv.id
+        }
+      }
+    }
+    return { provider, model }
+  }
+
   const runPrompt = async (opts: {
     provider?: string
     model?: string
@@ -78,21 +99,7 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
       throw new Error('DSH LLM service is not available.')
     }
 
-    let provider = (opts.provider ?? '').trim()
-    let model = (opts.model ?? '').trim()
-
-    if (!provider || !model) {
-      const catalog = await listProviders(false)
-      const firstWithModel = catalog.providers.find(p => p.models.length > 0)
-      if (firstWithModel) {
-        if (!provider) provider = firstWithModel.id
-        if (!model) {
-          const matchingProv = catalog.providers.find(p => p.id === provider) ?? firstWithModel
-          model = matchingProv.models[0]?.id ?? ''
-          provider = matchingProv.id
-        }
-      }
-    }
+    const { provider, model } = await resolveProviderModel(opts.provider, opts.model)
 
     if (typeof llm.stream === 'function' && provider && model) {
       let text = ''
@@ -106,7 +113,7 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
             content: [{ type: 'text', text: opts.userText }],
           },
         ],
-        maxTokens: opts.maxTokens ?? 160,
+        maxTokens: opts.maxTokens ?? 180,
         purpose: 'session-title',
         signal: opts.signal,
       })
@@ -130,7 +137,7 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
           { role: 'system', content: opts.system },
           { role: 'user', content: opts.userText },
         ],
-        maxTokens: opts.maxTokens ?? 160,
+        maxTokens: opts.maxTokens ?? 180,
       })
       return { text: resp?.text ?? resp?.content ?? '', provider, model }
     }
@@ -138,9 +145,58 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
     throw new Error('DSH LLM service does not expose stream() or complete() method.')
   }
 
+  async function* streamPrompt(opts: {
+    provider?: string
+    model?: string
+    system: string
+    userText: string
+    maxTokens?: number
+    signal?: AbortSignal
+  }): AsyncIterable<{ delta: string; provider: string; model: string }> {
+    const llm = getLlm()
+    if (!llm) {
+      throw new Error('DSH LLM service is not available.')
+    }
+    const { provider, model } = await resolveProviderModel(opts.provider, opts.model)
+    if (typeof llm.stream === 'function' && provider && model) {
+      const stream = llm.stream({
+        provider,
+        model,
+        system: opts.system,
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: opts.userText }],
+          },
+        ],
+        maxTokens: opts.maxTokens ?? 180,
+        purpose: 'session-title',
+        signal: opts.signal,
+      })
+      for await (const chunk of stream) {
+        if (opts.signal?.aborted) break
+        const delta =
+          chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string'
+            ? chunk.text
+            : chunk && typeof chunk.delta === 'string'
+              ? chunk.delta
+              : ''
+        if (delta) {
+          yield { delta, provider, model }
+        }
+      }
+      return
+    }
+    const res = await runPrompt(opts)
+    if (res.text) {
+      yield { delta: res.text, provider: res.provider, model: res.model }
+    }
+  }
+
   return {
     listProviders,
     runPrompt,
+    streamPrompt,
   }
 }
 

@@ -174,10 +174,56 @@ describe('SyncTeX multi-box parsing, Outline numbering, Custom PATH & Path compl
     expect(sanitizeAiCompletion('   \n  ', 'abc', 'def')).toBe('')
   })
 
+  it('loads real LaTeX-Workshop macros, environments, math symbols, and user macros (not \\0/\\1 indices)', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-cat-'))
+    try {
+      const mainTex = path.join(tmpDir, 'main.tex')
+      fs.writeFileSync(
+        mainTex,
+        [
+          '\\documentclass{article}',
+          '\\usepackage{tikz}',
+          '\\newcommand{\\myscore}[1]{\\mathcal{S}(#1)}',
+          '\\DeclareMathOperator{\\myop}{MyOp}',
+          '\\begin{document}',
+          '\\section{Intro}\\label{sec:intro}',
+          '\\end{document}',
+        ].join('\n'),
+      )
+
+      const catalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
+      const stat = catalog.getStaticCatalog()
+      const cmdLabels = new Set(stat.commands.map(c => c.label))
+      const envLabels = new Set(stat.environments.map(e => e.label))
+
+      expect(cmdLabels.has('\\0')).toBe(false)
+      expect(cmdLabels.has('\\begin')).toBe(true)
+      expect(cmdLabels.has('\\beta')).toBe(true)
+      expect(cmdLabels.has('\\because')).toBe(true)
+      expect(cmdLabels.has('\\between')).toBe(true)
+      expect(envLabels.has('abstract')).toBe(true)
+      expect(envLabels.has('align')).toBe(true)
+
+      const beginEntry = stat.commands.find(c => c.label === '\\begin')
+      expect(beginEntry?.triggerSuggest).toBe(true)
+      expect(beginEntry?.documentation).toContain('From package:')
+
+      const dyn = catalog.getWorkspaceDynamicCompletions(mainTex, tmpDir)
+      const extraCmdLabels = new Set(dyn.extraCommands.map(c => c.label))
+      expect(extraCmdLabels.has('\\myscore{}')).toBe(true)
+      expect(extraCmdLabels.has('\\myop')).toBe(true)
+      expect(dyn.references[0]?.label).toBe('sec:intro')
+      expect(dyn.references[0]?.detail).toContain('main.tex:')
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('generates syntactically valid PDF & HTML preview scripts with context menus', () => {
     const pdfScript = buildPdfViewerBridgeScript()
     expect(pdfScript).toContain('dsh-lw-iframe-ctx')
     expect(pdfScript).toContain('convertToViewportRectangle')
+    expect(pdfScript).toContain('canvasWrapper')
     const pdfBodyWithoutImport = pdfScript.replace(/^\s*import\s+[^;]+;\s*/m, '')
     expect(() => new Function(pdfBodyWithoutImport)).not.toThrow()
 
@@ -240,6 +286,11 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
           provider: opts.provider || 'deepseek',
           model: opts.model || 'deepseek-chat',
         }
+      },
+      streamPrompt: async function* (opts) {
+        llmCalls.push({ provider: opts.provider, model: opts.model, userText: opts.userText })
+        yield { delta: 'ever, the predictive ', provider: opts.provider || 'deepseek', model: opts.model || 'deepseek-chat' }
+        yield { delta: 'value of a modality.', provider: opts.provider || 'deepseek', model: opts.model || 'deepseek-chat' }
       },
     }
 
@@ -345,6 +396,27 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
     expect(llmCalls).toHaveLength(1)
     expect(llmCalls[0]!.provider).toBe('deepseek')
     expect(llmCalls[0]!.model).toBe('deepseek-chat')
+
+    // Streaming NDJSON AI completion should yield progressive frames
+    const streamRes = await fetch(`${baseUrl}${API_ROUTES.aiComplete}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: tmpWs,
+        file: path.join(tmpWs, 'main.tex'),
+        prefix: 'How',
+        suffix: '',
+        stream: true,
+      }),
+    })
+    expect(streamRes.status).toBe(200)
+    expect(streamRes.headers.get('content-type')).toContain('application/x-ndjson')
+    const ndjsonLines = (await streamRes.text()).trim().split('\n').map(l => JSON.parse(l) as { completion: string; done: boolean })
+    expect(ndjsonLines.length).toBeGreaterThanOrEqual(2)
+    expect(ndjsonLines[0]!.done).toBe(false)
+    expect(ndjsonLines[0]!.completion).toContain('ever,')
+    expect(ndjsonLines[ndjsonLines.length - 1]!.done).toBe(true)
+    expect(ndjsonLines[ndjsonLines.length - 1]!.completion).toBe('ever, the predictive value of a modality.')
   })
 
   it('clears stale LaTeX build diagnostics immediately when a file is edited', async () => {

@@ -289,6 +289,9 @@ export interface CompletionEntry {
   kind: 'command' | 'environment' | 'package' | 'citation' | 'reference' | 'symbol' | 'snippet' | 'file'
   detail?: string
   documentation?: string
+  packageName?: string
+  triggerSuggest?: boolean
+  boost?: number
 }
 
 export interface TranslationRequestPayload {

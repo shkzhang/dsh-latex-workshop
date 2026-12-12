@@ -43,6 +43,7 @@ import {
   closeBrackets,
   closeBracketsKeymap,
   completionStatus,
+  startCompletion,
   type Completion,
   type CompletionContext,
   type CompletionResult,
@@ -132,18 +133,73 @@ class GhostTextWidget extends WidgetType {
   }
 }
 
-const ghostTextField = StateField.define<{ pos: number; text: string } | null>({
+class GhostTextBlockWidget extends WidgetType {
+  constructor(private readonly text: string) {
+    super()
+  }
+  override eq(other: GhostTextBlockWidget): boolean {
+    return other.text === this.text
+  }
+  override toDOM(): HTMLElement {
+    const div = document.createElement('div')
+    div.className = 'cm-dsh-ghost-block'
+    div.textContent = this.text
+    div.setAttribute('aria-hidden', 'true')
+    return div
+  }
+  override ignoreEvent(): boolean {
+    return true
+  }
+}
+
+const ghostTextField = StateField.define<{ pos: number; lineEnd: number; text: string } | null>({
   create: () => null,
   update(value, tr) {
     let explicit = false
     let next = value
     for (const eff of tr.effects) {
       if (eff.is(setGhostTextEffect)) {
-        next = eff.value
+        if (eff.value && eff.value.text) {
+          const safePos = Math.max(0, Math.min(tr.state.doc.length, eff.value.pos))
+          next = {
+            pos: safePos,
+            lineEnd: tr.state.doc.lineAt(safePos).to,
+            text: eff.value.text,
+          }
+        } else {
+          next = null
+        }
         explicit = true
       }
     }
-    if (!explicit && (tr.docChanged || tr.selection)) {
+    if (explicit) return next
+
+    // Speculative prefix-match continuation: if user types exact prefix of current ghost text,
+    // advance pos & slice remaining ghost text at 0ms latency instead of clearing!
+    if (next && tr.docChanged) {
+      let changeCount = 0
+      let matchedNext: { pos: number; lineEnd: number; text: string } | null = null
+      let matched = false
+      tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+        changeCount++
+        if (changeCount === 1 && fromA === next!.pos && toA === next!.pos) {
+          const typed = inserted.toString()
+          if (typed.length > 0 && next!.text.startsWith(typed)) {
+            const remaining = next!.text.slice(typed.length)
+            const newPos = next!.pos + typed.length
+            matchedNext = remaining.length > 0
+              ? { pos: newPos, lineEnd: tr.state.doc.lineAt(newPos).to, text: remaining }
+              : null
+            matched = true
+          }
+        }
+      })
+      if (matched && changeCount === 1) {
+        return matchedNext
+      }
+    }
+
+    if (tr.docChanged || tr.selection) {
       return null
     }
     return next
@@ -151,11 +207,50 @@ const ghostTextField = StateField.define<{ pos: number; text: string } | null>({
   provide: f =>
     EditorView.decorations.from(f, val => {
       if (!val || !val.text) return Decoration.none
-      return Decoration.set([
-        Decoration.widget({ widget: new GhostTextWidget(val.text), side: 1 }).range(val.pos),
-      ])
+      const nlIdx = val.text.indexOf('\n')
+      if (nlIdx < 0) {
+        return Decoration.set([
+          Decoration.widget({ widget: new GhostTextWidget(val.text), side: 1 }).range(val.pos),
+        ])
+      }
+      const firstLine = val.text.slice(0, nlIdx)
+      const restLines = val.text.slice(nlIdx + 1)
+      const decos = []
+      if (firstLine) {
+        decos.push(Decoration.widget({ widget: new GhostTextWidget(firstLine), side: 1 }).range(val.pos))
+      }
+      if (restLines) {
+        decos.push(Decoration.widget({ widget: new GhostTextBlockWidget(restLines), side: 1, block: true }).range(val.lineEnd))
+      }
+      return decos.length > 0 ? Decoration.set(decos, true) : Decoration.none
     }),
 })
+
+function buildCompletionInfo(detail?: string, doc?: string): (() => Node) | undefined {
+  if (!detail && !doc) return undefined
+  return () => {
+    const card = document.createElement('div')
+    card.className = 'dsh-lw-comp-info-card'
+    if (detail) {
+      const head = document.createElement('div')
+      head.className = 'dsh-lw-comp-info-head'
+      head.textContent = detail
+      card.appendChild(head)
+    }
+    if (doc) {
+      const body = document.createElement('div')
+      body.className = 'dsh-lw-comp-info-body'
+      body.textContent = doc
+      card.appendChild(body)
+    }
+    return card
+  }
+}
+
+function nextWordChunk(text: string): string {
+  const m = /^(\s*\S+|\s+)/.exec(text)
+  return m ? m[0] : text.slice(0, 1)
+}
 
 function hasMatchingEndEnvAhead(docText: string, fromPos: number, envName: string): boolean {
   const escaped = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -168,17 +263,25 @@ function hasMatchingEndEnvAhead(docText: string, fromPos: number, envName: strin
   return !firstBegin || firstEnd.index < firstBegin.index
 }
 
-function applyCommandSnippet(view: EditorView, snippet: string, from: number, to: number): void {
+function applyCommandSnippet(
+  view: EditorView,
+  snippet: string,
+  from: number,
+  to: number,
+  triggerSuggestAfter = false,
+): void {
   let cursorOffset: number | null = null
-  const rendered = snippet.replace(/\$\{(\d+)(?::([^}]*))?\}|\$(\d+)/g, (_m, g1, defVal, g3) => {
-    const idx = g1 || g3
-    const replacement = typeof defVal === 'string' ? defVal : ''
-    if (idx === '1' && cursorOffset === null) {
-      // Mark cursor position using a temporary sentinel
-      return `\u0000${replacement}`
-    }
-    return replacement
-  })
+  const rendered = snippet
+    .replace(/\$\{\d+:\$\{TM_SELECTED_TEXT\}\}/g, '')
+    .replace(/\$\{(\d+)(?::([^}]*))?\}|\$(\d+)/g, (_m, g1, defVal, g3) => {
+      const idx = g1 || g3
+      const replacement = typeof defVal === 'string' ? defVal : ''
+      if ((idx === '1' || idx === '0') && cursorOffset === null) {
+        cursorOffset = 0
+        return `\u0000${replacement}`
+      }
+      return replacement
+    })
   const sentinelIdx = rendered.indexOf('\u0000')
   const cleanText = sentinelIdx >= 0 ? rendered.replace('\u0000', '') : rendered
   const anchor = sentinelIdx >= 0 ? from + sentinelIdx : from + cleanText.length
@@ -186,6 +289,11 @@ function applyCommandSnippet(view: EditorView, snippet: string, from: number, to
     changes: { from, to, insert: cleanText },
     selection: { anchor },
   })
+  if (triggerSuggestAfter) {
+    queueMicrotask(() => {
+      startCompletion(view)
+    })
+  }
 }
 
 const attentionField = StateField.define<DecorationSet>({
@@ -306,7 +414,7 @@ export function LatexCodeEditor({
   wordWrap = true,
   syncKeybinding = 'ctrl-click',
   aiCompletionEnabled = false,
-  aiCompletionDebounceMs = 450,
+  aiCompletionDebounceMs = 250,
   diagnostics,
   completions,
   jumpTo,
@@ -343,6 +451,12 @@ export function LatexCodeEditor({
   const aiDebounceRef = useRef(aiCompletionDebounceMs)
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const aiAbortRef = useRef<AbortController | null>(null)
+  const aiCacheRef = useRef<Map<string, string>>(new Map())
+  const aiReqIdRef = useRef(0)
+  const aiErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const requestAiCompletionRef = useRef<(view: EditorView, immediate?: boolean) => void>(() => {})
+  const [aiStatus, setAiStatus] = useState<'idle' | 'loading' | 'active' | 'error'>('idle')
+  const [aiErrorMsg, setAiErrorMsg] = useState<string | null>(null)
   const annotationsRef = useRef(annotations)
   const attentionRef = useRef(attentionHighlight)
   const flashingRef = useRef(false)
@@ -426,29 +540,33 @@ export function LatexCodeEditor({
 
     const completionSource = (context: CompletionContext): CompletionResult | null => {
       const comps = completionsRef.current
-      const before = context.state.sliceDoc(Math.max(0, context.pos - 80), context.pos)
+      const before = context.state.sliceDoc(Math.max(0, context.pos - 100), context.pos)
 
-      const citeMatch = /\\(?:[a-z]*cite[a-z]*)\{([^}]*)$/.exec(before)
+      const citeMatch = /\\(?:[a-z]*cite[a-z]*)(?:\[[^\]]*\])*\{([^}]*)$/.exec(before)
       if (citeMatch) {
         const part = citeMatch[1].split(',').pop() ?? ''
         return {
           from: context.pos - part.length,
-          options: comps.citations.map(c => ({
+          validFor: /^[^},]*$/,
+          options: comps.citations.map((c): Completion => ({
             label: c.label,
             detail: c.detail,
-            info: c.documentation,
+            info: buildCompletionInfo(c.label, c.documentation || c.detail),
             type: 'variable',
           })),
         }
       }
 
-      const refMatch = /\\(?:eq|page|auto|c|C)?ref\{([^}]*)$/.exec(before)
+      const refMatch = /\\(?:eq|page|auto|c|C|name|v)?ref\*?\{([^}]*)$/.exec(before)
       if (refMatch) {
+        const part = refMatch[1].split(',').pop() ?? ''
         return {
-          from: context.pos - refMatch[1].length,
-          options: comps.references.map(r => ({
+          from: context.pos - part.length,
+          validFor: /^[^},]*$/,
+          options: comps.references.map((r): Completion => ({
             label: r.label,
             detail: r.detail,
+            info: buildCompletionInfo(`\\ref{${r.label}}  (${r.detail ?? ''})`, r.documentation),
             type: 'constant',
           })),
         }
@@ -459,9 +577,15 @@ export function LatexCodeEditor({
         const isBegin = envMatch[1] === 'begin'
         return {
           from: context.pos - envMatch[2].length,
+          validFor: /^[^}]*$/,
           options: comps.environments.map((e): Completion => ({
             label: e.label,
-            detail: e.detail,
+            detail: e.packageName ? e.packageName : undefined,
+            info: buildCompletionInfo(
+              e.detail || `\\begin{${e.label}} ... \\end{${e.label}}`,
+              e.documentation || `Environment ${e.label}.`,
+            ),
+            boost: e.boost ?? 0,
             type: 'keyword',
             apply: (view, _completion, from, to) => {
               const afterChar = view.state.sliceDoc(to, to + 1)
@@ -502,9 +626,11 @@ export function LatexCodeEditor({
         const part = pkgMatch[1].split(',').pop() ?? ''
         return {
           from: context.pos - part.length,
-          options: comps.packages.map(p => ({
+          validFor: /^[^},]*$/,
+          options: comps.packages.map((p): Completion => ({
             label: p.label,
             detail: p.detail,
+            info: buildCompletionInfo(`\\usepackage{${p.label}}`, p.documentation || p.detail),
             type: 'namespace',
           })),
         }
@@ -529,9 +655,11 @@ export function LatexCodeEditor({
         })
         return {
           from: context.pos - part.length,
-          options: sorted.map(f => ({
+          validFor: /^[^},]*$/,
+          options: sorted.map((f): Completion => ({
             label: f.label,
             detail: f.detail,
+            info: buildCompletionInfo(f.label, f.documentation),
             type: 'text',
             boost: wantedDetails.has(f.detail ?? '') ? 20 : 0,
             apply: f.insertText ?? f.label,
@@ -539,23 +667,195 @@ export function LatexCodeEditor({
         }
       }
 
-      const cmdMatch = /\\([a-zA-Z@]*)$/.exec(before)
-      if (cmdMatch && (cmdMatch[1].length >= 1 || context.explicit)) {
+      // Trigger immediately on bare `\` (0 or more chars after `\`), matching VS Code LaTeX-Workshop!
+      const cmdMatch = /\\([a-zA-Z@*]*)$/.exec(before)
+      if (cmdMatch) {
         return {
           from: context.pos - cmdMatch[1].length - 1,
+          validFor: /^\\[a-zA-Z@*]*$/,
           options: comps.commands.map((c): Completion => ({
             label: c.label,
             detail: c.detail,
+            info: buildCompletionInfo(c.detail || c.label, c.documentation),
+            boost: c.boost ?? 0,
             type: 'function',
-            apply: c.insertText
-              ? (view, _completion, from, to) => applyCommandSnippet(view, c.insertText!, from, to)
-              : c.label,
+            apply: (view, _completion, from, to) => {
+              applyCommandSnippet(view, c.insertText || c.label, from, to, Boolean(c.triggerSuggest))
+            },
           })),
         }
       }
 
       return null
     }
+
+    const scheduleAiCompletion = (view: EditorView, immediate = false): void => {
+      if (aiTimerRef.current) {
+        clearTimeout(aiTimerRef.current)
+        aiTimerRef.current = null
+      }
+      if (!aiEnabledRef.current || !workspaceRef.current) return
+      const sel = view.state.selection.main
+      if (!sel.empty) return
+      if (!immediate && completionStatus(view.state) !== null) return
+
+      const snapPos = sel.from
+      const docLen = view.state.doc.length
+      if (!immediate && snapPos < 8) return
+
+      const line = view.state.doc.lineAt(snapPos)
+      const beforeOnLine = line.text.slice(0, snapPos - line.from)
+      // Don't race with LaTeX command/path autocomplete when user is actively typing `\cmd` or `\ref{`
+      if (
+        !immediate &&
+        (/\\[a-zA-Z@*]*$/.test(beforeOnLine) ||
+          /\\(?:begin|end|ref|eqref|cref|cite[a-z]*|input|include|includegraphics|usepackage)\{[^}]*$/.test(beforeOnLine))
+      ) {
+        return
+      }
+
+      const prefix = view.state.sliceDoc(Math.max(0, snapPos - 3200), snapPos)
+      const suffix = view.state.sliceDoc(snapPos, Math.min(docLen, snapPos + 1000))
+      if (!prefix.trim()) return
+
+      // Instant 0ms LRU cache hit
+      const cacheKey = `${prefix.slice(-160)}<<|>>${suffix.slice(0, 80)}`
+      const cached = aiCacheRef.current.get(cacheKey)
+      if (cached) {
+        view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: cached }) })
+        setAiStatus('active')
+        setAiErrorMsg(null)
+        return
+      }
+
+      const delay = immediate ? 0 : Math.max(120, Math.min(2000, aiDebounceRef.current || 250))
+      const wsPath = workspaceRef.current
+      const fPath = filePathRef.current
+      const lineNum = line.number
+      const colNum = snapPos - line.from
+      const reqId = ++aiReqIdRef.current
+
+      aiTimerRef.current = setTimeout(() => {
+        aiTimerRef.current = null
+        const activeView = viewRef.current
+        if (!activeView || !aiEnabledRef.current || aiReqIdRef.current !== reqId) return
+        if (!activeView.state.selection.main.empty) return
+        if (!immediate && completionStatus(activeView.state) !== null) return
+
+        // Re-snapshot live cursor right when firing (handles fast typing gracefully)
+        const firePos = activeView.state.selection.main.head
+        const fireDocLen = activeView.state.doc.length
+        const firePrefix = activeView.state.sliceDoc(Math.max(0, firePos - 3200), firePos)
+        const fireSuffix = activeView.state.sliceDoc(firePos, Math.min(fireDocLen, firePos + 1000))
+        const fireCacheKey = `${firePrefix.slice(-160)}<<|>>${fireSuffix.slice(0, 80)}`
+        const fireCached = aiCacheRef.current.get(fireCacheKey)
+        if (fireCached) {
+          activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: fireCached }) })
+          setAiStatus('active')
+          setAiErrorMsg(null)
+          return
+        }
+
+        if (aiAbortRef.current) {
+          aiAbortRef.current.abort()
+        }
+        const ac = new AbortController()
+        aiAbortRef.current = ac
+        setAiStatus('loading')
+        setAiErrorMsg(null)
+
+        let latestCompletion = ''
+        void latexApi
+          .aiCompleteStream(
+            {
+              workspace: wsPath,
+              file: fPath,
+              prefix: firePrefix,
+              suffix: fireSuffix,
+              line: lineNum,
+              column: colNum,
+            },
+            frame => {
+              if (ac.signal.aborted || aiReqIdRef.current !== reqId) return
+              const curView = viewRef.current
+              if (!curView) return
+              if (frame.disabled) {
+                setAiStatus('idle')
+                return
+              }
+              if (frame.error) {
+                setAiStatus('error')
+                setAiErrorMsg(frame.error)
+                if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
+                aiErrorTimerRef.current = setTimeout(() => {
+                  setAiStatus('idle')
+                  setAiErrorMsg(null)
+                }, 4000)
+                return
+              }
+              if (!frame.completion) {
+                if (frame.done && !latestCompletion) setAiStatus('idle')
+                return
+              }
+              latestCompletion = frame.completion
+
+              // Even if the user kept typing matching characters while tokens were streaming,
+              // reconcile against the live cursor position seamlessly!
+              const curSel = curView.state.selection.main
+              if (!curSel.empty) return
+              let displayPos = firePos
+              let displayText = frame.completion
+              if (curSel.head > firePos) {
+                const typedSinceFire = curView.state.sliceDoc(firePos, curSel.head)
+                if (frame.completion.startsWith(typedSinceFire)) {
+                  displayPos = curSel.head
+                  displayText = frame.completion.slice(typedSinceFire.length)
+                } else {
+                  return
+                }
+              } else if (curSel.head !== firePos) {
+                return
+              }
+
+              if (displayText) {
+                curView.dispatch({
+                  effects: setGhostTextEffect.of({ pos: displayPos, text: displayText }),
+                })
+                setAiStatus('active')
+              } else if (frame.done) {
+                setAiStatus('idle')
+              }
+
+              if (frame.done && latestCompletion) {
+                const cache = aiCacheRef.current
+                cache.set(fireCacheKey, latestCompletion)
+                if (cache.size > 32) {
+                  const firstKey = cache.keys().next().value
+                  if (firstKey !== undefined) cache.delete(firstKey)
+                }
+              }
+            },
+            ac.signal,
+          )
+          .then(() => {
+            if (!ac.signal.aborted && aiReqIdRef.current === reqId && !latestCompletion) {
+              setAiStatus('idle')
+            }
+          })
+          .catch(err => {
+            if (ac.signal.aborted || aiReqIdRef.current !== reqId) return
+            setAiStatus('error')
+            setAiErrorMsg(err instanceof Error ? err.message : String(err))
+            if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
+            aiErrorTimerRef.current = setTimeout(() => {
+              setAiStatus('idle')
+              setAiErrorMsg(null)
+            }, 4000)
+          })
+      }, delay)
+    }
+
+    requestAiCompletionRef.current = scheduleAiCompletion
 
     const state = EditorState.create({
       doc: content,
@@ -571,7 +871,13 @@ export function LatexCodeEditor({
         highlightSelectionMatches(),
         latexStreamLanguage,
         syntaxHighlighting(adaptiveLatexHighlight),
-        autocompletion({ override: [completionSource] }),
+        autocompletion({
+          override: [completionSource],
+          activateOnTyping: true,
+          maxRenderedOptions: 60,
+          icons: true,
+          defaultKeymap: true,
+        }),
         lintGutter(),
         attentionField,
         annotationsField,
@@ -591,6 +897,24 @@ export function LatexCodeEditor({
                   selection: { anchor: ghost.pos + ghost.text.length },
                   effects: setGhostTextEffect.of(null),
                 })
+                setAiStatus('idle')
+                return true
+              },
+            },
+            {
+              key: 'Mod-ArrowRight',
+              run: view => {
+                if (completionStatus(view.state) !== null) return false
+                const ghost = view.state.field(ghostTextField, false)
+                if (!ghost || !ghost.text) return false
+                const word = nextWordChunk(ghost.text)
+                const rest = ghost.text.slice(word.length)
+                view.dispatch({
+                  changes: { from: ghost.pos, to: ghost.pos, insert: word },
+                  selection: { anchor: ghost.pos + word.length },
+                  effects: setGhostTextEffect.of(rest ? { pos: ghost.pos + word.length, text: rest } : null),
+                })
+                setAiStatus(rest ? 'active' : 'idle')
                 return true
               },
             },
@@ -600,6 +924,15 @@ export function LatexCodeEditor({
                 const ghost = view.state.field(ghostTextField, false)
                 if (!ghost) return false
                 view.dispatch({ effects: setGhostTextEffect.of(null) })
+                setAiStatus('idle')
+                return true
+              },
+            },
+            {
+              key: 'Alt-\\',
+              run: view => {
+                if (!aiEnabledRef.current) return false
+                scheduleAiCompletion(view, true)
                 return true
               },
             },
@@ -754,6 +1087,7 @@ export function LatexCodeEditor({
             if (view.state.field(ghostTextField, false)) {
               view.dispatch({ effects: setGhostTextEffect.of(null) })
             }
+            setAiStatus('idle')
             onBlurRef.current?.()
             return false
           },
@@ -788,73 +1122,39 @@ export function LatexCodeEditor({
           if (update.docChanged && !applyingExternal.current) {
             onChangeRef.current(update.state.doc.toString())
 
-            // Schedule AI inline ghost-text completion if enabled in Settings
-            if (aiTimerRef.current) {
-              clearTimeout(aiTimerRef.current)
-              aiTimerRef.current = null
-            }
-            if (aiAbortRef.current) {
-              aiAbortRef.current.abort()
-              aiAbortRef.current = null
-            }
-            if (aiEnabledRef.current && workspaceRef.current) {
-              const sel = update.state.selection.main
-              if (sel.empty && completionStatus(update.state) === null) {
-                const line = update.state.doc.lineAt(sel.from)
-                const beforeOnLine = line.text.slice(0, sel.from - line.from)
-                const afterOnLine = line.text.slice(sel.from - line.from)
-                const shouldSuggest =
-                  beforeOnLine.trim().length >= 2 &&
-                  /^[\s}\])\$,.;:]*$/.test(afterOnLine)
-                if (shouldSuggest) {
-                  const snapPos = sel.from
-                  const snapDocLen = update.state.doc.length
-                  const prefix = update.state.sliceDoc(Math.max(0, snapPos - 2400), snapPos)
-                  const suffix = update.state.sliceDoc(snapPos, Math.min(snapDocLen, snapPos + 800))
-                  const delay = Math.max(150, Math.min(2500, aiDebounceRef.current || 450))
-                  const wsPath = workspaceRef.current
-                  const fPath = filePathRef.current
-                  const lineNum = line.number
-                  const colNum = sel.from - line.from
-                  aiTimerRef.current = setTimeout(() => {
-                    aiTimerRef.current = null
-                    const activeView = viewRef.current
-                    if (!activeView || !aiEnabledRef.current) return
-                    if (activeView.state.selection.main.head !== snapPos || activeView.state.doc.length !== snapDocLen) return
-                    const ac = new AbortController()
-                    aiAbortRef.current = ac
-                    void latexApi
-                      .aiComplete(
-                        {
-                          workspace: wsPath,
-                          file: fPath,
-                          prefix,
-                          suffix,
-                          line: lineNum,
-                          column: colNum,
-                        },
-                        ac.signal,
-                      )
-                      .then(res => {
-                        if (ac.signal.aborted) return
-                        const curView = viewRef.current
-                        if (!curView || !res.completion) return
-                        if (
-                          curView.state.selection.main.empty &&
-                          curView.state.selection.main.head === snapPos &&
-                          curView.state.doc.length === snapDocLen
-                        ) {
-                          curView.dispatch({
-                            effects: setGhostTextEffect.of({ pos: snapPos, text: res.completion }),
-                          })
-                        }
-                      })
-                      .catch(() => {
-                        // Ignore transient AI completion cancellations/errors.
-                      })
-                  }, delay)
+            // Instant zero-char LaTeX autocomplete trigger when typing `\`, `{`, `,`, or `/`
+            const sel = update.state.selection.main
+            if (sel.empty && completionStatus(update.state) === null) {
+              let insertedChar = ''
+              let changeCount = 0
+              update.changes.iterChanges((_fA, _tA, _fB, _tB, ins) => {
+                changeCount++
+                insertedChar = ins.toString()
+              })
+              if (changeCount === 1 && (insertedChar === '\\' || insertedChar === '{' || insertedChar === ',' || insertedChar === '/')) {
+                const before = update.state.sliceDoc(Math.max(0, sel.from - 60), sel.from)
+                const shouldOpenBasic =
+                  insertedChar === '\\' ||
+                  /\\(?:begin|end|[a-z]*cite[a-z]*|(?:eq|page|auto|c|C|name|v)?ref\*?|usepackage|RequirePackage|input|include|subfile|includegraphics|bibliography|addbibresource)(?:\[[^\]]*\])*\{[^}]*$/.test(before)
+                if (shouldOpenBasic) {
+                  queueMicrotask(() => {
+                    if (viewRef.current) startCompletion(viewRef.current)
+                  })
                 }
               }
+            }
+
+            // If speculative prefix-match kept ghost text alive, keep status active without re-requesting!
+            const currentGhost = update.state.field(ghostTextField, false)
+            if (currentGhost && currentGhost.text) {
+              setAiStatus('active')
+            } else {
+              scheduleAiCompletion(update.view, false)
+            }
+          } else if (update.selectionSet) {
+            const currentGhost = update.state.field(ghostTextField, false)
+            if (!currentGhost) {
+              setAiStatus(prev => (prev === 'active' ? 'idle' : prev))
             }
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
@@ -894,6 +1194,7 @@ export function LatexCodeEditor({
     return () => {
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
       if (aiTimerRef.current) clearTimeout(aiTimerRef.current)
+      if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
       if (aiAbortRef.current) aiAbortRef.current.abort()
       flashingRef.current = false
       view.destroy()
@@ -1169,6 +1470,24 @@ export function LatexCodeEditor({
           items={buildEditorContextMenuItems()}
         />
       ) : null}
+
+      {aiCompletionEnabled && aiStatus !== 'idle' ? (
+        <div
+          className={`dsh-lw-ai-ghost-pill ${aiStatus}`}
+          title={aiErrorMsg ?? undefined}
+        >
+          <Sparkles size={11} />
+          {aiStatus === 'loading' ? (
+            <span>{lang === 'zh' ? 'AI 补全生成中…' : 'AI suggesting…'}</span>
+          ) : aiStatus === 'active' ? (
+            <span>
+              <kbd>Tab</kbd> {lang === 'zh' ? '接受' : 'Accept'} · <kbd>⌘→</kbd> {lang === 'zh' ? '逐词' : 'Word'} · <kbd>Esc</kbd>
+            </span>
+          ) : (
+            <span>{lang === 'zh' ? `AI 补全异常: ${aiErrorMsg ?? ''}` : `AI error: ${aiErrorMsg ?? ''}`}</span>
+          )}
+        </div>
+      ) : null}
     </div>
   )
 
@@ -1296,6 +1615,19 @@ export function LatexCodeEditor({
         onSelect: () => {
           if (!effectiveText) return
           onTranslateRef.current?.({ text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine })
+        },
+      })
+    }
+    if (aiEnabledRef.current) {
+      items.push({
+        type: 'item',
+        id: 'trigger-ai-complete',
+        label: isZh ? '触发 AI 智能补全' : 'Trigger AI Completion',
+        shortcut: '⌥\\',
+        icon: <Sparkles size={13} />,
+        onSelect: () => {
+          view.focus()
+          requestAiCompletionRef.current(view, true)
         },
       })
     }
