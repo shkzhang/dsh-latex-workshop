@@ -16,7 +16,8 @@ const SECTION_LEVELS: Record<string, number> = {
   subparagraph: 6,
 }
 
-const SECTION_RE = /^\s*\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?(?:\[[^\]]*\])?\{([^}]*)\}/
+const SECTION_RE = /^\s*\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)(\*?)(?:\[[^\]]*\])?\{([^}]*)\}/
+const APPENDIX_RE = /^\s*\\appendix\b/
 const FRAME_RE = /^\s*\\begin\{frame\}(?:\[[^\]]*\])?(?:\{([^}]*)\})?/
 const FRAMETITLE_RE = /^\s*\\frametitle\{([^}]*)\}/
 const FLOAT_RE = /^\s*\\begin\{(figure|table)\*?\}/
@@ -37,6 +38,19 @@ export function buildProjectOutline(
   const flat: OutlineNode[] = []
   const visited = new Set<string>()
   let seq = 0
+  let inAppendix = false
+  let chapterNum = 0
+  let sectionNum = 0
+  let subsectionNum = 0
+  let subsubsectionNum = 0
+  let figureNum = 0
+  let tableNum = 0
+
+  const formatTopNum = (n: number): string => {
+    if (!inAppendix) return String(n)
+    const idx = Math.max(1, n)
+    return idx <= 26 ? String.fromCharCode(64 + idx) : String(idx)
+  }
 
   const walkFile = (filePath: string, rootDir: string): void => {
     const abs = path.resolve(filePath)
@@ -53,15 +67,54 @@ export function buildProjectOutline(
       const stripped = rawLine.replace(/(^|[^\\])%.*$/, '$1')
       const lineNum = i + 1
 
+      if (APPENDIX_RE.test(stripped)) {
+        inAppendix = true
+        chapterNum = 0
+        sectionNum = 0
+        subsectionNum = 0
+        subsubsectionNum = 0
+        continue
+      }
+
       const sec = SECTION_RE.exec(stripped)
       if (sec) {
         const cmd = sec[1]!
+        const starred = sec[2] === '*'
         const level = SECTION_LEVELS[cmd] ?? 2
         const kind: OutlineNode['kind'] = level <= 2 ? 'section' : level === 3 ? 'subsection' : 'subsubsection'
+        let number: string | undefined
+        if (!starred) {
+          if (cmd === 'chapter') {
+            chapterNum++
+            sectionNum = 0
+            subsectionNum = 0
+            subsubsectionNum = 0
+            number = formatTopNum(chapterNum)
+          } else if (cmd === 'section') {
+            sectionNum++
+            subsectionNum = 0
+            subsubsectionNum = 0
+            number = chapterNum > 0 ? `${formatTopNum(chapterNum)}.${sectionNum}` : formatTopNum(sectionNum)
+          } else if (cmd === 'subsection') {
+            subsectionNum++
+            subsubsectionNum = 0
+            const parent = chapterNum > 0
+              ? `${formatTopNum(chapterNum)}.${Math.max(1, sectionNum)}`
+              : formatTopNum(Math.max(1, sectionNum))
+            number = `${parent}.${subsectionNum}`
+          } else if (cmd === 'subsubsection') {
+            subsubsectionNum++
+            const parent = chapterNum > 0
+              ? `${formatTopNum(chapterNum)}.${Math.max(1, sectionNum)}.${Math.max(1, subsectionNum)}`
+              : `${formatTopNum(Math.max(1, sectionNum))}.${Math.max(1, subsectionNum)}`
+            number = `${parent}.${subsubsectionNum}`
+          }
+        }
         flat.push({
           id: `sec-${seq++}`,
-          label: cleanTexTitle(sec[2]!),
-          detail: `\\${cmd}`,
+          label: cleanTexTitle(sec[3]!),
+          number,
+          detail: `\\${cmd}${starred ? '*' : ''}`,
           kind,
           level,
           file: abs,
@@ -93,10 +146,14 @@ export function buildProjectOutline(
       if (includeFloats) {
         const fl = FLOAT_RE.exec(stripped)
         if (fl) {
+          const isFig = fl[1] === 'figure'
+          if (isFig) figureNum++
+          else tableNum++
           currentFloat = {
             id: `float-${seq++}`,
-            label: fl[1] === 'figure' ? `Figure (L${lineNum})` : `Table (L${lineNum})`,
-            kind: fl[1] === 'figure' ? 'figure' : 'table',
+            label: isFig ? `Figure (L${lineNum})` : `Table (L${lineNum})`,
+            number: isFig ? `Fig.${figureNum}` : `Tab.${tableNum}`,
+            kind: isFig ? 'figure' : 'table',
             level: 6,
             file: abs,
             line: lineNum,

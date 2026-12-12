@@ -144,6 +144,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'latex.autoClean.run': 'never',
   'latex.external.build.command': '',
   'latex.external.build.args': [],
+  'latex.env.path': '',
   'docker.enabled': false,
   'docker.image.latex': '',
 
@@ -265,6 +266,10 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'dsh.editor.synctex.keybinding': 'follow',
   'dsh.composer.autoHideOnSend': true,
   'dsh.agentTools.enabled': true,
+  'dsh.completion.ai.enabled': false,
+  'dsh.completion.ai.provider': '',
+  'dsh.completion.ai.model': '',
+  'dsh.completion.ai.debounceMs': 450,
 
   extra: {},
 }

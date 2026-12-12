@@ -4,6 +4,7 @@
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { isImagePreviewPath, isMediaVisiblePath, isPdfPath, isTexFamilyPath } from '../../shared/routes.js'
 import type { CompletionEntry } from '../../shared/types.js'
 import { collectIncludedTexFiles } from '../parse/outline.js'
 
@@ -120,11 +121,29 @@ export class CompletionCatalog {
       : []
 
     const bibFiles = new Set<string>()
+    const seenFileRel = new Set<string>()
     const rootDir = rootFile ? path.dirname(rootFile) : workspaceDir
 
+    const addFileCompletion = (absPath: string): void => {
+      const rel = path.relative(rootDir, absPath).split(path.sep).join('/')
+      if (!rel || rel.startsWith('..') || seenFileRel.has(rel)) return
+      seenFileRel.add(rel)
+      const lower = rel.toLowerCase()
+      if (lower.endsWith('.tex') || lower.endsWith('.ltx')) {
+        files.push({ label: rel, insertText: rel.replace(/\.tex$/i, ''), kind: 'file', detail: 'TeX' })
+      } else if (lower.endsWith('.bib')) {
+        files.push({ label: rel, insertText: rel.replace(/\.bib$/i, ''), kind: 'file', detail: 'BibTeX' })
+      } else if (isPdfPath(absPath)) {
+        files.push({ label: rel, insertText: rel, kind: 'file', detail: 'PDF' })
+      } else if (isImagePreviewPath(absPath) || isMediaVisiblePath(absPath)) {
+        files.push({ label: rel, insertText: rel, kind: 'file', detail: 'Image' })
+      } else if (isTexFamilyPath(absPath)) {
+        files.push({ label: rel, insertText: rel, kind: 'file', detail: 'LaTeX' })
+      }
+    }
+
     for (const f of texFiles) {
-      const rel = path.relative(rootDir, f).split(path.sep).join('/')
-      files.push({ label: rel, insertText: rel.replace(/\.tex$/i, ''), kind: 'file', detail: 'TeX file' })
+      addFileCompletion(f)
       let text = ''
       try { text = fs.readFileSync(f, 'utf-8') } catch { continue }
 
@@ -146,15 +165,30 @@ export class CompletionCatalog {
       }
     }
 
-    // Also scan top-level .bib files in rootDir
-    if (fs.existsSync(rootDir)) {
-      try {
-        for (const entry of fs.readdirSync(rootDir)) {
-          if (entry.toLowerCase().endsWith('.bib')) {
-            bibFiles.add(path.join(rootDir, entry))
+    // Walk rootDir to collect ALL .tex, .bib, image, and figure .pdf paths for rich path completion
+    const ignoredDirs = new Set(['node_modules', '.git', '.output', '_lw_pdf_images', 'dist', 'build', '.venv'])
+    const walkForPaths = (dir: string, depth: number): void => {
+      if (depth > 5 || seenFileRel.size >= 600) return
+      let entries: fs.Dirent[]
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        if (seenFileRel.size >= 600) return
+        if (entry.name.startsWith('.') || ignoredDirs.has(entry.name)) continue
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walkForPaths(full, depth + 1)
+        } else if (entry.isFile()) {
+          if (entry.name.toLowerCase().endsWith('.bib')) {
+            bibFiles.add(full)
+          }
+          if (isTexFamilyPath(entry.name) || isMediaVisiblePath(entry.name)) {
+            addFileCompletion(full)
           }
         }
-      } catch { /* ignore */ }
+      }
+    }
+    if (fs.existsSync(rootDir)) {
+      walkForPaths(rootDir, 0)
     }
 
     for (const bib of bibFiles) {

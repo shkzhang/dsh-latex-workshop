@@ -62,6 +62,7 @@ export interface LatexWorkshopConfig {
   'latex.autoClean.run': 'never' | 'onFailed' | 'onBuilt'
   'latex.external.build.command': string
   'latex.external.build.args': string[]
+  'latex.env.path': string
   'docker.enabled': boolean
   'docker.image.latex': string
 
@@ -140,6 +141,10 @@ export interface LatexWorkshopConfig {
   'dsh.editor.synctex.keybinding': 'follow' | 'ctrl-click' | 'double-click'
   'dsh.composer.autoHideOnSend': boolean
   'dsh.agentTools.enabled': boolean
+  'dsh.completion.ai.enabled': boolean
+  'dsh.completion.ai.provider': string
+  'dsh.completion.ai.model': string
+  'dsh.completion.ai.debounceMs': number
 
   /** Preserved raw extra latex-workshop.* keys (for full 213-key fidelity) */
   extra: Record<string, unknown>
@@ -161,12 +166,19 @@ export interface LatexDiagnostic {
 export interface OutlineNode {
   id: string
   label: string
+  number?: string
   detail?: string
   kind: 'section' | 'subsection' | 'subsubsection' | 'figure' | 'table' | 'label' | 'bib' | 'input' | 'frame'
   level: number
   file: string
   line: number
   children: OutlineNode[]
+}
+
+export interface DshModelGroup {
+  id: string
+  name: string
+  models: Array<{ id: string; name: string }>
 }
 
 export interface ProjectFileEntry {
@@ -220,6 +232,14 @@ export interface WorkspaceProjectSnapshot {
   recentLogs: string[]
 }
 
+export interface SyncTexBox {
+  page: number
+  h: number
+  v: number
+  width: number
+  height: number
+}
+
 export interface SyncTexForwardResult {
   pdfFile: string
   page: number
@@ -229,6 +249,7 @@ export interface SyncTexForwardResult {
   v?: number
   width?: number
   height?: number
+  boxes?: SyncTexBox[]
 }
 
 export interface SyncTexBackwardResult {

@@ -161,8 +161,10 @@ export function TexFileTab({
 
       {buf ? (
         <LatexCodeEditor
+          workspace={workspace}
           filePath={filePath}
           content={buf.content}
+          lang={lang}
           fontSize={state.config['dsh.editor.fontSize']}
           wordWrap={state.config['dsh.editor.wordWrap']}
           syncKeybinding={
@@ -170,6 +172,8 @@ export function TexFileTab({
               ? (state.config['view.pdf.synctex.keybinding'] ?? 'ctrl-click')
               : (state.config['dsh.editor.synctex.keybinding'] as 'ctrl-click' | 'double-click')
           }
+          aiCompletionEnabled={Boolean(state.config['dsh.completion.ai.enabled'])}
+          aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 450}
           annotations={state.annotations.filter(a => a.file === filePath)}
           diagnostics={fileDiags}
           completions={state.completions}
@@ -177,6 +181,7 @@ export function TexFileTab({
           onChange={next => store.updateBufferContent(filePath, next)}
           onSave={() => { void store.saveFile(filePath, true) }}
           onBlur={() => { void store.handleEditorBlur(filePath) }}
+          onFormat={() => { void store.formatFile(filePath) }}
           onSyncForward={(line, col) => {
             void store.synctexForward(filePath, line, col)
             onOpenPreviewPane()

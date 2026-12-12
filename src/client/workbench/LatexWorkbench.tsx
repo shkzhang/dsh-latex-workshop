@@ -19,7 +19,11 @@ import {
   ChevronRight,
   Copy,
   Crosshair,
+  Eye,
+  FileCode2,
+  FolderOpen,
   History,
+  ImagePlus,
   Languages,
   Loader2,
   Lock,
@@ -29,6 +33,7 @@ import {
   MessageSquareQuote,
   Moon,
   PanelLeft,
+  Pin,
   Play,
   RotateCcw,
   Save,
@@ -60,10 +65,12 @@ import { tText, type PluginLang } from '../i18n.js'
 import { HtmlPreviewPane, type HtmlAnnotateRequest } from '../preview/HtmlPreviewPane.js'
 import { PdfPreviewPane, type PdfAnnotateRequest } from '../preview/PdfPreviewPane.js'
 import type { LatexQuotePayload } from '../quote-bridge.js'
+import { ContextMenu, type ContextMenuEntry } from './ContextMenu.js'
 import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
 import { HistoryDiffModal } from './HistoryDiffModal.js'
 import { InlineSourceDiffView } from './InlineSourceDiffView.js'
 import { LatexTranslationContent } from './LatexTranslationRenderer.js'
+import { SymbolTikzPanel } from './SymbolTikzPanel.js'
 
 export interface AiWorkStatus {
   running: boolean
@@ -201,6 +208,15 @@ export function LatexWorkbench({
   const [focusedNoteId, setFocusedNoteId] = useState<string | null>(null)
   const [focusedNoteSeq, setFocusedNoteSeq] = useState(0)
   const [resizingIdx, setResizingIdx] = useState<number | null>(null)
+  const [railWidth, setRailWidth] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('dsh-latex-workshop:rail-width'))
+      if (Number.isFinite(saved) && saved >= 170 && saved <= 480) return Math.round(saved)
+    } catch { /* ignore */ }
+    return 228
+  })
+  const [resizingRail, setResizingRail] = useState(false)
+  const [treeCtxMenu, setTreeCtxMenu] = useState<{ x: number; y: number; node: DirTreeNode } | null>(null)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const panesRef = useRef<HTMLDivElement | null>(null)
   const buildMenuRef = useRef<HTMLDivElement | null>(null)
@@ -340,6 +356,26 @@ export function LatexWorkbench({
       store.showToast(isZh ? '已复制引用内容' : 'Copied quote', 1800)
     }
   }, [store, surface, onQuoteToComposer, isZh])
+
+  const startRailResize = (ev: React.MouseEvent): void => {
+    ev.preventDefault()
+    const startX = ev.clientX
+    const startW = railWidth
+    setResizingRail(true)
+    let latestW = startW
+    const onMove = (moveEv: MouseEvent): void => {
+      latestW = Math.max(170, Math.min(480, Math.round(startW + (moveEv.clientX - startX))))
+      setRailWidth(latestW)
+    }
+    const onUp = (): void => {
+      setResizingRail(false)
+      try { window.localStorage.setItem('dsh-latex-workshop:rail-width', String(latestW)) } catch { /* ignore */ }
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   const startPaneResize = (
     ev: React.MouseEvent,
@@ -653,11 +689,15 @@ export function LatexWorkbench({
 
         {activeFile && activeBuf ? (
           <LatexCodeEditor
+            workspace={workspace}
             filePath={activeFile}
             content={activeBuf.content}
+            lang={lang}
             fontSize={state.config['dsh.editor.fontSize']}
             wordWrap={state.config['dsh.editor.wordWrap']}
             syncKeybinding={editorSyncKeybinding}
+            aiCompletionEnabled={Boolean(state.config['dsh.completion.ai.enabled'])}
+            aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 450}
             diagnostics={activeDiags}
             completions={state.completions}
             jumpTo={state.jumpTarget?.file === activeFile ? state.jumpTarget : null}
@@ -669,6 +709,7 @@ export function LatexWorkbench({
             onChange={next => store.updateBufferContent(activeFile, next)}
             onSave={() => { void store.saveFile(activeFile, true) }}
             onBlur={() => { void store.handleEditorBlur(activeFile) }}
+            onFormat={() => { void store.formatFile(activeFile) }}
             onSyncForward={(line, col) => handleLatexSync(activeFile, line, col)}
             onQuoteSelection={payload => handleQuote(buildEditorQuotePayload(payload))}
             onAddAnnotation={openNoteFromEditor}
@@ -707,7 +748,7 @@ export function LatexWorkbench({
           type="button"
           className={`dsh-lw-btn icon-only ${railOpen ? 'active' : ''}`}
           onClick={() => setRailOpen(v => !v)}
-          title={isZh ? '展开/收起论文侧栏（目录树 / 大纲 / 配方 / 符号）' : 'Toggle Paper Sidebar'}
+          title={isZh ? '展开/收起论文侧栏（目录树 / 大纲 / 指令 / 符号）' : 'Toggle Paper Sidebar'}
         >
           <PanelLeft size={14} />
         </button>
@@ -816,7 +857,7 @@ export function LatexWorkbench({
               type="button"
               className="dsh-lw-compile-caret"
               onClick={() => setBuildMenuOpen(v => !v)}
-              title={isZh ? '选择配方与更多编译工具' : 'Build Recipe & Tools'}
+              title={isZh ? '选择指令与更多编译工具' : 'Build Commands & Tools'}
             >
               <ChevronDown size={12} />
             </button>
@@ -832,7 +873,7 @@ export function LatexWorkbench({
                 <Play size={12} /> <span>{tText(lang, 'buildHtml')} ({state.config['html.recipe']})</span>
               </button>
               <div className="dsh-lw-popover-divider" />
-              <div className="dsh-lw-popover-section">{isZh ? 'PDF 配方' : 'PDF Recipes'}</div>
+              <div className="dsh-lw-popover-section">{isZh ? 'PDF 指令' : 'PDF Commands'}</div>
               {recipes.map(r => (
                 <button
                   key={r.name}
@@ -1000,7 +1041,8 @@ export function LatexWorkbench({
       {/* Main Content Area */}
       <div className="dsh-lw-main">
         {railOpen ? (
-          <aside className="dsh-lw-rail">
+          <>
+          <aside className="dsh-lw-rail" style={{ width: railWidth }}>
             <div className="dsh-lw-rail-tabs">
               {(['files', 'outline', 'notes', 'recipes', 'snippets', 'problems'] as const).map(tab => (
                 <button
@@ -1053,6 +1095,10 @@ export function LatexWorkbench({
                         return
                       }
                       void store.openFile(fp)
+                    }}
+                    onContextMenu={(ev, node) => {
+                      ev.preventDefault()
+                      setTreeCtxMenu({ x: ev.clientX, y: ev.clientY, node })
                     }}
                   />
                 )
@@ -1218,36 +1264,10 @@ export function LatexWorkbench({
               ) : null}
 
               {railTab === 'snippets' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--lw-fg-tertiary)', padding: '2px 6px' }}>Snippets</div>
-                  {state.completions.snippets.slice(0, 18).map(s => (
-                    <button
-                      key={s.label + s.detail}
-                      type="button"
-                      className="dsh-lw-list-item"
-                      onClick={() => setInsertSnippet({ text: s.insertText, seq: Date.now() })}
-                      title={s.insertText}
-                    >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.detail || s.label}</span>
-                      <span className="dsh-lw-badge">{s.label}</span>
-                    </button>
-                  ))}
-                  <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--lw-fg-tertiary)', padding: '8px 6px 2px' }}>Math Symbols</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
-                    {state.completions.symbols.slice(0, 64).map(sym => (
-                      <button
-                        key={sym.label}
-                        type="button"
-                        className="dsh-lw-btn subtle"
-                        style={{ padding: 0 }}
-                        title={`${sym.insertText} (${sym.documentation ?? ''})`}
-                        onClick={() => setInsertSnippet({ text: sym.insertText, seq: Date.now() })}
-                      >
-                        {sym.detail || sym.insertText}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <SymbolTikzPanel
+                  lang={lang}
+                  onInsert={text => setInsertSnippet({ text, seq: Date.now() })}
+                />
               ) : null}
 
               {railTab === 'problems' ? (
@@ -1273,6 +1293,16 @@ export function LatexWorkbench({
               ) : null}
             </div>
           </aside>
+          <div
+            className={`dsh-lw-resizer ${resizingRail ? 'dragging' : ''}`}
+            onMouseDown={startRailResize}
+            onDoubleClick={() => {
+              setRailWidth(228)
+              try { window.localStorage.setItem('dsh-latex-workshop:rail-width', '228') } catch { /* ignore */ }
+            }}
+            title={isZh ? '拖拽调整侧边栏宽度（双击恢复默认）' : 'Drag to resize sidebar (double-click to reset)'}
+          />
+          </>
         ) : null}
 
         {/* Center/Right Multi-Pane Viewports + Slim Bottom Drawer */}
@@ -1280,7 +1310,7 @@ export function LatexWorkbench({
           <div
             ref={panesRef}
             className="dsh-lw-panes"
-            data-resizing={resizingIdx !== null ? 'true' : undefined}
+            data-resizing={resizingIdx !== null || resizingRail ? 'true' : undefined}
           >
             {activePanes.map((paneKey, idx) => {
               const weight = state.paneWeights[paneKey]
@@ -1717,6 +1747,154 @@ export function LatexWorkbench({
           </div>
         )
       })() : null}
+
+      {treeCtxMenu ? (() => {
+        const node = treeCtxMenu.node
+        const paperDir = snap?.paperDir || workspace
+        const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+        const revealLabel = isZh
+          ? (isMac ? '在 Finder 中显示' : '在文件管理器中显示')
+          : (isMac ? 'Reveal in Finder' : 'Reveal in File Manager')
+        const copyPath = (text: string, msgZh: string, msgEn: string) => {
+          void navigator.clipboard?.writeText(text).catch(() => {})
+          store.showToast(isZh ? msgZh : msgEn, 1800)
+        }
+        const revealPath = (targetPath: string) => {
+          void latexApi.revealInFileManager(workspace, targetPath).catch(err => {
+            store.showToast(err instanceof Error ? err.message : String(err), 2600)
+          })
+        }
+
+        const items: ContextMenuEntry[] = []
+        if (node.type === 'dir') {
+          const absDir = `${paperDir.replace(/\/+$/, '')}/${node.path.replace(/^\/+/, '')}`
+          const isOpen = expandedDirs[node.path] ?? false
+          items.push(
+            {
+              type: 'item',
+              id: 'toggle-dir',
+              label: isOpen ? (isZh ? '折叠目录' : 'Collapse Folder') : (isZh ? '展开目录' : 'Expand Folder'),
+              icon: <FolderOpen size={13} />,
+              onSelect: () => toggleDir(node.path),
+            },
+            { type: 'separator', id: 'sep-dir-1' },
+            {
+              type: 'item',
+              id: 'copy-rel',
+              label: isZh ? '复制相对路径' : 'Copy Relative Path',
+              icon: <Copy size={13} />,
+              onSelect: () => copyPath(node.path, '已复制相对路径', 'Copied relative path'),
+            },
+            {
+              type: 'item',
+              id: 'copy-abs',
+              label: isZh ? '复制绝对路径' : 'Copy Absolute Path',
+              icon: <Copy size={13} />,
+              onSelect: () => copyPath(absDir, '已复制绝对路径', 'Copied absolute path'),
+            },
+            { type: 'separator', id: 'sep-dir-2' },
+            {
+              type: 'item',
+              id: 'reveal',
+              label: revealLabel,
+              icon: <FolderOpen size={13} />,
+              onSelect: () => revealPath(absDir),
+            },
+          )
+        } else if (node.file) {
+          const f = node.file
+          const isMedia = isMediaVisiblePath(f.path)
+          const isTex = /\.(?:tex|ltx|rtex)$/i.test(f.path)
+          if (isMedia) {
+            items.push(
+              {
+                type: 'item',
+                id: 'preview-media',
+                label: isZh ? '预览图片 / PDF' : 'Preview Media',
+                icon: <Eye size={13} />,
+                onSelect: () => setMediaPreview(f),
+              },
+              {
+                type: 'item',
+                id: 'insert-includegraphics',
+                label: isZh ? '插入到 LaTeX (\\includegraphics)' : 'Insert \\includegraphics',
+                icon: <ImagePlus size={13} />,
+                onSelect: () => {
+                  const snippet = `\\includegraphics[width=\\linewidth]{${f.relativePath}}`
+                  if (!state.visiblePanes.latex) store.togglePane('latex')
+                  setInsertSnippet({ text: snippet, seq: Date.now() })
+                  store.showToast(isZh ? `已插入 ${f.relativePath}` : `Inserted ${f.relativePath}`, 1800)
+                },
+              },
+            )
+          } else {
+            items.push({
+              type: 'item',
+              id: 'open-file',
+              label: isZh ? '在编辑器中打开' : 'Open in Editor',
+              icon: <FileCode2 size={13} />,
+              onSelect: () => { void store.openFile(f.path) },
+            })
+            if (isTex && !f.isCurrentRoot) {
+              items.push(
+                {
+                  type: 'item',
+                  id: 'insert-input',
+                  label: isZh ? '插入 \\input{...} 到当前位置' : 'Insert \\input{...}',
+                  icon: <FileCode2 size={13} />,
+                  onSelect: () => {
+                    const cleanRel = f.relativePath.replace(/\.tex$/i, '')
+                    if (!state.visiblePanes.latex) store.togglePane('latex')
+                    setInsertSnippet({ text: `\\input{${cleanRel}}`, seq: Date.now() })
+                    store.showToast(isZh ? `已插入 \\input{${cleanRel}}` : `Inserted \\input{${cleanRel}}`, 1800)
+                  },
+                },
+                {
+                  type: 'item',
+                  id: 'set-root',
+                  label: isZh ? '设为论文主文件 (Root)' : 'Set as Root .tex',
+                  icon: <Pin size={13} />,
+                  onSelect: () => { void store.setRootFile(f.path, true) },
+                },
+              )
+            }
+          }
+          items.push(
+            { type: 'separator', id: 'sep-file-1' },
+            {
+              type: 'item',
+              id: 'copy-rel',
+              label: isZh ? '复制相对路径' : 'Copy Relative Path',
+              icon: <Copy size={13} />,
+              onSelect: () => copyPath(f.relativePath, '已复制相对路径', 'Copied relative path'),
+            },
+            {
+              type: 'item',
+              id: 'copy-abs',
+              label: isZh ? '复制绝对路径' : 'Copy Absolute Path',
+              icon: <Copy size={13} />,
+              onSelect: () => copyPath(f.path, '已复制绝对路径', 'Copied absolute path'),
+            },
+            { type: 'separator', id: 'sep-file-2' },
+            {
+              type: 'item',
+              id: 'reveal',
+              label: revealLabel,
+              icon: <FolderOpen size={13} />,
+              onSelect: () => revealPath(f.path),
+            },
+          )
+        }
+
+        return (
+          <ContextMenu
+            x={treeCtxMenu.x}
+            y={treeCtxMenu.y}
+            items={items}
+            onClose={() => setTreeCtxMenu(null)}
+          />
+        )
+      })() : null}
     </div>
   )
 }
@@ -1731,6 +1909,7 @@ function ScopedDirectoryTree({
   expandedDirs,
   onToggleDir,
   onOpenFile,
+  onContextMenu,
   depth = 0,
 }: {
   nodes: DirTreeNode[]
@@ -1738,6 +1917,7 @@ function ScopedDirectoryTree({
   expandedDirs: Record<string, boolean>
   onToggleDir: (dirPath: string) => void
   onOpenFile: (filePath: string) => void
+  onContextMenu?: (ev: React.MouseEvent, node: DirTreeNode) => void
   depth?: number
 }) {
   return (
@@ -1752,6 +1932,7 @@ function ScopedDirectoryTree({
                 className={`dsh-lw-tree-row dir ${isOpen ? 'open' : ''}`}
                 style={{ paddingLeft: 10 + depth * 14 }}
                 onClick={() => onToggleDir(node.path)}
+                onContextMenu={ev => onContextMenu?.(ev, node)}
               >
                 <DshFolderIcon open={isOpen} size={16} />
                 <span className="dsh-lw-tree-name">{node.name}</span>
@@ -1764,6 +1945,7 @@ function ScopedDirectoryTree({
                     expandedDirs={expandedDirs}
                     onToggleDir={onToggleDir}
                     onOpenFile={onOpenFile}
+                    onContextMenu={onContextMenu}
                     depth={depth + 1}
                   />
                 </div>
@@ -1781,6 +1963,7 @@ function ScopedDirectoryTree({
             className={`dsh-lw-tree-row file ${isActive ? 'active' : ''}`}
             style={{ paddingLeft: 10 + depth * 14 }}
             onClick={() => onOpenFile(f.path)}
+            onContextMenu={ev => onContextMenu?.(ev, node)}
             title={f.relativePath}
           >
             <DshFileTypeIcon path={f.path} size={15} />
@@ -1813,7 +1996,10 @@ function OutlineTree({
             style={{ paddingLeft: 8 + depth * 12 }}
             onClick={() => onSelect(node)}
           >
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.label}</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, overflow: 'hidden' }}>
+              {node.number ? <span className="dsh-lw-outline-num">{node.number}</span> : null}
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.label}</span>
+            </span>
             <span style={{ fontSize: 10.5, color: 'var(--lw-fg-tertiary)', flexShrink: 0 }}>L{node.line}</span>
           </button>
           {node.children.length > 0 ? (

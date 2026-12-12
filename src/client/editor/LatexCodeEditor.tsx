@@ -8,12 +8,26 @@
  * - Open Review Annotation line markers
  */
 import { useEffect, useRef, useState } from 'react'
-import { Bot, Languages, MessageSquarePlus, MessageSquareQuote, Sparkles, User } from 'lucide-react'
-import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
+import {
+  Bot,
+  CheckSquare,
+  Clipboard,
+  Copy,
+  Crosshair,
+  Languages,
+  MessageSquarePlus,
+  MessageSquareQuote,
+  Scissors,
+  Sparkles,
+  User,
+  Wand2,
+} from 'lucide-react'
+import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state'
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  WidgetType,
   drawSelection,
   highlightActiveLine,
   highlightActiveLineGutter,
@@ -24,9 +38,20 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { HighlightStyle, StreamLanguage, bracketMatching, foldGutter, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
-import { autocompletion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete'
-import { lintGutter, linter, type Diagnostic as CmDiagnostic } from '@codemirror/lint'
+import {
+  autocompletion,
+  closeBrackets,
+  closeBracketsKeymap,
+  completionStatus,
+  type Completion,
+  type CompletionContext,
+  type CompletionResult,
+} from '@codemirror/autocomplete'
+import { lintGutter, setDiagnostics, type Diagnostic as CmDiagnostic } from '@codemirror/lint'
 import type { CompletionEntry, LatexAnnotation, LatexDiagnostic } from '../../shared/types.js'
+import { latexApi } from '../api.js'
+import type { PluginLang } from '../i18n.js'
+import { ContextMenu, type ContextMenuEntry } from '../workbench/ContextMenu.js'
 
 export interface EditorAttentionTarget {
   id: string
@@ -37,11 +62,15 @@ export interface EditorAttentionTarget {
 }
 
 export interface LatexCodeEditorProps {
+  workspace?: string
   filePath: string
   content: string
+  lang?: PluginLang
   fontSize?: number
   wordWrap?: boolean
   syncKeybinding?: 'ctrl-click' | 'double-click'
+  aiCompletionEnabled?: boolean
+  aiCompletionDebounceMs?: number
   diagnostics: LatexDiagnostic[]
   completions: {
     commands: CompletionEntry[]
@@ -60,6 +89,7 @@ export interface LatexCodeEditorProps {
   onChange: (next: string) => void
   onSave: () => void
   onBlur?: () => void
+  onFormat?: () => void
   onSyncForward?: (line: number, column: number) => void
   onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
   onAddAnnotation?: (payload: { startLine: number; endLine: number; anchorText: string }) => void
@@ -77,6 +107,86 @@ const setAnnotationsEffect = StateEffect.define<Array<{
   endLine: number
   author: 'ai' | 'user'
 }>>()
+
+const setGhostTextEffect = StateEffect.define<{
+  pos: number
+  text: string
+} | null>()
+
+class GhostTextWidget extends WidgetType {
+  constructor(private readonly text: string) {
+    super()
+  }
+  override eq(other: GhostTextWidget): boolean {
+    return other.text === this.text
+  }
+  override toDOM(): HTMLElement {
+    const span = document.createElement('span')
+    span.className = 'cm-dsh-ghost-text'
+    span.textContent = this.text
+    span.setAttribute('aria-hidden', 'true')
+    return span
+  }
+  override ignoreEvent(): boolean {
+    return true
+  }
+}
+
+const ghostTextField = StateField.define<{ pos: number; text: string } | null>({
+  create: () => null,
+  update(value, tr) {
+    let explicit = false
+    let next = value
+    for (const eff of tr.effects) {
+      if (eff.is(setGhostTextEffect)) {
+        next = eff.value
+        explicit = true
+      }
+    }
+    if (!explicit && (tr.docChanged || tr.selection)) {
+      return null
+    }
+    return next
+  },
+  provide: f =>
+    EditorView.decorations.from(f, val => {
+      if (!val || !val.text) return Decoration.none
+      return Decoration.set([
+        Decoration.widget({ widget: new GhostTextWidget(val.text), side: 1 }).range(val.pos),
+      ])
+    }),
+})
+
+function hasMatchingEndEnvAhead(docText: string, fromPos: number, envName: string): boolean {
+  const escaped = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const tail = docText.slice(fromPos, fromPos + 600)
+  const beginRe = new RegExp(`\\\\begin\\{${escaped}\\}`, 'g')
+  const endRe = new RegExp(`\\\\end\\{${escaped}\\}`, 'g')
+  const firstEnd = endRe.exec(tail)
+  if (!firstEnd) return false
+  const firstBegin = beginRe.exec(tail)
+  return !firstBegin || firstEnd.index < firstBegin.index
+}
+
+function applyCommandSnippet(view: EditorView, snippet: string, from: number, to: number): void {
+  let cursorOffset: number | null = null
+  const rendered = snippet.replace(/\$\{(\d+)(?::([^}]*))?\}|\$(\d+)/g, (_m, g1, defVal, g3) => {
+    const idx = g1 || g3
+    const replacement = typeof defVal === 'string' ? defVal : ''
+    if (idx === '1' && cursorOffset === null) {
+      // Mark cursor position using a temporary sentinel
+      return `\u0000${replacement}`
+    }
+    return replacement
+  })
+  const sentinelIdx = rendered.indexOf('\u0000')
+  const cleanText = sentinelIdx >= 0 ? rendered.replace('\u0000', '') : rendered
+  const anchor = sentinelIdx >= 0 ? from + sentinelIdx : from + cleanText.length
+  view.dispatch({
+    changes: { from, to, insert: cleanText },
+    selection: { anchor },
+  })
+}
 
 const attentionField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -137,6 +247,10 @@ const annotationsField = StateField.define<DecorationSet>({
 
 const latexStreamLanguage = StreamLanguage.define<{ inMath: boolean }>({
   startState: () => ({ inMath: false }),
+  languageData: {
+    closeBrackets: { brackets: ['{', '[', '(', '$'] },
+    commentTokens: { line: '%' },
+  },
   token(stream, state) {
     if (stream.match(/^%.*/)) return 'comment'
     if (stream.match(/^\$\$/)) {
@@ -184,11 +298,15 @@ const adaptiveLatexHighlight = HighlightStyle.define([
 ])
 
 export function LatexCodeEditor({
+  workspace,
   filePath,
   content,
+  lang = 'zh',
   fontSize = 13,
   wordWrap = true,
   syncKeybinding = 'ctrl-click',
+  aiCompletionEnabled = false,
+  aiCompletionDebounceMs = 450,
   diagnostics,
   completions,
   jumpTo,
@@ -200,6 +318,7 @@ export function LatexCodeEditor({
   onChange,
   onSave,
   onBlur,
+  onFormat,
   onSyncForward,
   onQuoteSelection,
   onAddAnnotation,
@@ -210,6 +329,7 @@ export function LatexCodeEditor({
   const onChangeRef = useRef(onChange)
   const onSaveRef = useRef(onSave)
   const onBlurRef = useRef(onBlur)
+  const onFormatRef = useRef(onFormat)
   const onSyncRef = useRef(onSyncForward)
   const onQuoteRef = useRef(onQuoteSelection)
   const onAnnotateRef = useRef(onAddAnnotation)
@@ -217,6 +337,12 @@ export function LatexCodeEditor({
   const onDismissAttentionRef = useRef(onDismissAttention)
   const onFocusAnnotationRef = useRef(onFocusAnnotation)
   const syncKeybindingRef = useRef(syncKeybinding)
+  const workspaceRef = useRef(workspace)
+  const filePathRef = useRef(filePath)
+  const aiEnabledRef = useRef(aiCompletionEnabled)
+  const aiDebounceRef = useRef(aiCompletionDebounceMs)
+  const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const aiAbortRef = useRef<AbortController | null>(null)
   const annotationsRef = useRef(annotations)
   const attentionRef = useRef(attentionHighlight)
   const flashingRef = useRef(false)
@@ -228,6 +354,16 @@ export function LatexCodeEditor({
   const themeCompartment = useRef(new Compartment())
   const applyingExternal = useRef(false)
   const [flashingBanner, setFlashingBanner] = useState(false)
+  const [editorCtxMenu, setEditorCtxMenu] = useState<{
+    x: number
+    y: number
+    line: number
+    col: number
+    selectedText: string
+    lineText: string
+    startLine: number
+    endLine: number
+  } | null>(null)
   const [noteHover, setNoteHover] = useState<{
     top: number
     left: number
@@ -245,6 +381,7 @@ export function LatexCodeEditor({
   onChangeRef.current = onChange
   onSaveRef.current = onSave
   onBlurRef.current = onBlur
+  onFormatRef.current = onFormat
   onSyncRef.current = onSyncForward
   onQuoteRef.current = onQuoteSelection
   onAnnotateRef.current = onAddAnnotation
@@ -252,6 +389,10 @@ export function LatexCodeEditor({
   onDismissAttentionRef.current = onDismissAttention
   onFocusAnnotationRef.current = onFocusAnnotation
   syncKeybindingRef.current = syncKeybinding
+  workspaceRef.current = workspace
+  filePathRef.current = filePath
+  aiEnabledRef.current = aiCompletionEnabled
+  aiDebounceRef.current = aiCompletionDebounceMs
   annotationsRef.current = annotations
   attentionRef.current = attentionHighlight
   diagnosticsRef.current = diagnostics
@@ -313,14 +454,45 @@ export function LatexCodeEditor({
         }
       }
 
-      const envMatch = /\\(?:begin|end)\{([^}]*)$/.exec(before)
+      const envMatch = /\\(begin|end)\{([^}]*)$/.exec(before)
       if (envMatch) {
+        const isBegin = envMatch[1] === 'begin'
         return {
-          from: context.pos - envMatch[1].length,
-          options: comps.environments.map(e => ({
+          from: context.pos - envMatch[2].length,
+          options: comps.environments.map((e): Completion => ({
             label: e.label,
             detail: e.detail,
             type: 'keyword',
+            apply: (view, _completion, from, to) => {
+              const afterChar = view.state.sliceDoc(to, to + 1)
+              const hasClosingBrace = afterChar === '}'
+              const replaceTo = hasClosingBrace ? to + 1 : to
+              if (!isBegin) {
+                const insert = `${e.label}}`
+                view.dispatch({
+                  changes: { from, to: replaceTo, insert },
+                  selection: { anchor: from + insert.length },
+                })
+                return
+              }
+              const line = view.state.doc.lineAt(from)
+              const indent = /^(\s*)/.exec(line.text)?.[1] ?? ''
+              if (hasMatchingEndEnvAhead(view.state.doc.toString(), replaceTo, e.label)) {
+                const insert = `${e.label}}`
+                view.dispatch({
+                  changes: { from, to: replaceTo, insert },
+                  selection: { anchor: from + insert.length },
+                })
+                return
+              }
+              const innerIndent = `${indent}  `
+              const bodyPrefix = `${e.label}}\n${innerIndent}`
+              const insert = `${bodyPrefix}\n${indent}\\end{${e.label}}`
+              view.dispatch({
+                changes: { from, to: replaceTo, insert },
+                selection: { anchor: from + bodyPrefix.length },
+              })
+            },
           })),
         }
       }
@@ -338,14 +510,31 @@ export function LatexCodeEditor({
         }
       }
 
-      const fileMatch = /\\(?:input|include|subfile|includegraphics(?:\[[^\]]*\])?)\{([^}]*)$/.exec(before)
+      const fileMatch = /\\(input|include|subfile|includegraphics|bibliography|addbibresource)(?:\[[^\]]*\])?\{([^}]*)$/.exec(before)
       if (fileMatch) {
+        const cmd = fileMatch[1]
+        const typed = fileMatch[2]
+        const part = (cmd === 'bibliography' ? typed.split(',').pop() : typed) ?? ''
+        const wantedDetails =
+          cmd === 'includegraphics'
+            ? new Set(['Image', 'PDF'])
+            : cmd === 'bibliography' || cmd === 'addbibresource'
+              ? new Set(['BibTeX'])
+              : new Set(['TeX'])
+        const sorted = [...comps.files].sort((a, b) => {
+          const aMatch = wantedDetails.has(a.detail ?? '') ? 0 : 1
+          const bMatch = wantedDetails.has(b.detail ?? '') ? 0 : 1
+          if (aMatch !== bMatch) return aMatch - bMatch
+          return a.label.localeCompare(b.label)
+        })
         return {
-          from: context.pos - fileMatch[1].length,
-          options: comps.files.map(f => ({
+          from: context.pos - part.length,
+          options: sorted.map(f => ({
             label: f.label,
             detail: f.detail,
             type: 'text',
+            boost: wantedDetails.has(f.detail ?? '') ? 20 : 0,
+            apply: f.insertText ?? f.label,
           })),
         }
       }
@@ -354,33 +543,19 @@ export function LatexCodeEditor({
       if (cmdMatch && (cmdMatch[1].length >= 1 || context.explicit)) {
         return {
           from: context.pos - cmdMatch[1].length - 1,
-          options: comps.commands.map(c => ({
+          options: comps.commands.map((c): Completion => ({
             label: c.label,
             detail: c.detail,
             type: 'function',
+            apply: c.insertText
+              ? (view, _completion, from, to) => applyCommandSnippet(view, c.insertText!, from, to)
+              : c.label,
           })),
         }
       }
 
       return null
     }
-
-    const lintSource = linter(view => {
-      const items: CmDiagnostic[] = []
-      const doc = view.state.doc
-      for (const diag of diagnosticsRef.current) {
-        if (diag.file && diag.file !== filePath && !filePath.endsWith(diag.file)) continue
-        const lineNum = Math.max(1, Math.min(doc.lines, diag.line || 1))
-        const line = doc.line(lineNum)
-        items.push({
-          from: line.from,
-          to: Math.max(line.from, line.to),
-          severity: diag.severity === 'error' ? 'error' : diag.severity === 'warning' ? 'warning' : 'info',
-          message: `[${diag.source}] ${diag.message}`,
-        })
-      }
-      return items
-    })
 
     const state = EditorState.create({
       doc: content,
@@ -392,16 +567,68 @@ export function LatexCodeEditor({
         foldGutter(),
         drawSelection(),
         bracketMatching(),
+        closeBrackets(),
         highlightSelectionMatches(),
         latexStreamLanguage,
         syntaxHighlighting(adaptiveLatexHighlight),
         autocompletion({ override: [completionSource] }),
         lintGutter(),
-        lintSource,
         attentionField,
         annotationsField,
+        ghostTextField,
         wrapCompartment.current.of(wordWrap ? EditorView.lineWrapping : []),
         themeCompartment.current.of(buildEditorTheme(fontSize)),
+        Prec.highest(
+          keymap.of([
+            {
+              key: 'Tab',
+              run: view => {
+                if (completionStatus(view.state) !== null) return false
+                const ghost = view.state.field(ghostTextField, false)
+                if (!ghost || !ghost.text) return false
+                view.dispatch({
+                  changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
+                  selection: { anchor: ghost.pos + ghost.text.length },
+                  effects: setGhostTextEffect.of(null),
+                })
+                return true
+              },
+            },
+            {
+              key: 'Escape',
+              run: view => {
+                const ghost = view.state.field(ghostTextField, false)
+                if (!ghost) return false
+                view.dispatch({ effects: setGhostTextEffect.of(null) })
+                return true
+              },
+            },
+            {
+              key: 'Enter',
+              run: view => {
+                if (completionStatus(view.state) !== null) return false
+                const sel = view.state.selection.main
+                if (!sel.empty) return false
+                const line = view.state.doc.lineAt(sel.from)
+                const beforeCursor = line.text.slice(0, sel.from - line.from)
+                const afterCursor = line.text.slice(sel.from - line.from).trim()
+                if (afterCursor.length > 0) return false
+                const m = /^(\s*)\\begin\{([A-Za-z0-9*]+)\}(?:\[[^\]]*\])?(?:\{[^}]*\})?$/.exec(beforeCursor)
+                if (!m) return false
+                const indent = m[1]
+                const envName = m[2]
+                if (hasMatchingEndEnvAhead(view.state.doc.toString(), sel.from, envName)) return false
+                const bodyLine = `\n${indent}  `
+                const insert = `${bodyLine}\n${indent}\\end{${envName}}`
+                view.dispatch({
+                  changes: { from: sel.from, to: sel.to, insert },
+                  selection: { anchor: sel.from + bodyLine.length },
+                })
+                return true
+              },
+            },
+          ]),
+        ),
         keymap.of([
           {
             key: 'Mod-s',
@@ -410,6 +637,7 @@ export function LatexCodeEditor({
               return true
             },
           },
+          ...closeBracketsKeymap,
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
@@ -514,14 +742,120 @@ export function LatexCodeEditor({
             setNoteHover(null)
             return false
           },
-          blur: () => {
+          blur: (_event, view) => {
+            if (aiTimerRef.current) {
+              clearTimeout(aiTimerRef.current)
+              aiTimerRef.current = null
+            }
+            if (aiAbortRef.current) {
+              aiAbortRef.current.abort()
+              aiAbortRef.current = null
+            }
+            if (view.state.field(ghostTextField, false)) {
+              view.dispatch({ effects: setGhostTextEffect.of(null) })
+            }
             onBlurRef.current?.()
             return false
+          },
+          contextmenu: (event, view) => {
+            event.preventDefault()
+            setNoteHover(null)
+            const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.head
+            const sel = view.state.selection.main
+            const hasSelection = !sel.empty && pos >= sel.from && pos <= sel.to
+            const targetPos = hasSelection ? sel.from : pos
+            if (!hasSelection) {
+              view.dispatch({ selection: { anchor: pos } })
+            }
+            const lineObj = view.state.doc.lineAt(targetPos)
+            const startLine = hasSelection ? view.state.doc.lineAt(sel.from).number : lineObj.number
+            const endLine = hasSelection ? view.state.doc.lineAt(sel.to).number : lineObj.number
+            const selectedText = hasSelection ? view.state.sliceDoc(sel.from, sel.to) : ''
+            setEditorCtxMenu({
+              x: event.clientX,
+              y: event.clientY,
+              line: lineObj.number,
+              col: Math.max(0, targetPos - lineObj.from),
+              selectedText,
+              lineText: lineObj.text,
+              startLine,
+              endLine,
+            })
+            return true
           },
         }),
         EditorView.updateListener.of(update => {
           if (update.docChanged && !applyingExternal.current) {
             onChangeRef.current(update.state.doc.toString())
+
+            // Schedule AI inline ghost-text completion if enabled in Settings
+            if (aiTimerRef.current) {
+              clearTimeout(aiTimerRef.current)
+              aiTimerRef.current = null
+            }
+            if (aiAbortRef.current) {
+              aiAbortRef.current.abort()
+              aiAbortRef.current = null
+            }
+            if (aiEnabledRef.current && workspaceRef.current) {
+              const sel = update.state.selection.main
+              if (sel.empty && completionStatus(update.state) === null) {
+                const line = update.state.doc.lineAt(sel.from)
+                const beforeOnLine = line.text.slice(0, sel.from - line.from)
+                const afterOnLine = line.text.slice(sel.from - line.from)
+                const shouldSuggest =
+                  beforeOnLine.trim().length >= 2 &&
+                  /^[\s}\])\$,.;:]*$/.test(afterOnLine)
+                if (shouldSuggest) {
+                  const snapPos = sel.from
+                  const snapDocLen = update.state.doc.length
+                  const prefix = update.state.sliceDoc(Math.max(0, snapPos - 2400), snapPos)
+                  const suffix = update.state.sliceDoc(snapPos, Math.min(snapDocLen, snapPos + 800))
+                  const delay = Math.max(150, Math.min(2500, aiDebounceRef.current || 450))
+                  const wsPath = workspaceRef.current
+                  const fPath = filePathRef.current
+                  const lineNum = line.number
+                  const colNum = sel.from - line.from
+                  aiTimerRef.current = setTimeout(() => {
+                    aiTimerRef.current = null
+                    const activeView = viewRef.current
+                    if (!activeView || !aiEnabledRef.current) return
+                    if (activeView.state.selection.main.head !== snapPos || activeView.state.doc.length !== snapDocLen) return
+                    const ac = new AbortController()
+                    aiAbortRef.current = ac
+                    void latexApi
+                      .aiComplete(
+                        {
+                          workspace: wsPath,
+                          file: fPath,
+                          prefix,
+                          suffix,
+                          line: lineNum,
+                          column: colNum,
+                        },
+                        ac.signal,
+                      )
+                      .then(res => {
+                        if (ac.signal.aborted) return
+                        const curView = viewRef.current
+                        if (!curView || !res.completion) return
+                        if (
+                          curView.state.selection.main.empty &&
+                          curView.state.selection.main.head === snapPos &&
+                          curView.state.doc.length === snapDocLen
+                        ) {
+                          curView.dispatch({
+                            effects: setGhostTextEffect.of({ pos: snapPos, text: res.completion }),
+                          })
+                        }
+                      })
+                      .catch(() => {
+                        // Ignore transient AI completion cancellations/errors.
+                      })
+                  }, delay)
+                }
+              }
+            }
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
             if (Date.now() < suppressSelectionPopupUntilRef.current) {
@@ -559,12 +893,31 @@ export function LatexCodeEditor({
 
     return () => {
       if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
+      if (aiTimerRef.current) clearTimeout(aiTimerRef.current)
+      if (aiAbortRef.current) aiAbortRef.current.abort()
       flashingRef.current = false
       view.destroy()
       viewRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filePath])
+
+  useEffect(() => {
+    if (!aiCompletionEnabled) {
+      if (aiTimerRef.current) {
+        clearTimeout(aiTimerRef.current)
+        aiTimerRef.current = null
+      }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort()
+        aiAbortRef.current = null
+      }
+      const view = viewRef.current
+      if (view && view.state.field(ghostTextField, false)) {
+        view.dispatch({ effects: setGhostTextEffect.of(null) })
+      }
+    }
+  }, [aiCompletionEnabled])
 
   useEffect(() => {
     const view = viewRef.current
@@ -589,6 +942,32 @@ export function LatexCodeEditor({
       applyingExternal.current = false
     }
   }, [content])
+
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    const doc = view.state.doc
+    const seen = new Set<string>()
+    const items: CmDiagnostic[] = []
+    for (const diag of diagnostics) {
+      if (diag.file && diag.file !== filePath && !filePath.endsWith(diag.file)) continue
+      const lineNum = Math.max(1, Math.min(doc.lines, diag.line || 1))
+      const severity: CmDiagnostic['severity'] =
+        diag.severity === 'error' ? 'error' : diag.severity === 'warning' ? 'warning' : 'info'
+      const msgText = `[${diag.source}] ${diag.message}`
+      const key = `${lineNum}|${severity}|${msgText}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const line = doc.line(lineNum)
+      items.push({
+        from: line.from,
+        to: Math.max(line.from, line.to),
+        severity,
+        message: msgText,
+      })
+    }
+    view.dispatch(setDiagnostics(view.state, items))
+  }, [diagnostics, filePath])
 
   useEffect(() => {
     const view = viewRef.current
@@ -781,8 +1160,157 @@ export function LatexCodeEditor({
           ) : null}
         </div>
       ) : null}
+
+      {editorCtxMenu ? (
+        <ContextMenu
+          x={editorCtxMenu.x}
+          y={editorCtxMenu.y}
+          onClose={() => setEditorCtxMenu(null)}
+          items={buildEditorContextMenuItems()}
+        />
+      ) : null}
     </div>
   )
+
+  function buildEditorContextMenuItems(): ContextMenuEntry[] {
+    const ctx = editorCtxMenu
+    const view = viewRef.current
+    if (!ctx || !view) return []
+    const isZh = lang === 'zh'
+    const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+    const mod = isMac ? '⌘' : 'Ctrl+'
+    const hasSel = ctx.selectedText.length > 0
+    const effectiveText = (ctx.selectedText || ctx.lineText).trim()
+
+    const items: ContextMenuEntry[] = [
+      {
+        type: 'item',
+        id: 'cut',
+        label: isZh ? '剪切' : 'Cut',
+        shortcut: `${mod}X`,
+        icon: <Scissors size={13} />,
+        disabled: !hasSel,
+        onSelect: () => {
+          const sel = view.state.selection.main
+          if (sel.empty) return
+          const txt = view.state.sliceDoc(sel.from, sel.to)
+          void navigator.clipboard?.writeText(txt).catch(() => {})
+          view.dispatch({ changes: { from: sel.from, to: sel.to, insert: '' }, selection: { anchor: sel.from } })
+          view.focus()
+        },
+      },
+      {
+        type: 'item',
+        id: 'copy',
+        label: isZh ? '复制' : 'Copy',
+        shortcut: `${mod}C`,
+        icon: <Copy size={13} />,
+        disabled: !hasSel,
+        onSelect: () => {
+          const sel = view.state.selection.main
+          if (sel.empty) return
+          const txt = view.state.sliceDoc(sel.from, sel.to)
+          void navigator.clipboard?.writeText(txt).catch(() => {})
+          view.focus()
+        },
+      },
+      {
+        type: 'item',
+        id: 'paste',
+        label: isZh ? '粘贴' : 'Paste',
+        shortcut: `${mod}V`,
+        icon: <Clipboard size={13} />,
+        onSelect: () => {
+          void navigator.clipboard
+            ?.readText()
+            .then(clip => {
+              if (!clip) return
+              const sel = view.state.selection.main
+              view.dispatch({
+                changes: { from: sel.from, to: sel.to, insert: clip },
+                selection: { anchor: sel.from + clip.length },
+              })
+              view.focus()
+            })
+            .catch(() => {})
+        },
+      },
+      {
+        type: 'item',
+        id: 'select-all',
+        label: isZh ? '全选' : 'Select All',
+        shortcut: `${mod}A`,
+        icon: <CheckSquare size={13} />,
+        onSelect: () => {
+          view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } })
+          view.focus()
+        },
+      },
+      { type: 'separator', id: 'sep-sync' },
+    ]
+
+    if (onSyncRef.current) {
+      items.push({
+        type: 'item',
+        id: 'sync-preview',
+        label: isZh ? '从光标同步预览' : 'Sync Preview from Cursor',
+        icon: <Crosshair size={13} />,
+        onSelect: () => onSyncRef.current?.(ctx.line, ctx.col),
+      })
+    }
+    if (onQuoteRef.current) {
+      items.push({
+        type: 'item',
+        id: 'quote',
+        label: isZh ? '引用到对话' : 'Quote to Chat',
+        icon: <MessageSquareQuote size={13} />,
+        disabled: !effectiveText,
+        onSelect: () => {
+          if (!effectiveText) return
+          onQuoteRef.current?.({ text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine })
+        },
+      })
+    }
+    if (onAnnotateRef.current) {
+      items.push({
+        type: 'item',
+        id: 'annotate',
+        label: isZh ? '添加备注' : 'Add Annotation',
+        icon: <MessageSquarePlus size={13} />,
+        onSelect: () => {
+          onAnnotateRef.current?.({
+            startLine: ctx.startLine,
+            endLine: ctx.endLine,
+            anchorText: effectiveText.slice(0, 160),
+          })
+        },
+      })
+    }
+    if (onTranslateRef.current) {
+      items.push({
+        type: 'item',
+        id: 'translate',
+        label: hasSel ? (isZh ? '翻译选区' : 'Translate Selection') : (isZh ? '翻译当前行' : 'Translate Line'),
+        icon: <Languages size={13} />,
+        disabled: !effectiveText,
+        onSelect: () => {
+          if (!effectiveText) return
+          onTranslateRef.current?.({ text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine })
+        },
+      })
+    }
+    if (onFormatRef.current) {
+      items.push({ type: 'separator', id: 'sep-format' })
+      items.push({
+        type: 'item',
+        id: 'format',
+        label: isZh ? '格式化当前文档' : 'Format Document',
+        icon: <Wand2 size={13} />,
+        onSelect: () => onFormatRef.current?.(),
+      })
+    }
+    return items
+  }
 }
 
 function buildEditorTheme(fontSize: number) {

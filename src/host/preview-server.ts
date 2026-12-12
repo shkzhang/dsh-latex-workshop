@@ -322,7 +322,7 @@ function pipeFileStream(
  * - Handles Ctrl/Cmd+Click & Double-Click backward SyncTeX
  * - Provides interactive PDF Translation Overlay popup (Alt+Click or toggle mode)
  */
-function buildPdfViewerBridgeScript(): string {
+export function buildPdfViewerBridgeScript(): string {
   return `
 import '../../viewer.mjs';
 
@@ -649,6 +649,42 @@ function injectOverlayStyles() {
     }
     #dsh-pdf-action-bar button:hover { background: #4c6ef5; color: #fff; }
     #dsh-pdf-action-bar .sep { width: 1px; height: 14px; background: rgba(148, 163, 184, 0.28); }
+    .dsh-lw-iframe-ctx {
+      position: fixed;
+      z-index: 10050;
+      min-width: 176px;
+      padding: 5px;
+      border-radius: 10px;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: rgba(24, 24, 27, 0.96);
+      color: #f4f4f5;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+      backdrop-filter: blur(12px);
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+    }
+    .dsh-lw-iframe-ctx button {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      width: 100%;
+      padding: 5px 10px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .dsh-lw-iframe-ctx button:hover:not(:disabled) { background: rgba(76, 110, 245, 0.86); color: #fff; }
+    .dsh-lw-iframe-ctx button:disabled { opacity: 0.42; cursor: not-allowed; }
+    .dsh-lw-iframe-ctx .sep { height: 1px; background: rgba(148, 163, 184, 0.2); margin: 3px 6px; }
   \`;
   document.head.appendChild(style);
   const card = document.createElement('div');
@@ -902,19 +938,66 @@ function handleSyncHighlight(msg) {
   setTimeout(() => {
     const pageView = app.pdfViewer.getPageView(pageNum - 1);
     if (!pageView || !pageView.div || !pageView.viewport) return;
-    const pageHeight = pageView.viewport.viewBox[3] - pageView.viewport.viewBox[1];
-    const pdfX = Number(msg.x || 72);
-    const pdfY = pageHeight - Number(msg.y || 100);
-    const [vx, vy] = pageView.viewport.convertToViewportPoint(pdfX, pdfY);
-    const box = document.createElement('div');
-    box.className = 'dsh-synctex-box';
-    box.style.left = Math.max(4, vx - 12) + 'px';
-    box.style.top = Math.max(4, vy - 12) + 'px';
-    box.style.width = '220px';
-    box.style.height = '26px';
-    pageView.div.appendChild(box);
-    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setTimeout(() => box.remove(), 2000);
+    pageView.div.querySelectorAll('.dsh-synctex-box').forEach(el => el.remove());
+
+    const viewBox = pageView.viewport.viewBox || [0, 0, 612, 792];
+    const vx0 = Number(viewBox[0] || 0);
+    const vy1 = Number(viewBox[3] || 792);
+    const pageW = Math.max(40, pageView.div.clientWidth || 600);
+    const pageH = Math.max(40, pageView.div.clientHeight || 800);
+
+    const rawBoxes = Array.isArray(msg.boxes) && msg.boxes.length > 0
+      ? msg.boxes
+      : (typeof msg.h === 'number' && typeof msg.v === 'number' && Number(msg.width || 0) > 0)
+        ? [{ page: pageNum, h: msg.h, v: msg.v, width: Number(msg.width), height: Number(msg.height || 12) }]
+        : [];
+
+    const created = [];
+    const appendBox = (left, top, width, height) => {
+      const clampedLeft = Math.max(2, Math.min(pageW - 14, left));
+      const clampedTop = Math.max(2, Math.min(pageH - 12, top));
+      const clampedWidth = Math.max(12, Math.min(pageW - clampedLeft - 2, width));
+      const clampedHeight = Math.max(12, Math.min(pageH - clampedTop - 2, height));
+      const box = document.createElement('div');
+      box.className = 'dsh-synctex-box';
+      box.style.left = clampedLeft + 'px';
+      box.style.top = clampedTop + 'px';
+      box.style.width = clampedWidth + 'px';
+      box.style.height = clampedHeight + 'px';
+      pageView.div.appendChild(box);
+      created.push(box);
+    };
+
+    if (rawBoxes.length > 0 && typeof pageView.viewport.convertToViewportRectangle === 'function') {
+      // Merge overlapping/adjacent boxes on the same baseline to keep highlights crisp
+      const rects = [];
+      for (const b of rawBoxes) {
+        const pdfLeft = vx0 + Number(b.h || 0);
+        const pdfRight = pdfLeft + Math.max(16, Number(b.width || 0));
+        const pdfBottom = vy1 - Number(b.v || 0);
+        const pdfTop = vy1 - (Number(b.v || 0) - Math.max(10, Number(b.height || 12)));
+        const [rx1, ry1, rx2, ry2] = pageView.viewport.convertToViewportRectangle([pdfLeft, pdfBottom, pdfRight, pdfTop]);
+        const l = Math.min(rx1, rx2) - 2;
+        const t = Math.min(ry1, ry2) - 2;
+        const w = Math.abs(rx2 - rx1) + 4;
+        const h = Math.abs(ry2 - ry1) + 4;
+        rects.push({ l, t, w, h });
+      }
+      for (const r of rects) {
+        appendBox(r.l, r.t, r.w, r.h);
+      }
+    } else {
+      const pdfX = vx0 + Number(msg.h ?? msg.x ?? 72);
+      const pdfY = vy1 - Number(msg.v ?? msg.y ?? 100);
+      const [vx, vy] = pageView.viewport.convertToViewportPoint(pdfX, pdfY);
+      const boxW = Math.min(180, Math.max(80, pageW * 0.28));
+      appendBox(vx - boxW / 2, vy - 12, boxW, 24);
+    }
+
+    if (created[0]) {
+      created[0].scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
+    setTimeout(() => created.forEach(el => el.remove()), 2200);
   }, 160);
 }
 
@@ -1051,6 +1134,83 @@ function bootViewerBridge() {
             window.parent.postMessage({ type: 'dsh-lw-synctex-backward', ...coords }, '*');
           }
         });
+
+        // Native-feeling PDF Preview Context Menu
+        const pdfCtx = document.createElement('div');
+        pdfCtx.className = 'dsh-lw-iframe-ctx';
+        document.body.appendChild(pdfCtx);
+        const hidePdfCtx = () => { pdfCtx.style.display = 'none'; };
+        document.addEventListener('mousedown', ev => { if (!pdfCtx.contains(ev.target)) hidePdfCtx(); });
+        document.addEventListener('keydown', ev => { if (ev.key === 'Escape') hidePdfCtx(); });
+        window.addEventListener('blur', hidePdfCtx);
+        viewerEl.addEventListener('contextmenu', ev => {
+          ev.preventDefault();
+          const coords = getPdfCoordsFromEvent(ev);
+          const selText = (window.getSelection ? window.getSelection().toString() : '').trim();
+          const addBtn = (label, fn, disabled) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = label;
+            if (disabled) b.disabled = true;
+            b.onclick = () => { hidePdfCtx(); fn(); };
+            pdfCtx.appendChild(b);
+          };
+          const addSep = () => {
+            const s = document.createElement('div');
+            s.className = 'sep';
+            pdfCtx.appendChild(s);
+          };
+          pdfCtx.innerHTML = '';
+          addBtn('同步到 LaTeX 源码 (SyncTeX)', () => {
+            if (coords) window.parent.postMessage({ type: 'dsh-lw-synctex-backward', ...coords }, '*');
+          }, !coords);
+          addBtn('复制选中内容', () => {
+            if (selText) void navigator.clipboard?.writeText(selText).catch(() => {});
+          }, !selText);
+          addBtn(selText ? '翻译选中内容' : '翻译当前段落', () => {
+            if (coords) void triggerPdfTranslate(coords, selText);
+          }, !coords);
+          addBtn('引用到对话', () => {
+            if (selText) {
+              window.parent.postMessage({ type: 'dsh-lw-quote', source: 'pdf', text: selText, page: coords ? coords.page : 1 }, '*');
+            }
+          }, !selText);
+          addBtn('添加备注', () => {
+            if (selText) {
+              window.parent.postMessage({
+                type: 'dsh-lw-annotate',
+                source: 'pdf',
+                text: selText,
+                page: coords ? coords.page : 1,
+                x: coords ? coords.x : 0,
+                y: coords ? coords.y : 0,
+              }, '*');
+            }
+          }, !selText);
+          addSep();
+          addBtn('适应整页', () => {
+            currentFitMode = 'page-fit';
+            currentScaleValue = 'page-fit';
+            applyFitAndPaint(app, 'page-fit', true, 'page-fit');
+            window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: 'page-fit' }, '*');
+            emitPdfViewState();
+          });
+          addBtn('适应页宽', () => {
+            currentFitMode = 'page-width';
+            currentScaleValue = 'page-width';
+            applyFitAndPaint(app, 'page-width', true, 'page-width');
+            window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: 'page-width' }, '*');
+            emitPdfViewState();
+          });
+          addBtn('放大', () => { try { app.zoomIn(); } catch {} });
+          addBtn('缩小', () => { try { app.zoomOut(); } catch {} });
+          addSep();
+          addBtn('刷新 PDF', () => { void reloadPdfPreserveScroll(currentPdfUrl); });
+          pdfCtx.style.display = 'flex';
+          const rect = pdfCtx.getBoundingClientRect();
+          pdfCtx.style.left = Math.max(8, Math.min(ev.clientX, window.innerWidth - rect.width - 8)) + 'px';
+          pdfCtx.style.top = Math.max(8, Math.min(ev.clientY, window.innerHeight - rect.height - 8)) + 'px';
+        });
       }
     });
   }, 50);
@@ -1091,7 +1251,7 @@ window.addEventListener('message', ev => {
 `
 }
 
-function buildHtmlPreviewHead(
+export function buildHtmlPreviewHead(
   theme: string,
   translationEnabled: boolean,
   workspace: string,
@@ -1270,6 +1430,41 @@ function buildHtmlPreviewHead(
   }
   #dsh-html-action-bar button:hover { background: #4c6ef5; color: #fff; }
   #dsh-html-action-bar .sep { width: 1px; height: 14px; background: rgba(148, 163, 184, 0.28); }
+  #dsh-html-ctx-menu {
+    position: fixed;
+    z-index: 10050;
+    min-width: 176px;
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(24, 24, 27, 0.96);
+    color: #f4f4f5;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+    backdrop-filter: blur(12px);
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 12px;
+  }
+  #dsh-html-ctx-menu button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 5px 10px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  #dsh-html-ctx-menu button:hover:not(:disabled) { background: rgba(76, 110, 245, 0.86); color: #fff; }
+  #dsh-html-ctx-menu button:disabled { opacity: 0.42; cursor: not-allowed; }
+  #dsh-html-ctx-menu .sep { height: 1px; background: rgba(148, 163, 184, 0.2); margin: 3px 6px; }
   .dsh-lw-html-sync-flash {
     border-radius: 6px;
     animation: dshLwHtmlSyncPulse 1.5s ease-out;
@@ -2087,6 +2282,57 @@ function buildHtmlPreviewHead(
         hideActions();
         emitHtmlSyncAnchor(ev);
       }
+    });
+
+    // Native-feeling HTML Preview Context Menu
+    const htmlCtx = document.createElement('div');
+    htmlCtx.id = 'dsh-html-ctx-menu';
+    document.body.appendChild(htmlCtx);
+    const hideHtmlCtx = () => { htmlCtx.style.display = 'none'; };
+    document.addEventListener('mousedown', ev => { if (!htmlCtx.contains(ev.target)) hideHtmlCtx(); });
+    document.addEventListener('keydown', ev => { if (ev.key === 'Escape') hideHtmlCtx(); });
+    window.addEventListener('blur', hideHtmlCtx);
+    document.body.addEventListener('contextmenu', ev => {
+      ev.preventDefault();
+      hideActions();
+      const sel = window.getSelection ? window.getSelection() : null;
+      const selText = sel ? sel.toString().trim() : '';
+      const heading = nearestHeading(sel && sel.rangeCount > 0 ? sel.anchorNode : ev.target);
+      htmlCtx.innerHTML = '';
+      const addBtn = (label, fn, disabled) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        if (disabled) b.disabled = true;
+        b.onclick = () => { hideHtmlCtx(); fn(); };
+        htmlCtx.appendChild(b);
+      };
+      const addSep = () => {
+        const s = document.createElement('div');
+        s.className = 'sep';
+        htmlCtx.appendChild(s);
+      };
+      addBtn('同步到 LaTeX / PDF', () => { emitHtmlSyncAnchor(ev); });
+      addBtn('复制选中内容', () => {
+        if (selText) void navigator.clipboard?.writeText(selText).catch(() => {});
+      }, !selText);
+      addBtn('引用到对话', () => {
+        if (selText) window.parent.postMessage({ type: 'dsh-lw-quote', source: 'html', text: selText, heading }, '*');
+      }, !selText);
+      addBtn('添加备注', () => {
+        if (selText) window.parent.postMessage({ type: 'dsh-lw-annotate', source: 'html', text: selText, heading }, '*');
+      }, !selText);
+      addSep();
+      addBtn(translationActive ? '关闭双语翻译' : '开启双语翻译', () => {
+        translationActive = !translationActive;
+        if (translationActive) void runTranslation();
+        else clearTranslation();
+      });
+      addBtn('刷新 HTML 预览', () => { window.location.reload(); });
+      htmlCtx.style.display = 'flex';
+      const rect = htmlCtx.getBoundingClientRect();
+      htmlCtx.style.left = Math.max(8, Math.min(ev.clientX, window.innerWidth - rect.width - 8)) + 'px';
+      htmlCtx.style.top = Math.max(8, Math.min(ev.clientY, window.innerHeight - rect.height - 8)) + 'px';
     });
   });
 

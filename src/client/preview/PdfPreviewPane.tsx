@@ -221,7 +221,17 @@ export function PdfPreviewPane({
   useEffect(() => {
     if (!syncForward) return
     iframeRef.current?.contentWindow?.postMessage(
-      { type: 'dsh-lw-synctex-forward', page: syncForward.page, x: syncForward.x, y: syncForward.y },
+      {
+        type: 'dsh-lw-synctex-forward',
+        page: syncForward.page,
+        x: syncForward.x,
+        y: syncForward.y,
+        h: syncForward.h,
+        v: syncForward.v,
+        width: syncForward.width,
+        height: syncForward.height,
+        boxes: syncForward.boxes,
+      },
       '*',
     )
   }, [syncForward?.seq])

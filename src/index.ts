@@ -1,19 +1,21 @@
 /**
  * Host entry point for `dsh-latex-workshop`.
  * Composes configuration persistence, per-workspace LaTeX engine, same-origin
- * PDF/HTML preview server + WebSocket hub, translation service, and native DSH Agent tools.
+ * PDF/HTML preview server + WebSocket hub, translation service, DSH LLM inline completion,
+ * model catalog discovery, and native DSH Agent tools.
  */
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { CompletionCatalog } from './engine/completion/catalog.js'
+import { setCustomToolPath } from './engine/proc-env.js'
 import { TranslationService, parseJsonStringArray } from './engine/translate/translation.js'
 import { WorkspaceManager } from './engine/workspace-manager.js'
 import { registerLatexAgentTools } from './host/agent-tools.js'
 import { LatexConfigStore, type DshCredentialsLike } from './host/config-store.js'
 import { PreviewServer } from './host/preview-server.js'
-import { mountHostRoutes, type DshWebServerLike } from './host/routes.js'
-import type { WsServerEvent } from './shared/types.js'
+import { mountHostRoutes, type DshLlmBridge, type DshWebServerLike } from './host/routes.js'
+import type { DshModelGroup, WsServerEvent } from './shared/types.js'
 
 export const name = 'dsh-latex-workshop'
 export type Config = Record<string, unknown>
@@ -22,11 +24,133 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // When compiled to `lib/index.js`, plugin root is `..`; when running from `src/index.ts`, also `..`.
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
 
+interface DshHostLlmServiceLike {
+  listProviders?: () => Array<{ id: string; name: string }>
+  listModels?: (providerId: string) => Promise<Array<{ id: string; name: string }>>
+  stream?: (options: Record<string, unknown>) => AsyncIterable<{ type?: string; text?: string; delta?: string }>
+  complete?: (req: unknown) => Promise<{ text?: string; content?: string }>
+  chat?: (req: unknown) => Promise<{ text?: string; content?: string }>
+}
+
+function createDshLlmBridge(ctx: Context): DshLlmBridge {
+  let cachedProviders: { at: number; providers: DshModelGroup[] } | null = null
+
+  const getLlm = (): DshHostLlmServiceLike | undefined =>
+    ctx.get('llm') as DshHostLlmServiceLike | undefined
+
+  const listProviders = async (forceRefresh = false): Promise<{ providers: DshModelGroup[]; available: boolean }> => {
+    const llm = getLlm()
+    if (!llm || typeof llm.listProviders !== 'function') {
+      return { providers: [], available: Boolean(llm) }
+    }
+    if (!forceRefresh && cachedProviders && Date.now() - cachedProviders.at < 30_000) {
+      return { providers: cachedProviders.providers, available: true }
+    }
+    const rawProviders = llm.listProviders()
+    const providers = await Promise.all(
+      rawProviders.map(async p => {
+        let models: Array<{ id: string; name: string }> = []
+        if (typeof llm.listModels === 'function') {
+          try {
+            const list = await llm.listModels(p.id)
+            models = list.map(m => ({ id: m.id, name: m.name || m.id }))
+          } catch {
+            // Keep provider visible even if remote model listing fails transiently.
+          }
+        }
+        return { id: p.id, name: p.name || p.id, models }
+      }),
+    )
+    cachedProviders = { at: Date.now(), providers }
+    return { providers, available: true }
+  }
+
+  const runPrompt = async (opts: {
+    provider?: string
+    model?: string
+    system: string
+    userText: string
+    maxTokens?: number
+    signal?: AbortSignal
+  }): Promise<{ text: string; provider: string; model: string }> => {
+    const llm = getLlm()
+    if (!llm) {
+      throw new Error('DSH LLM service is not available.')
+    }
+
+    let provider = (opts.provider ?? '').trim()
+    let model = (opts.model ?? '').trim()
+
+    if (!provider || !model) {
+      const catalog = await listProviders(false)
+      const firstWithModel = catalog.providers.find(p => p.models.length > 0)
+      if (firstWithModel) {
+        if (!provider) provider = firstWithModel.id
+        if (!model) {
+          const matchingProv = catalog.providers.find(p => p.id === provider) ?? firstWithModel
+          model = matchingProv.models[0]?.id ?? ''
+          provider = matchingProv.id
+        }
+      }
+    }
+
+    if (typeof llm.stream === 'function' && provider && model) {
+      let text = ''
+      const stream = llm.stream({
+        provider,
+        model,
+        system: opts.system,
+        messages: [
+          {
+            role: 'user',
+            content: [{ type: 'text', text: opts.userText }],
+          },
+        ],
+        maxTokens: opts.maxTokens ?? 160,
+        purpose: 'session-title',
+        signal: opts.signal,
+      })
+      for await (const chunk of stream) {
+        if (opts.signal?.aborted) break
+        if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          text += chunk.text
+        } else if (chunk && typeof chunk.delta === 'string') {
+          text += chunk.delta
+        }
+      }
+      return { text, provider, model }
+    }
+
+    const legacyFn = llm.complete ?? llm.chat
+    if (typeof legacyFn === 'function') {
+      const resp = await legacyFn.call(llm, {
+        provider: provider || undefined,
+        model: model || undefined,
+        messages: [
+          { role: 'system', content: opts.system },
+          { role: 'user', content: opts.userText },
+        ],
+        maxTokens: opts.maxTokens ?? 160,
+      })
+      return { text: resp?.text ?? resp?.content ?? '', provider, model }
+    }
+
+    throw new Error('DSH LLM service does not expose stream() or complete() method.')
+  }
+
+  return {
+    listProviders,
+    runPrompt,
+  }
+}
+
 export function apply(ctx: Context): void {
   const credentials = ctx.get('credentials') as DshCredentialsLike | undefined
   const configStore = new LatexConfigStore(process.env.DSH_HOME, credentials)
+  setCustomToolPath(configStore.getGlobalConfig()['latex.env.path'])
   const previewServer = new PreviewServer(PLUGIN_ROOT)
   const completionCatalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
+  const dshLlm = createDshLlmBridge(ctx)
 
   // Optional DSH LLM bridge for the `dsh` translation engine
   const dshLlmTranslate = async (
@@ -34,29 +158,17 @@ export function apply(ctx: Context): void {
     sourceLanguage: string,
     targetLanguage: string,
   ): Promise<string[]> => {
-    const llm = ctx.get('llm') as {
-      complete?: (req: unknown) => Promise<{ text?: string; content?: string }>
-      chat?: (req: unknown) => Promise<{ text?: string; content?: string }>
-    } | undefined
-    if (!llm) {
-      throw new Error('DSH LLM service is not available; configure Google/Microsoft/AI engine instead.')
-    }
     const prompt = [
       `Translate this JSON array of academic LaTeX text fragments from ${sourceLanguage || 'auto'} to ${targetLanguage || 'zh-CN'}.`,
       'Output ONLY a JSON array of translated strings with the exact same length. Preserve placeholder tokens like [[M0]] / [[R0]] and LaTeX math ($...$, $$...$$, \\(...\\), \\[...\\]) verbatim.',
       JSON.stringify(parts),
     ].join('\n')
-    const fn = llm.complete ?? llm.chat
-    if (typeof fn !== 'function') {
-      throw new Error('DSH LLM service does not expose a direct completion method.')
-    }
-    const resp = await fn.call(llm, {
-      messages: [
-        { role: 'system', content: 'You are a precise academic translator. Output only a JSON string array.' },
-        { role: 'user', content: prompt },
-      ],
+    const res = await dshLlm.runPrompt({
+      system: 'You are a precise academic translator. Output only a JSON string array.',
+      userText: prompt,
+      maxTokens: 2048,
     })
-    const raw = resp?.text ?? resp?.content ?? ''
+    const raw = res.text
     const parsed = parseJsonStringArray(raw)
     if (parsed && parsed.length === parts.length) return parsed
     if (parts.length === 1 && raw.trim()) return [raw.trim()]
@@ -91,6 +203,7 @@ export function apply(ctx: Context): void {
         previewServer,
         translationService,
         completionCatalog,
+        dshLlm,
       })
       broadcastFn = mounted.broadcast
       webCtx.effect(() => () => {

@@ -21,6 +21,7 @@ import {
 import { DEFAULT_CONFIG, PRESET_PROFILES } from '../../shared/defaults.js'
 import type {
   AutoBuildMode,
+  DshModelGroup,
   EditorAutoSaveMode,
   LatexRecipeConfig,
   LatexWorkshopConfig,
@@ -131,6 +132,9 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [envTools, setEnvTools] = useState<ToolEnvCheck[]>([])
   const [envLoading, setEnvLoading] = useState(false)
+  const [dshModels, setDshModels] = useState<DshModelGroup[]>([])
+  const [dshModelsAvailable, setDshModelsAvailable] = useState(true)
+  const [modelsLoading, setModelsLoading] = useState(false)
 
   const [testingPrimary, setTestingPrimary] = useState(false)
   const [primaryTestRes, setPrimaryTestRes] = useState<string | null>(null)
@@ -152,6 +156,7 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
       .then(res => { setConfig(res.config); setLoading(false) })
       .catch(() => setLoading(false))
     void refreshEnv()
+    void refreshDshModels(false)
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       if (autoSaveDebounceRef.current) clearTimeout(autoSaveDebounceRef.current)
@@ -166,6 +171,20 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
       setEnvTools(res.tools)
     } catch { /* ignore */ }
     finally { setEnvLoading(false) }
+  }
+
+  const refreshDshModels = async (forceRefresh = false): Promise<void> => {
+    setModelsLoading(true)
+    try {
+      const res = await latexApi.listDshModels(forceRefresh)
+      setDshModels(res.providers ?? [])
+      setDshModelsAvailable(Boolean(res.available))
+    } catch {
+      setDshModels([])
+      setDshModelsAvailable(false)
+    } finally {
+      setModelsLoading(false)
+    }
   }
 
   const persistConfig = async (next: LatexWorkshopConfig): Promise<LatexWorkshopConfig> => {
@@ -421,15 +440,48 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           <SettingRow
-            label={isZh ? '默认编译配方' : 'Default Recipe'}
-            desc={isZh ? '点击「编译」或自动构建时优先使用的工具链配方。' : 'Recipe executed by default on build.'}
+            label={isZh ? '自定义工具链 PATH (latex.env.path)' : 'Custom Toolchain PATH (latex.env.path)'}
+            desc={isZh
+              ? '补充 TeX Live / MiKTeX / Pandoc / SyncTeX 所在目录以兼容不同系统（macOS/Linux 用 : 或换行分隔，Windows 用 ; 分隔，优先于系统 PATH）。'
+              : 'Extra directories prepended to PATH for TeX Live / MiKTeX / Pandoc (separate with : on macOS/Linux, ; on Windows, or newlines).'}
+            stacked
+          >
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="dsh-lw-input"
+                style={{ flex: 1, fontFamily: 'monospace', fontSize: 12 }}
+                placeholder={isZh ? '例如：/Library/TeX/texbin:/opt/homebrew/bin 或 C:\\texlive\\2025\\bin\\windows' : 'e.g. /Library/TeX/texbin:/opt/homebrew/bin or C:\\texlive\\2025\\bin\\windows'}
+                value={config['latex.env.path'] ?? ''}
+                onChange={e => setAutoSave('latex.env.path', e.target.value)}
+                onBlur={() => {
+                  void persistConfig(latestConfigRef.current).then(() => refreshEnv())
+                }}
+              />
+              <button
+                type="button"
+                className="dsh-lw-btn subtle"
+                disabled={envLoading}
+                onClick={() => {
+                  void persistConfig(latestConfigRef.current).then(() => refreshEnv())
+                }}
+                title={isZh ? '保存并重新检测工具链' : 'Save & Re-check Toolchain'}
+              >
+                <RefreshCw size={12} />
+                <span>{isZh ? '检测' : 'Check'}</span>
+              </button>
+            </div>
+          </SettingRow>
+
+          <SettingRow
+            label={isZh ? '默认编译指令' : 'Default Build Command'}
+            desc={isZh ? '点击「编译」或自动构建时优先使用的工具链指令。' : 'Build command chain executed by default on build.'}
           >
             <select
               className="dsh-lw-sselect compact"
               value={config['latex.recipe.default']}
               onChange={e => setAndSave('latex.recipe.default', e.target.value)}
             >
-              <option value="first">{isZh ? '列表第一项 (first)' : 'First recipe'}</option>
+              <option value="first">{isZh ? '列表第一项 (first)' : 'First command'}</option>
               <option value="lastUsed">{isZh ? '上次使用 (lastUsed)' : 'Last used'}</option>
               {config['latex.recipes'].map(r => <option key={r.name} value={r.name}>{r.name}</option>)}
             </select>
@@ -498,8 +550,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           <SettingRow
-            label={isZh ? '配方队列管理' : 'Recipe Pipeline'}
-            desc={isZh ? '调整顺序或添加自定义多步工具链（如 xelatex → biber → xelatex）。' : 'Reorder or add multi-step build recipes.'}
+            label={isZh ? '编译指令队列管理' : 'Build Command Pipeline'}
+            desc={isZh ? '调整顺序或添加自定义多步编译指令（如 xelatex → biber → xelatex）。' : 'Reorder or add multi-step build commands.'}
             stacked
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -529,7 +581,7 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 </div>
               ))}
               <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                <input className="dsh-lw-input" style={{ flex: 1 }} placeholder={isZh ? '配方名称' : 'Recipe name'} value={newRecipeName} onChange={e => setNewRecipeName(e.target.value)} />
+                <input className="dsh-lw-input" style={{ flex: 1 }} placeholder={isZh ? '指令名称' : 'Command name'} value={newRecipeName} onChange={e => setNewRecipeName(e.target.value)} />
                 <input className="dsh-lw-input" style={{ flex: 2 }} placeholder="xelatex, bibtex, xelatex, xelatex" value={newRecipeTools} onChange={e => setNewRecipeTools(e.target.value)} />
                 <button
                   type="button"
@@ -910,9 +962,113 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             <ToggleSwitch checked={config['dsh.editor.autoSaveOnBuild']} onChange={v => setAndSave('dsh.editor.autoSaveOnBuild', v)} label="Auto save" />
           </SettingRow>
 
-          <SettingRow label={isZh ? '智能补全（命令 / 环境 / 引用 / 文献）' : 'LaTeX Intellisense'} desc={isZh ? '基于 LaTeX-Workshop 词库与项目级 \\label / .bib 索引提供实时补全。' : 'Enable command, env, ref, and citation completion.'}>
+          <SettingRow label={isZh ? '智能补全（语法 / 括号 / 路径 / 引用）' : 'LaTeX Intellisense'} desc={isZh ? '支持 LaTeX 语法、括号与环境自动配对、项目文件路径（\\input / \\includegraphics / \\bibliography）及 \\label / .bib 补全。' : 'Enable syntax, bracket/env pairing, file path, ref, and citation completion.'}>
             <ToggleSwitch checked={config['intellisense.enabled']} onChange={v => setAndSave('intellisense.enabled', v)} label="Intellisense" />
           </SettingRow>
+
+          <SettingRow
+            label={isZh ? 'AI 上下文智能补全（Tab 虚影）' : 'AI Contextual Inline Completion (Tab Ghost Text)'}
+            desc={isZh ? '类似 VS Code / Cursor 的 Tab 虚影补全：默认关闭，开启后在输入停顿时调用所选 DSH 模型预测后续 LaTeX 内容，按 Tab 接受、Esc 取消。' : 'Cursor/VS Code-style inline ghost-text suggestions powered by a DSH model (disabled by default). Press Tab to accept, Esc to dismiss.'}
+            badge={config['dsh.completion.ai.enabled'] ? (isZh ? '已开启' : 'ON') : undefined}
+          >
+            <ToggleSwitch
+              checked={Boolean(config['dsh.completion.ai.enabled'])}
+              onChange={v => setAndSave('dsh.completion.ai.enabled', v)}
+              label="AI inline completion"
+            />
+          </SettingRow>
+
+          {config['dsh.completion.ai.enabled'] ? (
+            <>
+              <SettingRow
+                label={isZh ? 'AI 补全模型（DSH 已配置模型）' : 'AI Completion Model (DSH)'}
+                desc={isZh
+                  ? '直接复用 DeepSeek Harness 已配置的模型供应商与模型列表；留空则自动选用首个可用模型。'
+                  : 'Select a provider & model configured in DeepSeek Harness, or leave as default.'}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <select
+                    className="dsh-lw-sselect"
+                    style={{ minWidth: 220, maxWidth: 290 }}
+                    value={
+                      config['dsh.completion.ai.provider'] && config['dsh.completion.ai.model']
+                        ? `${config['dsh.completion.ai.provider']}::${config['dsh.completion.ai.model']}`
+                        : ''
+                    }
+                    onChange={e => {
+                      const val = e.target.value
+                      let provider = ''
+                      let model = ''
+                      if (val.includes('::')) {
+                        const idx = val.indexOf('::')
+                        provider = val.slice(0, idx)
+                        model = val.slice(idx + 2)
+                      }
+                      const next: LatexWorkshopConfig = {
+                        ...latestConfigRef.current,
+                        'dsh.completion.ai.provider': provider,
+                        'dsh.completion.ai.model': model,
+                      }
+                      latestConfigRef.current = next
+                      setConfig(next)
+                      void persistConfig(next)
+                    }}
+                  >
+                    <option value="">
+                      {dshModelsAvailable
+                        ? (isZh ? '自动（首个可用 DSH 模型）' : 'Auto (First available DSH model)')
+                        : (isZh ? '未检测到可用 DSH 模型' : 'No DSH models available')}
+                    </option>
+                    {config['dsh.completion.ai.provider'] &&
+                    config['dsh.completion.ai.model'] &&
+                    !dshModels.some(
+                      g =>
+                        g.id === config['dsh.completion.ai.provider'] &&
+                        g.models.some(m => m.id === config['dsh.completion.ai.model']),
+                    ) ? (
+                      <option value={`${config['dsh.completion.ai.provider']}::${config['dsh.completion.ai.model']}`}>
+                        {config['dsh.completion.ai.provider']} / {config['dsh.completion.ai.model']}
+                      </option>
+                    ) : null}
+                    {dshModels.map(group => (
+                      <optgroup key={group.id} label={group.name}>
+                        {group.models.map(m => (
+                          <option key={`${group.id}::${m.id}`} value={`${group.id}::${m.id}`}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="dsh-lw-btn icon-only"
+                    disabled={modelsLoading}
+                    onClick={() => { void refreshDshModels(true) }}
+                    title={isZh ? '刷新 DSH 模型列表' : 'Refresh DSH models'}
+                  >
+                    <RefreshCw size={12} />
+                  </button>
+                </div>
+              </SettingRow>
+
+              <SettingRow
+                label={isZh ? 'AI 补全触发延迟' : 'AI Completion Trigger Delay'}
+                desc={isZh ? '输入停顿多久后触发一次虚影补全请求（延迟越短响应越快，但请求次数更多）。' : 'Idle debounce delay before requesting an inline AI suggestion.'}
+              >
+                <SegmentedPills
+                  value={String(config['dsh.completion.ai.debounceMs'] ?? 450)}
+                  options={[
+                    { value: '300', label: '300ms' },
+                    { value: '450', label: '450ms' },
+                    { value: '700', label: '700ms' },
+                    { value: '1000', label: '1s' },
+                  ]}
+                  onChange={v => setAndSave('dsh.completion.ai.debounceMs', Number(v))}
+                />
+              </SettingRow>
+            </>
+          ) : null}
 
           <SettingRow label={isZh ? '大纲包含图表并联动预览' : 'Outline Floats & Sync'} desc={isZh ? '在大纲中展示 Figure / Table，点击章节时同步滚动 PDF 与 HTML。' : 'Include figures/tables and sync preview on outline click.'}>
             <ToggleSwitch

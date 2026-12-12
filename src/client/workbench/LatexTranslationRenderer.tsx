@@ -14,7 +14,7 @@ import { API_ROUTES } from '../../shared/routes.js'
 
 const KATEX_CSS_LINK_ID = 'dsh-lw-katex-css'
 
-function ensureKatexStylesheet(): void {
+export function ensureKatexStylesheet(): void {
   if (typeof document === 'undefined' || !document.head) return
   if (document.getElementById(KATEX_CSS_LINK_ID)) return
   const link = document.createElement('link')

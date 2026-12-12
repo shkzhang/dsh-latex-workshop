@@ -4,6 +4,7 @@
  */
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { spawn } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
@@ -14,6 +15,7 @@ import type {
   AnnotationAuthor,
   AnnotationCategory,
   AnnotationStatus,
+  DshModelGroup,
   HtmlSyncAnchor,
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
@@ -21,6 +23,7 @@ import type {
   TranslationRequestPayload,
   WsServerEvent,
 } from '../shared/types.js'
+import { setCustomToolPath } from '../engine/proc-env.js'
 import type { BuildTarget } from '../engine/compile/builder.js'
 import { getHtmlPath, getPdfPath } from '../engine/compile/recipe.js'
 import { synctexBackward, synctexForward } from '../engine/locate/synctex.js'
@@ -55,6 +58,18 @@ export interface DshWebServerLike {
   }): () => void
 }
 
+export interface DshLlmBridge {
+  listProviders: (forceRefresh?: boolean) => Promise<{ providers: DshModelGroup[]; available: boolean }>
+  runPrompt: (opts: {
+    provider?: string
+    model?: string
+    system: string
+    userText: string
+    maxTokens?: number
+    signal?: AbortSignal
+  }) => Promise<{ text: string; provider: string; model: string }>
+}
+
 export interface HostRouteDeps {
   webServer: DshWebServerLike
   workspaceManager: WorkspaceManager
@@ -62,6 +77,7 @@ export interface HostRouteDeps {
   previewServer: PreviewServer
   translationService: TranslationService
   completionCatalog: CompletionCatalog
+  dshLlm?: DshLlmBridge
 }
 
 export function mountHostRoutes(deps: HostRouteDeps): {
@@ -277,6 +293,31 @@ async function handleHttp(
     return sendJson(res, 200, proj.writeFile(body.file, body.content, Boolean(body.build), { autoSave: Boolean(body.autoSave) }))
   }
 
+  if (pathname === API_ROUTES.fileReveal && method === 'POST') {
+    const body = await readJsonBody<{ workspace: string; path: string }>(req)
+    if (!body.workspace || !body.path) {
+      return sendJson(res, 400, { error: 'workspace and path are required' })
+    }
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const safePath = proj.assertInsideWorkspace(body.path)
+    if (!fs.existsSync(safePath)) {
+      return sendJson(res, 404, { error: 'Path does not exist' })
+    }
+    try {
+      if (process.platform === 'darwin') {
+        spawn('open', ['-R', safePath], { detached: true, stdio: 'ignore' }).unref()
+      } else if (process.platform === 'win32') {
+        spawn('explorer', [`/select,${safePath}`], { detached: true, stdio: 'ignore' }).unref()
+      } else {
+        const dir = fs.statSync(safePath).isDirectory() ? safePath : path.dirname(safePath)
+        spawn('xdg-open', [dir], { detached: true, stdio: 'ignore' }).unref()
+      }
+      return sendJson(res, 200, { ok: true, path: safePath })
+    } catch (err) {
+      return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
   // Build / Stop / Clean
   if (pathname === API_ROUTES.build && method === 'POST') {
     const body = await readJsonBody<{
@@ -433,6 +474,102 @@ async function handleHttp(
     return sendJson(res, 200, { ...staticCat, ...dynamicCat })
   }
 
+  // DSH available LLM providers & models catalog (for AI inline completion settings)
+  if (pathname === API_ROUTES.dshModels && method === 'GET') {
+    const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+    if (!deps.dshLlm) {
+      return sendJson(res, 200, { providers: [], available: false })
+    }
+    try {
+      const result = await deps.dshLlm.listProviders(refresh)
+      return sendJson(res, 200, result)
+    } catch (err) {
+      return sendJson(res, 200, {
+        providers: [],
+        available: false,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  // AI-driven contextual LaTeX inline ghost-text completion (Fill-in-the-Middle)
+  if (pathname === API_ROUTES.aiComplete && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace?: string
+      file?: string
+      prefix?: string
+      suffix?: string
+      line?: number
+      column?: number
+    }>(req)
+    const cfg = deps.configStore.getConfig(body.workspace)
+    if (!cfg['dsh.completion.ai.enabled']) {
+      return sendJson(res, 200, { completion: '', disabled: true })
+    }
+    if (!deps.dshLlm) {
+      return sendJson(res, 200, { completion: '', unavailable: true })
+    }
+    const rawPrefix = typeof body.prefix === 'string' ? body.prefix : ''
+    const rawSuffix = typeof body.suffix === 'string' ? body.suffix : ''
+    if (!rawPrefix.trim()) {
+      return sendJson(res, 200, { completion: '' })
+    }
+    const prefix = rawPrefix.slice(-2400)
+    const suffix = rawSuffix.slice(0, 800)
+    const fileLabel = body.file ? path.basename(body.file) : 'document.tex'
+
+    const system = [
+      'You are an inline LaTeX code completion engine (like GitHub Copilot / Cursor Tab).',
+      'Return ONLY the exact text to insert immediately at <CURSOR>.',
+      'Do NOT repeat text that already appears before <CURSOR> or after <CURSOR>.',
+      'Do NOT wrap your answer in markdown code fences, quotes, or explanations.',
+      'Keep completions concise (at most 1-3 lines, idiomatic academic LaTeX, valid syntax and balanced braces/environments).',
+      'If no helpful continuation exists, return an empty string.',
+    ].join('\n')
+
+    const userText = [
+      `File: ${fileLabel}${body.line ? ` (line ${body.line})` : ''}`,
+      'Complete the LaTeX text at <CURSOR>:',
+      '<<<BEFORE_CURSOR>>>',
+      prefix,
+      '<<<CURSOR>>>',
+      suffix,
+      '<<<AFTER_CURSOR>>>',
+    ].join('\n')
+
+    const ac = new AbortController()
+    const onClose = () => ac.abort()
+    req.on('close', onClose)
+    const timer = setTimeout(() => ac.abort(), 9000)
+    try {
+      const resp = await deps.dshLlm.runPrompt({
+        provider: cfg['dsh.completion.ai.provider'] || undefined,
+        model: cfg['dsh.completion.ai.model'] || undefined,
+        system,
+        userText,
+        maxTokens: 160,
+        signal: ac.signal,
+      })
+      const completion = sanitizeAiCompletion(resp.text, prefix, suffix)
+      return sendJson(res, 200, {
+        completion,
+        provider: resp.provider,
+        model: resp.model,
+      })
+    } catch (err) {
+      if (ac.signal.aborted) {
+        return sendJson(res, 200, { completion: '', aborted: true })
+      }
+      return sendJson(res, 200, {
+        completion: '',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      clearTimeout(timer)
+      req.off('close', onClose)
+    }
+  }
+
   // Translation: HTML / Generic text
   if (pathname === API_ROUTES.translate && method === 'POST') {
     const body = await readJsonBody<TranslationRequestPayload>(req)
@@ -548,6 +685,7 @@ async function handleHttp(
       const saved = body.scope === 'workspace' && body.workspace
         ? deps.configStore.saveWorkspaceConfig(body.workspace, body.patch)
         : deps.configStore.saveGlobalConfig(body.patch)
+      setCustomToolPath(deps.configStore.getConfig(body.workspace)['latex.env.path'])
       deps.workspaceManager.onConfigUpdated(body.workspace)
       const redacted = redactConfigForClient(saved)
       broadcast({ type: 'config-updated', workspace: body.workspace, config: redacted })
@@ -561,6 +699,7 @@ async function handleHttp(
       workspace?: string
     }>(req)
     const { config, importedKeys } = deps.configStore.importFromVsCode(body.settings ?? {}, body.workspace)
+    setCustomToolPath(deps.configStore.getConfig(body.workspace)['latex.env.path'])
     const redacted = redactConfigForClient(config)
     broadcast({ type: 'config-updated', workspace: body.workspace, config: redacted })
     return sendJson(res, 200, { config: redacted, importedKeys })
@@ -704,10 +843,65 @@ async function handleHttp(
 
   // Toolchain environment health check
   if (pathname === API_ROUTES.envCheck && method === 'GET') {
+    const workspace = url.searchParams.get('workspace') ?? undefined
+    const cfg = deps.configStore.getConfig(workspace)
+    setCustomToolPath(cfg['latex.env.path'])
     return sendJson(res, 200, { tools: checkEnvironmentToolchain() })
   }
 
   sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` })
+}
+
+export function sanitizeAiCompletion(raw: string, prefix: string, suffix: string): string {
+  if (!raw) return ''
+  let text = raw.replace(/\r\n/g, '\n')
+  // Strip accidental markdown code fences
+  const fenceMatch = text.match(/^\s*```(?:latex|tex)?\s*\n?([\s\S]*?)\n?\s*```\s*$/i)
+  if (fenceMatch) {
+    text = fenceMatch[1] ?? ''
+  }
+  // Strip echoed cursor markers if any
+  text = text.replace(/<<<(?:BEFORE_CURSOR|CURSOR|AFTER_CURSOR)>>>/g, '')
+  // Trim trailing whitespace-only lines
+  text = text.replace(/\n+$/, '')
+
+  // Remove accidental overlap with end of prefix (up to 80 chars)
+  const prefixTail = prefix.slice(-80)
+  const maxPrefixOverlap = Math.min(prefixTail.length, text.length)
+  for (let len = maxPrefixOverlap; len >= 3; len--) {
+    if (prefixTail.endsWith(text.slice(0, len))) {
+      text = text.slice(len)
+      break
+    }
+  }
+
+  // Remove accidental overlap with start of suffix (up to 80 chars, plus single closing delimiter)
+  const suffixHead = suffix.slice(0, 80)
+  const maxSuffixOverlap = Math.min(suffixHead.length, text.length)
+  let trimmedSuffix = false
+  for (let len = maxSuffixOverlap; len >= 2; len--) {
+    if (suffixHead.startsWith(text.slice(-len))) {
+      text = text.slice(0, text.length - len)
+      trimmedSuffix = true
+      break
+    }
+  }
+  if (!trimmedSuffix && text.length > 0 && suffixHead.length > 0) {
+    const lastCh = text[text.length - 1]!
+    if (suffixHead[0] === lastCh && (lastCh === '}' || lastCh === ']' || lastCh === ')' || lastCh === '$')) {
+      text = text.slice(0, -1)
+    }
+  }
+
+  // Cap completion length to keep inline ghost text tidy
+  const lines = text.split('\n')
+  if (lines.length > 6) {
+    text = lines.slice(0, 6).join('\n')
+  }
+  if (text.length > 420) {
+    text = text.slice(0, 420)
+  }
+  return text.trim().length === 0 ? '' : text
 }
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {

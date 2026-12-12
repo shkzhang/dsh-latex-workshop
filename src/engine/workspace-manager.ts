@@ -182,6 +182,7 @@ export class WorkspaceProject {
     }
 
     const config = this.getConfig(this.workspace)
+    this.clearStaleBuildDiagnostics(abs)
     this.lintDiagnostics = runLinters(abs, this.rootFile, config)
     this.refreshOutline()
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
@@ -860,12 +861,14 @@ export class WorkspaceProject {
       }
     }
 
+    this.clearStaleBuildDiagnostics(abs)
     this.recordHistorySafe(abs, freshContent, 'ai-change')
     if (this.annotations.relocateForFile(abs, freshContent)) {
       this.emit({ type: 'annotations-updated', workspace: this.workspace, annotations: this.annotations.list() })
     }
     this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
     this.refreshOutline()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
     const config = this.getConfig(this.workspace)
     if (config['latex.autoBuild.run'] === 'onFileChange') {
       this.scheduleAutoBuild(config['latex.autoBuild.interval'] ?? 1000)
@@ -882,6 +885,16 @@ export class WorkspaceProject {
       this.lastAutoBuildAt = now
       void this.build()
     }, wait)
+  }
+
+  private clearStaleBuildDiagnostics(editedAbsPath: string): void {
+    if (this.buildDiagnostics.length === 0) return
+    const target = path.resolve(editedAbsPath)
+    this.buildDiagnostics = this.buildDiagnostics.filter(d => {
+      if (!d.file) return false
+      const diagAbs = path.isAbsolute(d.file) ? path.resolve(d.file) : path.resolve(this.workspace, d.file)
+      return diagAbs !== target
+    })
   }
 
   private appendLog(line: string): void {

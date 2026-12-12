@@ -11,6 +11,7 @@ import type {
   AnnotationStatus,
   CheckCitesResult,
   CompletionEntry,
+  DshModelGroup,
   HtmlSyncAnchor,
   HtmlSyncSourceResult,
   LatexAnnotation,
@@ -23,6 +24,7 @@ import type {
   NavigateHighlightPayload,
   PreviewTheme,
   SyncTexBackwardResult,
+  SyncTexBox,
   SyncTexForwardResult,
   ToolEnvCheck,
   TranslationEngineName,
@@ -55,6 +57,11 @@ export interface SyncForwardEvent {
   page: number
   x: number
   y: number
+  h?: number
+  v?: number
+  width?: number
+  height?: number
+  boxes?: SyncTexBox[]
   seq: number
 }
 
@@ -195,6 +202,12 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, file, content, build, autoSave }),
     }),
+  revealInFileManager: (workspace: string, targetPath: string) =>
+    fetchJson<{ ok: boolean; path: string }>(API_ROUTES.fileReveal, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, path: targetPath }),
+    }),
   build: (workspace: string, opts: { target?: 'pdf' | 'html' | 'both'; recipeName?: string; htmlRecipeName?: string; rootFile?: string } = {}) =>
     fetchJson<{ success: boolean; error?: string; durationMs: number; diagnostics: LatexDiagnostic[] }>(API_ROUTES.build, {
       method: 'POST',
@@ -296,7 +309,34 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, parts }),
     }),
-  envCheck: () => fetchJson<{ tools: ToolEnvCheck[] }>(API_ROUTES.envCheck),
+  envCheck: (workspace?: string) => {
+    const qs = workspace ? `?${new URLSearchParams({ workspace }).toString()}` : ''
+    return fetchJson<{ tools: ToolEnvCheck[] }>(`${API_ROUTES.envCheck}${qs}`)
+  },
+  listDshModels: (refresh = false) => {
+    const qs = refresh ? '?refresh=1' : ''
+    return fetchJson<{ providers: DshModelGroup[]; available: boolean; error?: string }>(`${API_ROUTES.dshModels}${qs}`)
+  },
+  aiComplete: (
+    payload: {
+      workspace: string
+      file?: string
+      prefix: string
+      suffix: string
+      line?: number
+      column?: number
+    },
+    signal?: AbortSignal,
+  ) =>
+    fetchJson<{ completion: string; provider?: string; model?: string; disabled?: boolean; unavailable?: boolean; aborted?: boolean }>(
+      API_ROUTES.aiComplete,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      },
+    ),
   historyList: (workspace: string, file?: string) => {
     const qs = new URLSearchParams({ workspace })
     if (file) qs.set('file', file)
@@ -662,8 +702,35 @@ class WorkspaceClientStore {
       if (!cur) return s
       nextDirty = content !== cur.savedContent
       hasConflict = cur.externalChanged
+      // Immediately clear stale compile diagnostics for this file once the user edits it
+      let nextSnapshot = s.snapshot
+      if (nextSnapshot && nextSnapshot.diagnostics.length > 0) {
+        const isBuildSource = (src: LatexDiagnostic['source']): boolean =>
+          src === 'LaTeX' || src === 'BibTeX' || src === 'Biber' || src === 'HTML'
+        const remaining = nextSnapshot.diagnostics.filter(d => {
+          if (!isBuildSource(d.source)) return true
+          if (!d.file) return false
+          return d.file !== filePath && !filePath.endsWith(d.file)
+        })
+        if (remaining.length !== nextSnapshot.diagnostics.length) {
+          nextSnapshot = {
+            ...nextSnapshot,
+            diagnostics: remaining,
+            files: nextSnapshot.files.map(f => {
+              if (f.path !== filePath) return f
+              const fileRemain = remaining.filter(d => d.file === filePath || filePath.endsWith(d.file))
+              return {
+                ...f,
+                errorCount: fileRemain.filter(d => d.severity === 'error').length,
+                warningCount: fileRemain.filter(d => d.severity === 'warning').length,
+              }
+            }),
+          }
+        }
+      }
       return {
         ...s,
+        snapshot: nextSnapshot,
         buffers: {
           ...s.buffers,
           [filePath]: {

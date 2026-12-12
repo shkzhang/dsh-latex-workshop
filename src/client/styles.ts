@@ -156,7 +156,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   align-items: center;
   flex-wrap: nowrap;
   gap: 6px;
-  height: 36px;
+  height: 38px;
   padding: 0 8px;
   border-bottom: 0.5px solid var(--lw-border);
   background: var(--lw-bg);
@@ -168,13 +168,20 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 .dsh-lw-inline-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   flex: 1;
   min-width: 0;
+  height: 100%;
+  padding: 4px 0;
   overflow-x: auto;
+  overflow-y: hidden;
   scrollbar-width: none;
 }
-.dsh-lw-inline-tabs::-webkit-scrollbar { display: none; }
+.dsh-lw-root .dsh-lw-inline-tabs::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
 
 .dsh-lw-root-dot {
   width: 5px;
@@ -476,9 +483,10 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 }
 
 .dsh-lw-rail {
-  width: 232px;
+  width: 236px;
+  min-width: 170px;
+  max-width: 520px;
   flex-shrink: 0;
-  border-right: 0.5px solid var(--lw-border);
   background: var(--lw-bg);
   display: flex;
   flex-direction: column;
@@ -754,6 +762,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .dsh-lw-filetab:hover {
   background: var(--lw-hover);
@@ -2029,5 +2038,212 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   display: inline-block;
   margin-bottom: 2px;
   font-size: 1.04em;
+}
+
+/* ============================================================================
+   Context Menu, KaTeX Symbol/TikZ Gallery, Outline Numbers & AI Ghost Text
+   ============================================================================ */
+.dsh-lw-ctx-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 186px;
+  max-width: 260px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer1);
+  color: var(--lw-fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+}
+.dsh-lw-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--lw-fg);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dsh-lw-ctx-item:hover:not(:disabled) {
+  background: var(--lw-accent);
+  color: var(--lw-accent-text);
+}
+.dsh-lw-ctx-item:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.dsh-lw-ctx-item.danger {
+  color: var(--lw-danger);
+}
+.dsh-lw-ctx-item.danger:hover:not(:disabled) {
+  background: var(--lw-danger);
+  color: #fff;
+}
+.dsh-lw-ctx-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.dsh-lw-ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsh-lw-ctx-kbd {
+  font-size: 10.5px;
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+.dsh-lw-ctx-sep {
+  height: 0.5px;
+  background: var(--lw-border);
+  margin: 4px 6px;
+}
+
+/* Symbol & TikZ Panel (KaTeX math grid + grouped TikZ reference) */
+.dsh-lw-sym-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 0.5px solid var(--lw-border);
+  margin-bottom: 8px;
+}
+.dsh-lw-sym-tab {
+  flex: 1;
+  height: 28px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--lw-fg-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+.dsh-lw-sym-tab:hover { color: var(--lw-fg); }
+.dsh-lw-sym-tab.active {
+  color: var(--lw-fg);
+  font-weight: 600;
+  border-bottom-color: var(--lw-accent);
+}
+.dsh-lw-sym-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(36px, 1fr));
+  gap: 3px;
+}
+.dsh-lw-sym-grid.wide {
+  grid-template-columns: repeat(auto-fill, minmax(66px, 1fr));
+}
+.dsh-lw-sym-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 4px 5px;
+  border-radius: 7px;
+  border: 0.5px solid transparent;
+  background: transparent;
+  color: var(--lw-fg);
+  cursor: pointer;
+  overflow: hidden;
+  transition: background 0.12s ease, border-color 0.12s ease, transform 0.1s ease;
+}
+.dsh-lw-sym-cell:hover {
+  background: var(--lw-hover);
+  border-color: var(--lw-border-strong);
+  transform: translateY(-1px);
+}
+.dsh-lw-sym-cell .katex {
+  font-size: 1.08em;
+  line-height: 1.1;
+}
+.dsh-lw-sym-cell.wide .katex {
+  font-size: 0.92em;
+}
+.dsh-lw-sym-cat-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--lw-fg-secondary);
+  margin: 10px 2px 5px;
+  letter-spacing: 0.01em;
+}
+.dsh-lw-tikz-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 7px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.dsh-lw-tikz-row:hover {
+  background: var(--lw-hover);
+}
+.dsh-lw-tikz-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--lw-accent);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.dsh-lw-tikz-desc {
+  font-size: 11px;
+  color: var(--lw-fg-secondary);
+  text-align: right;
+  flex-shrink: 0;
+  max-width: 46%;
+}
+
+/* Outline Section Number Badge */
+.dsh-lw-outline-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--lw-accent);
+  opacity: 0.85;
+  flex-shrink: 0;
+  margin-right: 4px;
+}
+
+/* CodeMirror AI Inline Ghost Text (Cursor/VS Code Tab style) */
+.cm-dsh-ghost-text {
+  color: var(--lw-fg-tertiary, #9ca3af);
+  opacity: 0.62;
+  font-style: italic;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre-wrap;
+}
+.cm-dsh-ghost-hint {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 0.5px solid var(--lw-border-strong);
+  font-size: 10px;
+  font-style: normal;
+  opacity: 0.7;
+  vertical-align: baseline;
 }
 `
