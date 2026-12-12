@@ -35,6 +35,7 @@ export interface HtmlPreviewPaneProps {
   onJumpToSource: (file: string, line: number) => void
   onHtmlSync?: (anchor: HtmlSyncAnchor) => void
   onQuote?: (quote: LatexQuotePayload) => void
+  onQuoteSideChat?: (quote: LatexQuotePayload) => void
   onAnnotate?: (req: HtmlAnnotateRequest) => void
 }
 
@@ -54,6 +55,7 @@ export function HtmlPreviewPane({
   onJumpToSource,
   onHtmlSync,
   onQuote,
+  onQuoteSideChat,
   onAnnotate,
 }: HtmlPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
@@ -124,9 +126,9 @@ export function HtmlPreviewPane({
         }
         return
       }
-      if (msg?.type === 'dsh-lw-quote' && msg.text && onQuote) {
+      if ((msg?.type === 'dsh-lw-quote' || msg?.type === 'dsh-lw-quote-sidechat') && msg.text) {
         const hit = msg.heading ? findOutlineByTitle(outline, msg.heading) : null
-        onQuote({
+        const payload: LatexQuotePayload = {
           sourceView: 'html',
           workspace,
           file: hit?.file,
@@ -134,7 +136,12 @@ export function HtmlPreviewPane({
           displayName: msg.heading ? `HTML·${msg.heading}` : 'HTML',
           heading: msg.heading || undefined,
           text: msg.text,
-        })
+        }
+        if (msg.type === 'dsh-lw-quote-sidechat') {
+          (onQuoteSideChat ?? onQuote)?.(payload)
+        } else {
+          onQuote?.(payload)
+        }
         return
       }
       if (msg?.type === 'dsh-lw-annotate' && msg.text && onAnnotate) {
@@ -149,7 +156,7 @@ export function HtmlPreviewPane({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [workspace, outline, onJumpToSource, onHtmlSync, onQuote, onAnnotate])
+  }, [workspace, outline, onJumpToSource, onHtmlSync, onQuote, onQuoteSideChat, onAnnotate])
 
   if (!htmlExists || !htmlPath) {
     return (

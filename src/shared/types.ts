@@ -455,6 +455,43 @@ export interface HtmlSyncSourceResult {
   matchedBy: 'label' | 'heading' | 'text' | 'ratio'
 }
 
+export interface ProjectSearchMatch {
+  line: number
+  column: number
+  matchLength: number
+  text: string
+}
+
+export interface ProjectSearchFileGroup {
+  file: string
+  relativePath: string
+  name: string
+  matches: ProjectSearchMatch[]
+}
+
+export interface ProjectSearchResponse {
+  query: string
+  totalMatches: number
+  fileCount: number
+  truncated: boolean
+  error?: string
+  files: ProjectSearchFileGroup[]
+}
+
+export type TodoCommentKind = 'TODO' | 'FIXME' | 'XXX' | 'NOTE' | 'HACK' | 'LATEX_TODO'
+
+export interface TodoCommentItem {
+  id: string
+  file: string
+  relativePath: string
+  name: string
+  line: number
+  column: number
+  kind: TodoCommentKind
+  text: string
+  rawLine: string
+}
+
 export type WsServerEvent =
   | { type: 'snapshot'; workspace: string; snapshot: WorkspaceProjectSnapshot }
   | { type: 'log'; workspace: string; line: string; channel: 'pdf' | 'html' | 'system' }

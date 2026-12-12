@@ -41,6 +41,7 @@ import {
   runTexdoc,
   runWordCount,
 } from '../engine/extras/tools.js'
+import { scanProjectTodos, searchProjectFiles } from '../engine/search.js'
 import type { CompletionCatalog } from '../engine/completion/catalog.js'
 import type { WorkspaceManager } from '../engine/workspace-manager.js'
 import type { LatexConfigStore } from './config-store.js'
@@ -900,6 +901,52 @@ async function handleHttp(
     if (!body.workspace || !body.id) return sendJson(res, 400, { error: 'workspace and id are required' })
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
     return sendJson(res, 200, { ok: proj.deleteAnnotation(body.id), annotations: proj.listAnnotations() })
+  }
+
+  // Project-wide full-text search (caseSensitive / regex / wholeWord)
+  if (pathname === API_ROUTES.search && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      query: string
+      caseSensitive?: boolean
+      regex?: boolean
+      wholeWord?: boolean
+      maxMatches?: number
+      bufferOverrides?: Record<string, string>
+    }>(req)
+    if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const snap = proj.getSnapshot()
+    const result = searchProjectFiles(snap.files, {
+      query: body.query ?? '',
+      caseSensitive: Boolean(body.caseSensitive),
+      regex: Boolean(body.regex),
+      wholeWord: Boolean(body.wholeWord),
+      maxMatches: body.maxMatches,
+      bufferOverrides: body.bufferOverrides,
+    })
+    return sendJson(res, 200, result)
+  }
+
+  // Project-wide TODO comment & \todo{} scanner
+  if (pathname === API_ROUTES.todos) {
+    if (method === 'GET') {
+      const workspace = url.searchParams.get('workspace')
+      if (!workspace) return sendJson(res, 400, { error: 'workspace is required' })
+      const proj = deps.workspaceManager.getOrCreate(workspace)
+      const snap = proj.getSnapshot()
+      return sendJson(res, 200, { items: scanProjectTodos(snap.files) })
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<{
+        workspace: string
+        bufferOverrides?: Record<string, string>
+      }>(req)
+      if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+      const proj = deps.workspaceManager.getOrCreate(body.workspace)
+      const snap = proj.getSnapshot()
+      return sendJson(res, 200, { items: scanProjectTodos(snap.files, body.bufferOverrides) })
+    }
   }
 
   if (pathname === API_ROUTES.navigate && method === 'POST') {

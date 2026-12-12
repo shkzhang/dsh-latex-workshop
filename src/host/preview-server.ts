@@ -345,6 +345,7 @@ let settingScaleProgrammatically = false;
 let suppressSelectionBarUntil = 0;
 const workspace = params.get('workspace') || '';
 const pdfFilePath = params.get('pdfPath') || '';
+const hideBuiltinToolbar = params.get('hideToolbar') === '1';
 
 function emitPdfViewState() {
   window.parent.postMessage({
@@ -354,6 +355,21 @@ function emitPdfViewState() {
     scrollMode: currentScrollMode,
     spreadMode: currentSpreadMode,
     rotation: currentRotation,
+  }, '*');
+}
+
+function emitPdfPageInfo(app) {
+  const targetApp = app || window.PDFViewerApplication;
+  if (!targetApp || !targetApp.pdfViewer) return;
+  const totalPages = Number(targetApp.pagesCount || targetApp.pdfViewer.pagesCount || 0);
+  const currentPage = Number(targetApp.page || targetApp.pdfViewer.currentPageNumber || 1);
+  const rawScale = Number(targetApp.pdfViewer.currentScale || 1);
+  const scalePercent = Number.isFinite(rawScale) && rawScale > 0 ? Math.round(rawScale * 100) : 100;
+  window.parent.postMessage({
+    type: 'dsh-lw-pdf-page-info',
+    currentPage: Math.max(1, currentPage),
+    totalPages: Math.max(0, totalPages),
+    scalePercent,
   }, '*');
 }
 
@@ -473,6 +489,7 @@ function injectOverlayStyles() {
       z-index: 40;
       animation: dshSyncPulse 1.8s ease-out forwards;
     }
+    \${hideBuiltinToolbar ? ':root { --toolbar-height: 0px !important; } .toolbar { display: none !important; } #viewerContainer { inset: 0 !important; }' : ''}
     @keyframes dshSyncPulse {
       0% { opacity: 1; transform: scale(1.03); }
       75% { opacity: 0.85; transform: scale(1); }
@@ -695,6 +712,11 @@ function injectOverlayStyles() {
   const quoteBtn = document.createElement('button');
   quoteBtn.type = 'button';
   quoteBtn.textContent = '引用到对话';
+  const sep0 = document.createElement('span');
+  sep0.className = 'sep';
+  const sideQuoteBtn = document.createElement('button');
+  sideQuoteBtn.type = 'button';
+  sideQuoteBtn.textContent = '引用到侧边聊天';
   const sep1 = document.createElement('span');
   sep1.className = 'sep';
   const noteBtn = document.createElement('button');
@@ -705,7 +727,7 @@ function injectOverlayStyles() {
   const trBtn = document.createElement('button');
   trBtn.type = 'button';
   trBtn.textContent = '翻译';
-  actionBar.append(quoteBtn, sep1, noteBtn, sep2, trBtn);
+  actionBar.append(quoteBtn, sep0, sideQuoteBtn, sep1, noteBtn, sep2, trBtn);
   document.body.appendChild(actionBar);
   let lastQuote = { text: '', page: 0, x: 0, y: 0, endPage: 0, endX: 0, endY: 0 };
   const convertClientPointToPdf = (clientX, clientY, fallbackPageEl) => {
@@ -750,7 +772,7 @@ function injectOverlayStyles() {
       const endX = endPt ? endPt.x : pdfX;
       const endY = endPt ? endPt.y : pdfY;
       lastQuote = { text, page, x: pdfX, y: pdfY, endPage, endX, endY };
-      actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 246, rect.left + rect.width / 2 - 114)) + 'px';
+      actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 360, rect.left + rect.width / 2 - 170)) + 'px';
       actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
       actionBar.style.display = 'inline-flex';
     }, 10);
@@ -762,6 +784,13 @@ function injectOverlayStyles() {
     ev.preventDefault();
     if (lastQuote.text) {
       window.parent.postMessage({ type: 'dsh-lw-quote', source: 'pdf', text: lastQuote.text, page: lastQuote.page }, '*');
+    }
+    hideActions();
+  });
+  sideQuoteBtn.addEventListener('mousedown', ev => {
+    ev.preventDefault();
+    if (lastQuote.text) {
+      window.parent.postMessage({ type: 'dsh-lw-quote-sidechat', source: 'pdf', text: lastQuote.text, page: lastQuote.page }, '*');
     }
     hideActions();
   });
@@ -1087,8 +1116,16 @@ function bootViewerBridge() {
       app.eventBus.on('pagesinit', () => {
         applyTheme(currentTheme);
         scheduleInitialPaint(app);
+        emitPdfPageInfo(app);
+      });
+      app.eventBus.on('pagesloaded', () => {
+        emitPdfPageInfo(app);
+      });
+      app.eventBus.on('pagechanging', () => {
+        emitPdfPageInfo(app);
       });
       app.eventBus.on('scalechanging', ev => {
+        emitPdfPageInfo(app);
         if (settingScaleProgrammatically) return;
         const preset = ev && ev.presetValue;
         const nextMode = (preset === 'page-fit' || preset === 'page-width') ? preset : 'manual';
@@ -1212,6 +1249,11 @@ function bootViewerBridge() {
               window.parent.postMessage({ type: 'dsh-lw-quote', source: 'pdf', text: selText, page: coords ? coords.page : 1 }, '*');
             }
           }, !selText);
+          addBtn('引用到侧边聊天', () => {
+            if (selText) {
+              window.parent.postMessage({ type: 'dsh-lw-quote-sidechat', source: 'pdf', text: selText, page: coords ? coords.page : 1 }, '*');
+            }
+          }, !selText);
           addBtn('添加备注', () => {
             if (selText) {
               window.parent.postMessage({
@@ -1231,6 +1273,7 @@ function bootViewerBridge() {
             applyFitAndPaint(app, 'page-fit', true, 'page-fit');
             window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: 'page-fit' }, '*');
             emitPdfViewState();
+            emitPdfPageInfo(app);
           });
           addBtn('适应页宽', () => {
             currentFitMode = 'page-width';
@@ -1238,10 +1281,14 @@ function bootViewerBridge() {
             applyFitAndPaint(app, 'page-width', true, 'page-width');
             window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: 'page-width' }, '*');
             emitPdfViewState();
+            emitPdfPageInfo(app);
           });
-          addBtn('放大', () => { try { app.zoomIn(); } catch {} });
-          addBtn('缩小', () => { try { app.zoomOut(); } catch {} });
+          addBtn('放大', () => { try { app.zoomIn(); emitPdfPageInfo(app); } catch {} });
+          addBtn('缩小', () => { try { app.zoomOut(); emitPdfPageInfo(app); } catch {} });
           addSep();
+          addBtn('在 Finder 中显示 PDF', () => {
+            window.parent.postMessage({ type: 'dsh-lw-pdf-reveal' }, '*');
+          });
           addBtn('刷新 PDF', () => { void reloadPdfPreserveScroll(currentPdfUrl); });
           pdfCtx.style.display = 'flex';
           const rect = pdfCtx.getBoundingClientRect();
@@ -1283,6 +1330,34 @@ window.addEventListener('message', ev => {
     applyFitAndPaint(window.PDFViewerApplication, mode, true, mode);
     window.parent.postMessage({ type: 'dsh-lw-pdf-fit-changed', mode: currentFitMode }, '*');
     emitPdfViewState();
+    emitPdfPageInfo(window.PDFViewerApplication);
+  } else if (msg.type === 'dsh-lw-pdf-goto-page') {
+    const app = window.PDFViewerApplication;
+    if (app && app.pdfViewer) {
+      const total = Number(app.pagesCount || app.pdfViewer.pagesCount || 1);
+      const target = Math.max(1, Math.min(total, Math.floor(Number(msg.page || 1))));
+      app.page = target;
+      emitPdfPageInfo(app);
+    }
+  } else if (msg.type === 'dsh-lw-pdf-step-page') {
+    const app = window.PDFViewerApplication;
+    if (app && app.pdfViewer) {
+      const total = Number(app.pagesCount || app.pdfViewer.pagesCount || 1);
+      const cur = Number(app.page || app.pdfViewer.currentPageNumber || 1);
+      const delta = Number(msg.delta || 0);
+      const target = Math.max(1, Math.min(total, cur + delta));
+      app.page = target;
+      emitPdfPageInfo(app);
+    }
+  } else if (msg.type === 'dsh-lw-pdf-zoom') {
+    const app = window.PDFViewerApplication;
+    if (app) {
+      try {
+        if (msg.action === 'in') app.zoomIn();
+        else if (msg.action === 'out') app.zoomOut();
+        emitPdfPageInfo(app);
+      } catch { /* ignore */ }
+    }
   }
 });
 `
@@ -2215,12 +2290,17 @@ export function buildHtmlPreviewHead(
     const quoteBtn = document.createElement('button');
     quoteBtn.type = 'button';
     quoteBtn.textContent = '引用到对话';
+    const sep0 = document.createElement('span');
+    sep0.className = 'sep';
+    const sideQuoteBtn = document.createElement('button');
+    sideQuoteBtn.type = 'button';
+    sideQuoteBtn.textContent = '引用到侧边聊天';
     const sep = document.createElement('span');
     sep.className = 'sep';
     const noteBtn = document.createElement('button');
     noteBtn.type = 'button';
     noteBtn.textContent = '添加备注';
-    actionBar.append(quoteBtn, sep, noteBtn);
+    actionBar.append(quoteBtn, sep0, sideQuoteBtn, sep, noteBtn);
     document.body.appendChild(actionBar);
     let lastQuote = { text: '', heading: '' };
     const hideActions = () => { actionBar.style.display = 'none'; };
@@ -2278,7 +2358,7 @@ export function buildHtmlPreviewHead(
         const rect = sel.getRangeAt(0).getBoundingClientRect();
         if (!rect || (rect.width === 0 && rect.height === 0)) { hideActions(); return; }
         lastQuote = { text, heading: nearestHeading(sel.anchorNode) };
-        actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 190, rect.left + rect.width / 2 - 86)) + 'px';
+        actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 310, rect.left + rect.width / 2 - 145)) + 'px';
         actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
         actionBar.style.display = 'inline-flex';
       }, 10);
@@ -2290,6 +2370,13 @@ export function buildHtmlPreviewHead(
       ev.preventDefault();
       if (lastQuote.text) {
         window.parent.postMessage({ type: 'dsh-lw-quote', source: 'html', text: lastQuote.text, heading: lastQuote.heading }, '*');
+      }
+      hideActions();
+    });
+    sideQuoteBtn.addEventListener('mousedown', ev => {
+      ev.preventDefault();
+      if (lastQuote.text) {
+        window.parent.postMessage({ type: 'dsh-lw-quote-sidechat', source: 'html', text: lastQuote.text, heading: lastQuote.heading }, '*');
       }
       hideActions();
     });
@@ -2355,6 +2442,9 @@ export function buildHtmlPreviewHead(
       }, !selText);
       addBtn('引用到对话', () => {
         if (selText) window.parent.postMessage({ type: 'dsh-lw-quote', source: 'html', text: selText, heading }, '*');
+      }, !selText);
+      addBtn('引用到侧边聊天', () => {
+        if (selText) window.parent.postMessage({ type: 'dsh-lw-quote-sidechat', source: 'html', text: selText, heading }, '*');
       }, !selText);
       addBtn('添加备注', () => {
         if (selText) window.parent.postMessage({ type: 'dsh-lw-annotate', source: 'html', text: selText, heading }, '*');

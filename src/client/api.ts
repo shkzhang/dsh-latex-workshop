@@ -23,9 +23,11 @@ import type {
   LatexWorkshopConfig,
   NavigateHighlightPayload,
   PreviewTheme,
+  ProjectSearchResponse,
   SyncTexBackwardResult,
   SyncTexBox,
   SyncTexForwardResult,
+  TodoCommentItem,
   ToolEnvCheck,
   TranslationEngineName,
   ViewMode,
@@ -455,6 +457,26 @@ export const latexApi = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, id }),
+    }),
+  searchProject: (payload: {
+    workspace: string
+    query: string
+    caseSensitive?: boolean
+    regex?: boolean
+    wholeWord?: boolean
+    maxMatches?: number
+    bufferOverrides?: Record<string, string>
+  }) =>
+    fetchJson<ProjectSearchResponse>(API_ROUTES.search, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  listTodos: (workspace: string, bufferOverrides?: Record<string, string>) =>
+    fetchJson<{ items: TodoCommentItem[] }>(API_ROUTES.todos, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, bufferOverrides }),
     }),
   navigateHighlight: (workspace: string, payload: Omit<NavigateHighlightPayload, 'id' | 'workspace'>) =>
     fetchJson<{ ok: boolean; payload: NavigateHighlightPayload }>(API_ROUTES.navigate, {

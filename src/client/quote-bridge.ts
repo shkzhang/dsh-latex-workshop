@@ -269,3 +269,93 @@ export function insertLatexQuoteIntoComposer(
 
   return false
 }
+
+export function formatSideChatQuoteBlock(quote: LatexQuotePayload): string {
+  let loc = quote.displayName || 'LaTeX'
+  if (quote.sourceView === 'latex' && quote.startLine !== undefined) {
+    const range =
+      quote.endLine && quote.endLine !== quote.startLine
+        ? `L${quote.startLine}-L${quote.endLine}`
+        : `L${quote.startLine}`
+    loc = `${quote.displayName}:${range}`
+  } else if (quote.sourceView === 'pdf' && quote.page !== undefined) {
+    loc = `${quote.displayName}:P${quote.page}`
+  } else if (quote.sourceView === 'html' && quote.heading) {
+    loc = `HTML·${quote.heading}`
+  }
+  const quotedLines = quote.text
+    .trim()
+    .split(/\r?\n/)
+    .map(l => `> ${l}`)
+    .join('\n')
+  return `[引用 ${loc}]\n${quotedLines}`
+}
+
+export function findVisibleSideChatTextarea(doc: Document = document): HTMLTextAreaElement | null {
+  const candidates = Array.from(
+    doc.querySelectorAll<HTMLTextAreaElement>(
+      'textarea[class*="sidechatComposerInput"], [class*="sidechatComposer"] textarea',
+    ),
+  )
+  for (const el of candidates) {
+    const rect = el.getBoundingClientRect()
+    if (rect.width > 20 && rect.height > 8) {
+      return el
+    }
+  }
+  return null
+}
+
+export function injectTextIntoReactTextarea(textarea: HTMLTextAreaElement, block: string): boolean {
+  const existing = textarea.value ?? ''
+  const nextVal = existing.trim()
+    ? `${existing.replace(/\s+$/, '')}\n\n${block}\n`
+    : `${block}\n`
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
+  if (setter) {
+    setter.call(textarea, nextVal)
+  } else {
+    textarea.value = nextVal
+  }
+  textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  textarea.focus()
+  try {
+    textarea.setSelectionRange(nextVal.length, nextVal.length)
+  } catch {
+    // Ignore selection errors in detached environments.
+  }
+  return true
+}
+
+export function insertLatexQuoteIntoSideChat(
+  quote: LatexQuotePayload,
+  opts?: { openSideChat?: () => void },
+): boolean {
+  const cleaned = quote.text.trim()
+  if (!cleaned || typeof document === 'undefined') return false
+  const block = formatSideChatQuoteBlock(quote)
+
+  const existing = findVisibleSideChatTextarea()
+  if (existing) {
+    return injectTextIntoReactTextarea(existing, block)
+  }
+
+  // Side chat is not open yet — open it automatically and wait for its composer textarea to mount.
+  opts?.openSideChat?.()
+  let attempts = 0
+  const maxAttempts = 36
+  const poll = (): void => {
+    const ta = findVisibleSideChatTextarea()
+    if (ta) {
+      injectTextIntoReactTextarea(ta, block)
+      return
+    }
+    if (++attempts < maxAttempts) {
+      setTimeout(poll, 65)
+    } else {
+      void navigator.clipboard?.writeText(block).catch(() => {})
+    }
+  }
+  setTimeout(poll, 80)
+  return true
+}

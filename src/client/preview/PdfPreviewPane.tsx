@@ -9,6 +9,7 @@
  * - PDF selection Quote-to-Composer (DSH native ReferenceChip) & Add-Annotation actions
  */
 import { useEffect, useRef, useState } from 'react'
+import { ChevronDown, ChevronUp, FolderOpen, Minus, Plus, RefreshCw } from 'lucide-react'
 import { API_ROUTES } from '../../shared/routes.js'
 import type { PreviewTheme } from '../../shared/types.js'
 import type { SyncForwardEvent } from '../api.js'
@@ -46,7 +47,9 @@ export interface PdfPreviewPaneProps {
   onBuildPdf: () => void
   onReverseSync: (file: string, line: number, column: number) => void
   onQuote?: (quote: LatexQuotePayload) => void
+  onQuoteSideChat?: (quote: LatexQuotePayload) => void
   onAnnotate?: (req: PdfAnnotateRequest) => void
+  onRevealPdf?: (pdfPath: string) => void
 }
 
 const PDF_STATE_PREFIX = 'dsh-latex-workshop:pdf-view-state:v1:'
@@ -136,12 +139,18 @@ export function PdfPreviewPane({
   onBuildPdf,
   onReverseSync,
   onQuote,
+  onQuoteSideChat,
   onAnnotate,
+  onRevealPdf,
 }: PdfPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const loadedPathRef = useRef<string | undefined>(undefined)
   const savedStateRef = useRef<PersistedPdfViewState>(loadPersistedPdfViewState(workspace))
   const [fitMode, setFitMode] = useState<PdfFitMode>(() => savedStateRef.current.fitMode)
+  const [currentPage, setCurrentPage] = useState(1)
+  const [totalPages, setTotalPages] = useState(0)
+  const [pageDraft, setPageDraft] = useState('1')
+  const [scalePercent, setScalePercent] = useState(100)
 
   const pdfStreamUrl = pdfPath
     ? `${API_ROUTES.pdfStream}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(pdfPath)}&v=${pdfRev}`
@@ -160,6 +169,7 @@ export function PdfPreviewPane({
       scale: saved.scaleValue,
       workspace,
       pdfPath,
+      hideToolbar: '1',
     })
     if (saved.scrollMode !== null && saved.scrollMode !== undefined) {
       qs.set('scrollMode', String(saved.scrollMode))
@@ -190,6 +200,36 @@ export function PdfPreviewPane({
     savedStateRef.current = next
     savePersistedPdfViewState(workspace, next)
     iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-lw-pdf-fit', mode }, '*')
+  }
+
+  const commitPageJump = (rawValue: string): void => {
+    const parsed = Number.parseInt(rawValue.trim(), 10)
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      setPageDraft(String(currentPage))
+      return
+    }
+    const maxP = totalPages > 0 ? totalPages : parsed
+    const clamped = Math.max(1, Math.min(maxP, parsed))
+    setCurrentPage(clamped)
+    setPageDraft(String(clamped))
+    iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-lw-pdf-goto-page', page: clamped }, '*')
+  }
+
+  const stepPage = (delta: -1 | 1): void => {
+    iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-lw-pdf-step-page', delta }, '*')
+  }
+
+  const zoomPdf = (action: 'in' | 'out'): void => {
+    iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-lw-pdf-zoom', action }, '*')
+  }
+
+  const revealPdf = (): void => {
+    if (!pdfPath) return
+    if (onRevealPdf) {
+      onRevealPdf(pdfPath)
+    } else {
+      void latexApi.revealInFileManager(workspace, pdfPath).catch(() => {})
+    }
   }
 
   useEffect(() => {
@@ -254,9 +294,32 @@ export function PdfPreviewPane({
         scrollMode?: number | null
         spreadMode?: number | null
         rotation?: number | null
+        currentPage?: number
+        totalPages?: number
+        scalePercent?: number
       } | null
       if (!msg || typeof msg !== 'object') return
 
+      if (msg.type === 'dsh-lw-pdf-page-info') {
+        if (typeof msg.currentPage === 'number' && msg.currentPage >= 1) {
+          setCurrentPage(msg.currentPage)
+          setPageDraft(String(msg.currentPage))
+        }
+        if (typeof msg.totalPages === 'number' && msg.totalPages >= 0) {
+          setTotalPages(msg.totalPages)
+        }
+        if (typeof msg.scalePercent === 'number' && msg.scalePercent > 0) {
+          setScalePercent(msg.scalePercent)
+        }
+        return
+      }
+      if (msg.type === 'dsh-lw-pdf-reveal') {
+        if (pdfPath) {
+          if (onRevealPdf) onRevealPdf(pdfPath)
+          else void latexApi.revealInFileManager(workspace, pdfPath).catch(() => {})
+        }
+        return
+      }
       if (msg.type === 'dsh-lw-pdf-fit-changed' && msg.mode) {
         setFitMode(msg.mode)
         return
@@ -290,16 +353,21 @@ export function PdfPreviewPane({
           .catch(() => {})
         return
       }
-      if (msg.type === 'dsh-lw-quote' && msg.text && onQuote) {
+      if ((msg.type === 'dsh-lw-quote' || msg.type === 'dsh-lw-quote-sidechat') && msg.text) {
         const pdfName = pdfPath ? (pdfPath.split('/').pop() ?? 'PDF') : 'PDF'
-        onQuote({
+        const payload: LatexQuotePayload = {
           sourceView: 'pdf',
           workspace,
           file: pdfPath,
           displayName: pdfName,
           page: msg.page || undefined,
           text: msg.text,
-        })
+        }
+        if (msg.type === 'dsh-lw-quote-sidechat') {
+          (onQuoteSideChat ?? onQuote)?.(payload)
+        } else {
+          onQuote?.(payload)
+        }
         return
       }
       if (msg.type === 'dsh-lw-annotate' && msg.text && onAnnotate) {
@@ -313,7 +381,7 @@ export function PdfPreviewPane({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [workspace, pdfPath, onReverseSync, onQuote, onAnnotate])
+  }, [workspace, pdfPath, onReverseSync, onQuote, onQuoteSideChat, onAnnotate, onRevealPdf])
 
   if (!pdfExists || !pdfPath) {
     return (
@@ -326,27 +394,122 @@ export function PdfPreviewPane({
     )
   }
 
+  const isZh = lang === 'zh'
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+  const revealTitle = isZh
+    ? (isMac ? '在 Finder 中显示 PDF' : '在文件管理器中显示 PDF')
+    : (isMac ? 'Reveal PDF in Finder' : 'Reveal PDF in File Manager')
+
   return (
     <div className="dsh-lw-iframe-wrap">
-      <div className="dsh-lw-pdf-fit-bar" role="group" aria-label={lang === 'zh' ? 'PDF 视图缩放' : 'PDF zoom fit'}>
-        <button
-          type="button"
-          className={`dsh-lw-pdf-fit-btn ${fitMode === 'page-fit' ? 'active' : ''}`}
-          title={lang === 'zh' ? '适合页面（默认自适应）' : 'Fit page'}
-          aria-pressed={fitMode === 'page-fit'}
-          onClick={() => applyFit('page-fit')}
-        >
-          <FitPageIcon />
-        </button>
-        <button
-          type="button"
-          className={`dsh-lw-pdf-fit-btn ${fitMode === 'page-width' ? 'active' : ''}`}
-          title={lang === 'zh' ? '适合宽度' : 'Fit width'}
-          aria-pressed={fitMode === 'page-width'}
-          onClick={() => applyFit('page-width')}
-        >
-          <FitWidthIcon active={fitMode === 'page-width'} />
-        </button>
+      <div className="dsh-lw-pdf-bar">
+        <div className="dsh-lw-pdf-bar-group">
+          <button
+            type="button"
+            className="dsh-lw-pdf-bar-btn"
+            onClick={revealPdf}
+            title={revealTitle}
+          >
+            <FolderOpen size={13} />
+            <span className="dsh-lw-pdf-bar-label">{isZh ? (isMac ? 'Finder' : '文件目录') : 'Finder'}</span>
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-pdf-bar-btn icon"
+            onClick={() => {
+              iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-lw-reload-pdf', url: pdfStreamUrl }, '*')
+            }}
+            title={isZh ? '刷新 PDF 预览' : 'Refresh PDF Preview'}
+          >
+            <RefreshCw size={12} />
+          </button>
+        </div>
+
+        <div className="dsh-lw-pdf-bar-spacer" />
+
+        {/* Overleaf-style Page Indicator & Jump Controls */}
+        <div className="dsh-lw-pdf-page-nav" role="group" aria-label={isZh ? 'PDF 页码跳转' : 'PDF Page Navigation'}>
+          <button
+            type="button"
+            className="dsh-lw-pdf-bar-btn icon"
+            disabled={currentPage <= 1}
+            onClick={() => stepPage(-1)}
+            title={isZh ? '上一页' : 'Previous Page'}
+          >
+            <ChevronUp size={13} />
+          </button>
+          <input
+            type="text"
+            inputMode="numeric"
+            className="dsh-lw-pdf-page-input"
+            aria-label={isZh ? '当前页码' : 'Current Page'}
+            value={pageDraft}
+            onChange={ev => setPageDraft(ev.target.value.replace(/[^\d]/g, ''))}
+            onKeyDown={ev => {
+              if (ev.key === 'Enter') {
+                commitPageJump(pageDraft)
+                ev.currentTarget.blur()
+              } else if (ev.key === 'Escape') {
+                setPageDraft(String(currentPage))
+                ev.currentTarget.blur()
+              }
+            }}
+            onBlur={() => commitPageJump(pageDraft)}
+          />
+          <span className="dsh-lw-pdf-page-total">/ {totalPages || '–'}</span>
+          <button
+            type="button"
+            className="dsh-lw-pdf-bar-btn icon"
+            disabled={totalPages > 0 && currentPage >= totalPages}
+            onClick={() => stepPage(1)}
+            title={isZh ? '下一页' : 'Next Page'}
+          >
+            <ChevronDown size={13} />
+          </button>
+        </div>
+
+        <span className="dsh-lw-pdf-bar-sep" />
+
+        {/* Zoom & Fit Controls */}
+        <div className="dsh-lw-pdf-bar-group" role="group" aria-label={isZh ? 'PDF 缩放控制' : 'PDF Zoom'}>
+          <button
+            type="button"
+            className="dsh-lw-pdf-bar-btn icon"
+            onClick={() => zoomPdf('out')}
+            title={isZh ? '缩小' : 'Zoom Out'}
+          >
+            <Minus size={12} />
+          </button>
+          <span className="dsh-lw-pdf-zoom-pct" title={isZh ? '当前缩放比例' : 'Current Zoom'}>
+            {scalePercent}%
+          </span>
+          <button
+            type="button"
+            className="dsh-lw-pdf-bar-btn icon"
+            onClick={() => zoomPdf('in')}
+            title={isZh ? '放大' : 'Zoom In'}
+          >
+            <Plus size={12} />
+          </button>
+          <button
+            type="button"
+            className={`dsh-lw-pdf-bar-btn icon ${fitMode === 'page-fit' ? 'active' : ''}`}
+            title={isZh ? '适合整页' : 'Fit Page'}
+            aria-pressed={fitMode === 'page-fit'}
+            onClick={() => applyFit('page-fit')}
+          >
+            <FitPageIcon />
+          </button>
+          <button
+            type="button"
+            className={`dsh-lw-pdf-bar-btn icon ${fitMode === 'page-width' ? 'active' : ''}`}
+            title={isZh ? '适合页宽' : 'Fit Width'}
+            aria-pressed={fitMode === 'page-width'}
+            onClick={() => applyFit('page-width')}
+          >
+            <FitWidthIcon active={fitMode === 'page-width'} />
+          </button>
+        </div>
       </div>
       <iframe
         ref={iframeRef}

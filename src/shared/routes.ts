@@ -40,6 +40,8 @@ export const API_ROUTES = {
   annotations: `${ROUTE_PREFIX}/api/annotations`,
   annotationResolve: `${ROUTE_PREFIX}/api/annotations/resolve`,
   annotationDelete: `${ROUTE_PREFIX}/api/annotations/delete`,
+  search: `${ROUTE_PREFIX}/api/search`,
+  todos: `${ROUTE_PREFIX}/api/todos`,
   navigate: `${ROUTE_PREFIX}/api/navigate`,
   viewerHtml: `${ROUTE_PREFIX}/viewer/viewer.html`,
   pdfStream: `${ROUTE_PREFIX}/pdf`,

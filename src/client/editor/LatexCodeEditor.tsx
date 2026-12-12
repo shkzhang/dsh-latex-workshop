@@ -9,16 +9,33 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import {
+  AtSign,
+  Bold,
   Bot,
   CheckSquare,
+  ChevronDown,
   Clipboard,
   Copy,
   Crosshair,
+  Hash,
+  Image as ImageIcon,
+  Italic,
   Languages,
+  Link2,
+  List,
+  ListOrdered,
   MessageSquarePlus,
   MessageSquareQuote,
+  MessagesSquare,
+  Percent,
+  Redo2,
   Scissors,
+  Search,
+  Sigma,
   Sparkles,
+  Table2,
+  Type,
+  Undo2,
   User,
   Wand2,
 } from 'lucide-react'
@@ -34,8 +51,8 @@ import {
   keymap,
   lineNumbers,
 } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
-import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, undo } from '@codemirror/commands'
+import { highlightSelectionMatches, openSearchPanel, searchKeymap } from '@codemirror/search'
 import { HighlightStyle, StreamLanguage, bracketMatching, foldGutter, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import {
@@ -69,6 +86,7 @@ export interface LatexCodeEditorProps {
   lang?: PluginLang
   fontSize?: number
   wordWrap?: boolean
+  showToolbar?: boolean
   syncKeybinding?: 'ctrl-click' | 'double-click'
   aiCompletionEnabled?: boolean
   aiCompletionDebounceMs?: number
@@ -93,6 +111,7 @@ export interface LatexCodeEditorProps {
   onFormat?: () => void
   onSyncForward?: (line: number, column: number) => void
   onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
+  onQuoteSideChat?: (payload: { text: string; startLine: number; endLine: number }) => void
   onAddAnnotation?: (payload: { startLine: number; endLine: number; anchorText: string }) => void
   onTranslateSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
 }
@@ -412,6 +431,7 @@ export function LatexCodeEditor({
   lang = 'zh',
   fontSize = 13,
   wordWrap = true,
+  showToolbar = true,
   syncKeybinding = 'ctrl-click',
   aiCompletionEnabled = false,
   aiCompletionDebounceMs = 250,
@@ -429,6 +449,7 @@ export function LatexCodeEditor({
   onFormat,
   onSyncForward,
   onQuoteSelection,
+  onQuoteSideChat,
   onAddAnnotation,
   onTranslateSelection,
 }: LatexCodeEditorProps) {
@@ -440,8 +461,11 @@ export function LatexCodeEditor({
   const onFormatRef = useRef(onFormat)
   const onSyncRef = useRef(onSyncForward)
   const onQuoteRef = useRef(onQuoteSelection)
+  const onQuoteSideRef = useRef(onQuoteSideChat)
   const onAnnotateRef = useRef(onAddAnnotation)
   const onTranslateRef = useRef(onTranslateSelection)
+  const [headingMenuOpen, setHeadingMenuOpen] = useState(false)
+  const headingMenuRef = useRef<HTMLDivElement | null>(null)
   const onDismissAttentionRef = useRef(onDismissAttention)
   const onFocusAnnotationRef = useRef(onFocusAnnotation)
   const syncKeybindingRef = useRef(syncKeybinding)
@@ -498,6 +522,7 @@ export function LatexCodeEditor({
   onFormatRef.current = onFormat
   onSyncRef.current = onSyncForward
   onQuoteRef.current = onQuoteSelection
+  onQuoteSideRef.current = onQuoteSideChat
   onAnnotateRef.current = onAddAnnotation
   onTranslateRef.current = onTranslateSelection
   onDismissAttentionRef.current = onDismissAttention
@@ -1163,7 +1188,7 @@ export function LatexCodeEditor({
               return
             }
             const sel = update.state.selection.main
-            if (sel.empty || (!onQuoteRef.current && !onAnnotateRef.current && !onTranslateRef.current)) {
+            if (sel.empty || (!onQuoteRef.current && !onQuoteSideRef.current && !onAnnotateRef.current && !onTranslateRef.current)) {
               setSelectionPopup(null)
               return
             }
@@ -1181,7 +1206,7 @@ export function LatexCodeEditor({
             const startLine = update.state.doc.lineAt(sel.from).number
             const endLine = update.state.doc.lineAt(sel.to).number
             const top = Math.max(8, Math.min(wrapRect.height - 40, coords.bottom - wrapRect.top + 6))
-            const left = Math.max(8, Math.min(wrapRect.width - 270, coords.left - wrapRect.left))
+            const left = Math.max(8, Math.min(Math.max(8, wrapRect.width - 375), coords.left - wrapRect.left))
             setSelectionPopup({ top, left, text, startLine, endLine })
           }
         }),
@@ -1350,13 +1375,277 @@ export function LatexCodeEditor({
     })
   }, [annotations, filePath, content])
 
+  useEffect(() => {
+    if (!headingMenuOpen) return
+    const onDown = (ev: MouseEvent): void => {
+      if (headingMenuRef.current && !headingMenuRef.current.contains(ev.target as Node)) {
+        setHeadingMenuOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [headingMenuOpen])
+
+  const wrapSelection = (before: string, after: string, placeholder = '', openComp = false): void => {
+    const view = viewRef.current
+    if (!view) return
+    const sel = view.state.selection.main
+    const chosen = sel.empty ? placeholder : view.state.sliceDoc(sel.from, sel.to)
+    const inserted = `${before}${chosen}${after}`
+    const anchor = sel.empty ? sel.from + before.length : sel.from + before.length + chosen.length
+    const head = sel.empty ? anchor + placeholder.length : anchor
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: inserted },
+      selection: { anchor, head },
+    })
+    view.focus()
+    if (openComp) {
+      queueMicrotask(() => startCompletion(view))
+    }
+  }
+
+  const toggleLatexComment = (): void => {
+    const view = viewRef.current
+    if (!view) return
+    const sel = view.state.selection.main
+    const startLine = view.state.doc.lineAt(sel.from).number
+    const endLine = view.state.doc.lineAt(sel.to).number
+    const lineObjs = []
+    for (let ln = startLine; ln <= endLine; ln++) {
+      lineObjs.push(view.state.doc.line(ln))
+    }
+    const allCommented = lineObjs.every(l => /^\s*%/.test(l.text))
+    const changes = lineObjs.map(l => {
+      if (allCommented) {
+        const m = /^(\s*)%\s?/.exec(l.text)
+        return m ? { from: l.from + m[1]!.length, to: l.from + m[0].length, insert: '' } : { from: l.from, to: l.from, insert: '' }
+      }
+      return { from: l.from, to: l.from, insert: '% ' }
+    })
+    view.dispatch({ changes })
+    view.focus()
+  }
+
+  const isZh = lang === 'zh'
+
   return (
     <div
-      ref={hostRef}
-      className="dsh-lw-editor-wrap"
-      style={{ position: 'relative' }}
+      className="dsh-lw-editor-shell"
       onMouseLeave={() => setNoteHover(null)}
     >
+      {showToolbar ? (
+        <div className="dsh-lw-format-bar" role="toolbar" aria-label={isZh ? 'LaTeX 样式编辑栏' : 'LaTeX Formatting Toolbar'}>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); const v = viewRef.current; if (v) { undo(v); v.focus() } }}
+            title={isZh ? '撤销 (⌘Z)' : 'Undo'}
+          >
+            <Undo2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); const v = viewRef.current; if (v) { redo(v); v.focus() } }}
+            title={isZh ? '重做 (⇧⌘Z)' : 'Redo'}
+          >
+            <Redo2 size={13} />
+          </button>
+
+          <span className="dsh-lw-fmt-sep" />
+
+          <div className="dsh-lw-fmt-dropdown" ref={headingMenuRef}>
+            <button
+              type="button"
+              className={`dsh-lw-fmt-btn wide ${headingMenuOpen ? 'active' : ''}`}
+              onMouseDown={ev => { ev.preventDefault(); setHeadingMenuOpen(v => !v) }}
+              title={isZh ? '插入章节标题' : 'Insert Heading'}
+            >
+              <Type size={13} />
+              <ChevronDown size={10} />
+            </button>
+            {headingMenuOpen ? (
+              <div className="dsh-lw-fmt-menu">
+                {[
+                  { cmd: '\\section{', label: isZh ? '一级标题 (\\section)' : '\\section{}' },
+                  { cmd: '\\subsection{', label: isZh ? '二级标题 (\\subsection)' : '\\subsection{}' },
+                  { cmd: '\\subsubsection{', label: isZh ? '三级标题 (\\subsubsection)' : '\\subsubsection{}' },
+                  { cmd: '\\paragraph{', label: isZh ? '段落标题 (\\paragraph)' : '\\paragraph{}' },
+                ].map(item => (
+                  <button
+                    key={item.cmd}
+                    type="button"
+                    className="dsh-lw-fmt-menu-item"
+                    onMouseDown={ev => {
+                      ev.preventDefault()
+                      setHeadingMenuOpen(false)
+                      wrapSelection(item.cmd, '}')
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\textbf{', '}') }}
+            title={isZh ? '加粗 \\textbf{}' : 'Bold \\textbf{}'}
+          >
+            <Bold size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\textit{', '}') }}
+            title={isZh ? '斜体 \\textit{}' : 'Italic \\textit{}'}
+          >
+            <Italic size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('$', '$') }}
+            title={isZh ? '行内公式 $...$' : 'Inline Math $...$'}
+          >
+            <span style={{ fontFamily: 'ui-serif, Georgia, serif', fontSize: 13, fontWeight: 600 }}>$</span>
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\begin{equation}\n  ', '\n\\end{equation}') }}
+            title={isZh ? '独立公式环境 (equation)' : 'Display Equation'}
+          >
+            <Sigma size={13} />
+          </button>
+
+          <span className="dsh-lw-fmt-sep" />
+
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\cite{', '}', '', true) }}
+            title={isZh ? '插入文献引用 \\cite{}' : 'Insert Citation \\cite{}'}
+          >
+            <AtSign size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\ref{', '}', '', true) }}
+            title={isZh ? '插入交叉引用 \\ref{}' : 'Insert Cross-Reference \\ref{}'}
+          >
+            <Hash size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\href{https://}{', '}') }}
+            title={isZh ? '插入超链接 \\href{}{}' : 'Insert Link \\href{}{}'}
+          >
+            <Link2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => {
+              ev.preventDefault()
+              wrapSelection('\\begin{figure}[t]\n  \\centering\n  \\includegraphics[width=\\linewidth]{', '}\n  \\caption{}\n  \\label{fig:}\n\\end{figure}', '', true)
+            }}
+            title={isZh ? '插入图片环境 (figure)' : 'Insert Figure'}
+          >
+            <ImageIcon size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => {
+              ev.preventDefault()
+              wrapSelection('\\begin{table}[t]\n  \\centering\n  \\caption{', '}\n  \\label{tab:}\n  \\begin{tabular}{lcc}\n    \\toprule\n    Method & Metric A & Metric B \\\\\n    \\midrule\n    Ours & 0.0 & 0.0 \\\\\n    \\bottomrule\n  \\end{tabular}\n\\end{table}')
+            }}
+            title={isZh ? '插入三线表环境 (table)' : 'Insert Table'}
+          >
+            <Table2 size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\begin{itemize}\n  \\item ', '\n\\end{itemize}') }}
+            title={isZh ? '无序列表 (itemize)' : 'Bulleted List'}
+          >
+            <List size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); wrapSelection('\\begin{enumerate}\n  \\item ', '\n\\end{enumerate}') }}
+            title={isZh ? '有序列表 (enumerate)' : 'Numbered List'}
+          >
+            <ListOrdered size={13} />
+          </button>
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => { ev.preventDefault(); toggleLatexComment() }}
+            title={isZh ? '注释 / 取消注释选中行 (%)' : 'Toggle Line Comment (%)'}
+          >
+            <Percent size={12} />
+          </button>
+
+          <div className="dsh-lw-fmt-spacer" />
+
+          {onSyncForward ? (
+            <button
+              type="button"
+              className="dsh-lw-fmt-btn"
+              onMouseDown={ev => {
+                ev.preventDefault()
+                const v = viewRef.current
+                if (!v) return
+                const sel = v.state.selection.main
+                const ln = v.state.doc.lineAt(sel.head)
+                onSyncForward(ln.number, sel.head - ln.from)
+              }}
+              title={isZh ? '同步光标位置到 PDF / HTML 预览' : 'Sync Cursor to PDF / HTML Preview'}
+            >
+              <Crosshair size={13} />
+            </button>
+          ) : null}
+          {onFormat ? (
+            <button
+              type="button"
+              className="dsh-lw-fmt-btn"
+              onMouseDown={ev => { ev.preventDefault(); onFormat() }}
+              title={isZh ? '格式化当前 LaTeX 文档' : 'Format Document'}
+            >
+              <Wand2 size={13} />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="dsh-lw-fmt-btn"
+            onMouseDown={ev => {
+              ev.preventDefault()
+              const v = viewRef.current
+              if (v) {
+                openSearchPanel(v)
+              }
+            }}
+            title={isZh ? '当前文件内查找与替换 (⌘F)' : 'Find in File (⌘F)'}
+          >
+            <Search size={13} />
+          </button>
+        </div>
+      ) : null}
+
+      <div
+        ref={hostRef}
+        className="dsh-lw-editor-wrap"
+        style={{ position: 'relative' }}
+      >
       {noteHover ? (
         <div
           className="dsh-lw-note-hover-card"
@@ -1398,7 +1687,7 @@ export function LatexCodeEditor({
         </button>
       ) : null}
 
-      {selectionPopup && (onQuoteSelection || onAddAnnotation || onTranslateSelection) ? (
+      {selectionPopup && (onQuoteSelection || onQuoteSideChat || onAddAnnotation || onTranslateSelection) ? (
         <div
           className="dsh-lw-quote-bar"
           style={{ top: selectionPopup.top, left: selectionPopup.left }}
@@ -1418,10 +1707,29 @@ export function LatexCodeEditor({
               }}
             >
               <MessageSquareQuote size={13} />
-              <span>引用到对话</span>
+              <span>{isZh ? '引用到对话' : 'Quote'}</span>
             </button>
           ) : null}
-          {onQuoteSelection && onAddAnnotation ? <span className="dsh-lw-quote-bar-sep" /> : null}
+          {onQuoteSelection && onQuoteSideChat ? <span className="dsh-lw-quote-bar-sep" /> : null}
+          {onQuoteSideChat ? (
+            <button
+              type="button"
+              className="dsh-lw-quote-bar-btn"
+              onMouseDown={ev => {
+                ev.preventDefault()
+                onQuoteSideChat({
+                  text: selectionPopup.text,
+                  startLine: selectionPopup.startLine,
+                  endLine: selectionPopup.endLine,
+                })
+                setSelectionPopup(null)
+              }}
+            >
+              <MessagesSquare size={13} />
+              <span>{isZh ? '引用到侧边聊天' : 'Side Chat'}</span>
+            </button>
+          ) : null}
+          {(onQuoteSelection || onQuoteSideChat) && onAddAnnotation ? <span className="dsh-lw-quote-bar-sep" /> : null}
           {onAddAnnotation ? (
             <button
               type="button"
@@ -1437,10 +1745,10 @@ export function LatexCodeEditor({
               }}
             >
               <MessageSquarePlus size={13} />
-              <span>添加备注</span>
+              <span>{isZh ? '添加备注' : 'Note'}</span>
             </button>
           ) : null}
-          {(onQuoteSelection || onAddAnnotation) && onTranslateSelection ? <span className="dsh-lw-quote-bar-sep" /> : null}
+          {(onQuoteSelection || onQuoteSideChat || onAddAnnotation) && onTranslateSelection ? <span className="dsh-lw-quote-bar-sep" /> : null}
           {onTranslateSelection ? (
             <button
               type="button"
@@ -1456,7 +1764,7 @@ export function LatexCodeEditor({
               }}
             >
               <Languages size={13} />
-              <span>翻译</span>
+              <span>{isZh ? '翻译' : 'Translate'}</span>
             </button>
           ) : null}
         </div>
@@ -1488,6 +1796,7 @@ export function LatexCodeEditor({
           )}
         </div>
       ) : null}
+      </div>
     </div>
   )
 
@@ -1587,6 +1896,19 @@ export function LatexCodeEditor({
         onSelect: () => {
           if (!effectiveText) return
           onQuoteRef.current?.({ text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine })
+        },
+      })
+    }
+    if (onQuoteSideRef.current) {
+      items.push({
+        type: 'item',
+        id: 'quote-sidechat',
+        label: isZh ? '引用到侧边聊天' : 'Quote to Side Chat',
+        icon: <MessagesSquare size={13} />,
+        disabled: !effectiveText,
+        onSelect: () => {
+          if (!effectiveText) return
+          onQuoteSideRef.current?.({ text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine })
         },
       })
     }

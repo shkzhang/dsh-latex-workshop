@@ -21,6 +21,7 @@ import { attachComposerAutoHide, focusActiveComposerElement } from './composer-a
 import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
 import {
   insertLatexQuoteIntoComposer,
+  insertLatexQuoteIntoSideChat,
   registerLatexQuoteSource,
   type ComposerInputLike,
   type LatexQuotePayload,
@@ -83,6 +84,14 @@ interface ConversationServiceLike {
   input?: {
     for?(actx: Context): ComposerInputLike
   }
+}
+
+interface BetterSidebarServiceLike {
+  openTab?(req: { type: string; [key: string]: unknown }, scope?: { sessionId?: string; cwd?: string }): void
+}
+
+interface SidebarRightServiceLike {
+  openTab?(kind: string, options?: Record<string, unknown>): void
 }
 
 function activateLatexConversationTab(): void {
@@ -158,6 +167,32 @@ function useSessionAiStatus(sessions?: SessionsServiceLike, sessionId?: string):
   }, [sessions, sessionId])
 
   return status
+}
+
+function appendQuoteToSideChat(
+  quote: LatexQuotePayload,
+  betterSidebar?: BetterSidebarServiceLike,
+  sidebarRight?: SidebarRightServiceLike,
+  sessionId?: string,
+  cwd?: string,
+): boolean {
+  return insertLatexQuoteIntoSideChat(quote, {
+    openSideChat: () => {
+      try {
+        if (typeof betterSidebar?.openTab === 'function') {
+          betterSidebar.openTab({ type: 'sidechat' }, sessionId ? { sessionId, cwd } : undefined)
+          return
+        }
+      } catch {
+        // Fall through to sidebarRight fallback.
+      }
+      try {
+        sidebarRight?.openTab?.('sidechat')
+      } catch {
+        // Ignore if sidebarRight doesn't recognize sidechat.
+      }
+    },
+  })
 }
 
 function appendQuoteToComposer(
@@ -249,6 +284,8 @@ function ConversationLatexTab(props: {
   locale?: LocaleServiceLike
   sessions?: SessionsServiceLike
   conversation?: ConversationServiceLike
+  getBetterSidebar?: () => BetterSidebarServiceLike | undefined
+  getSidebarRight?: () => SidebarRightServiceLike | undefined
 }) {
   const lang = usePluginLang(props.locale)
   const cwd = props.useSessions && props.sessionId
@@ -300,6 +337,8 @@ function ConversationLatexTab(props: {
       aiStatus={aiStatus}
       onFocusComposer={handleFocusComposer}
       onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
+      onQuoteToSideChat={text =>
+        appendQuoteToSideChat(text, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)}
     />
   )
 }
@@ -311,6 +350,8 @@ function SidebarWorkbenchTab(props: {
   locale?: LocaleServiceLike
   sessions?: SessionsServiceLike
   conversation?: ConversationServiceLike
+  getBetterSidebar?: () => BetterSidebarServiceLike | undefined
+  getSidebarRight?: () => SidebarRightServiceLike | undefined
 }) {
   const lang = usePluginLang(props.locale)
   const cwd = props.useSessions && props.sessionId
@@ -326,6 +367,8 @@ function SidebarWorkbenchTab(props: {
       lang={lang}
       aiStatus={aiStatus}
       onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
+      onQuoteToSideChat={text =>
+        appendQuoteToSideChat(text, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)}
       onOpenExternalFile={(filePath, line) => {
         if (!props.sessionId || !tabInfo) return
         const addr = buildSessionFileAddress(props.sessionId, cwd, filePath)
@@ -388,6 +431,8 @@ export function apply(ctx: Context): void {
   const credentials = ctx.get('remote.credentials') as CredentialsRemoteLike | undefined
   const getSessions = () => ctx.get('sessions') as SessionsServiceLike | undefined
   const getConversation = () => ctx.get('conversation') as ConversationServiceLike | undefined
+  const getBetterSidebar = () => ctx.get('betterSidebar') as BetterSidebarServiceLike | undefined
+  const getSidebarRight = () => ctx.get('sidebarRight') as SidebarRightServiceLike | undefined
 
   // Inject plugin stylesheet
   ctx.effect(() => {
@@ -433,7 +478,7 @@ export function apply(ctx: Context): void {
     id: 'latex',
     order: 25,
     label: () => tText(getLang(locale), 'tabLabel'),
-    inject: () => ({ locale, sessions: getSessions(), conversation: getConversation() }),
+    inject: () => ({ locale, sessions: getSessions(), conversation: getConversation(), getBetterSidebar, getSidebarRight }),
   }, ConversationLatexTab)), 'dsh-latex-workshop: conversation.view tab')
 
   // 2. Settings Section (`settings.section` + `plugins.bundle.config`)
@@ -486,7 +531,7 @@ export function apply(ctx: Context): void {
       owner.effect(() => ownerSlots.inject('sidebar.right.pane.tab', () => ownerSlots.register({
         name: 'sidebar.right.pane.tab',
         key: SIDEBAR_WORKBENCH_ID,
-        inject: () => ({ locale, sessions: getSessions(), conversation: getConversation() }),
+        inject: () => ({ locale, sessions: getSessions(), conversation: getConversation(), getBetterSidebar, getSidebarRight }),
       }, SidebarWorkbenchTab)), 'dsh-latex-workshop: sidebar workbench body')
 
       // 4b. Multi-File Resource Tab claiming *.tex / *.bib / *.cls / *.sty clicked in DSH 「文件」 tree!
