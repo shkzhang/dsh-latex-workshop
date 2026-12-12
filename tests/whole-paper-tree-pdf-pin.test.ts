@@ -8,6 +8,7 @@ import { LatexConfigStore } from '../src/host/config-store.js'
 import { PreviewServer, buildPdfViewerBridgeScript } from '../src/host/preview-server.js'
 import { WorkspaceManager } from '../src/engine/workspace-manager.js'
 import { API_ROUTES, ROUTE_PREFIX, isMediaVisiblePath, isTexFamilyPath } from '../src/shared/routes.js'
+import { LATEX_WORKSHOP_CSS } from '../src/client/styles.js'
 
 const tempDirs: string[] = []
 
@@ -59,6 +60,18 @@ describe('Whole-paper versioning, file tree ops, PDF CJK/cMap & media auto-open 
       expect(snap1.files?.['main.tex']).toBeTruthy()
       expect(snap1.files?.['sections/intro.tex']).toBeTruthy()
       expect(snap1.files?.['figures/arch.png']?.binary).toBe(true)
+      // Initial baseline snapshot must NOT mark all existing files as newly added
+      expect(snap1.changedFiles).toEqual([])
+      expect(snap1.added).toBe(0)
+      expect(snap1.removed).toBe(0)
+
+      // Modify 1 file without taking a new snapshot -> diff vs 'current' should list ONLY that file
+      fs.writeFileSync(introTex, '\\section{Introduction}\nVersion 1.5 live edit.\n', 'utf-8')
+      const liveDiff = proj.diffHistory(snap1.id, 'current', 'main.tex')
+      expect(liveDiff.compareChangedFiles?.map(c => ({ p: c.relativePath, s: c.status }))).toEqual([
+        { p: 'sections/intro.tex', s: 'modified' },
+      ])
+      expect(liveDiff.compareAllFiles).toEqual(['figures/arch.png', 'main.tex', 'sections/intro.tex'])
 
       // Modify both a nested .tex file AND the binary PNG figure
       fs.writeFileSync(introTex, '\\section{Introduction}\nVersion 2 revised text.\n', 'utf-8')
@@ -67,12 +80,17 @@ describe('Whole-paper versioning, file tree ops, PDF CJK/cMap & media auto-open 
       expect(snap2.scope).toBe('project')
       expect(snap2.changedFiles?.some(c => c.relativePath === 'sections/intro.tex' && c.status === 'modified')).toBe(true)
       expect(snap2.changedFiles?.some(c => c.relativePath === 'figures/arch.png' && c.status === 'modified' && c.binary)).toBe(true)
+      expect(snap2.changedFiles?.some(c => c.relativePath === 'main.tex')).toBe(false)
 
       // Diff a nested text file across project snapshots
       const texDiff = proj.diffHistory(snap1.id, snap2.id, 'sections/intro.tex')
       expect(texDiff.isBinary).toBeFalsy()
       expect(texDiff.added).toBeGreaterThan(0)
       expect(texDiff.removed).toBeGreaterThan(0)
+      expect(texDiff.compareChangedFiles?.map(c => c.relativePath).sort()).toEqual([
+        'figures/arch.png',
+        'sections/intro.tex',
+      ])
 
       // Diff a binary PNG figure across project snapshots
       const imgDiff = proj.diffHistory(snap1.id, snap2.id, 'figures/arch.png')
@@ -220,5 +238,14 @@ describe('Whole-paper versioning, file tree ops, PDF CJK/cMap & media auto-open 
     } finally {
       wm.disposeAll()
     }
+  })
+
+  it('uses solid defined CSS tokens for confirm modal and styles inline editor TODO highlights', () => {
+    expect(LATEX_WORKSHOP_CSS).not.toContain('--lw-bg-elevated')
+    expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-confirm-modal')
+    expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-line-todo')
+    expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-badge-todo')
+    expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-badge-fixme')
+    expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-badge-note')
   })
 })

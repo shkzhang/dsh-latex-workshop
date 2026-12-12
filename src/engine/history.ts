@@ -350,7 +350,9 @@ export class LatexHistoryStore {
       return null
     }
 
-    // Compute per-file deltas against previous project snapshot
+    // Compute per-file deltas against previous project snapshot.
+    // For the initial whole-paper baseline (!prevProject), keep changedFiles empty and +0/-0
+    // rather than marking every existing paper file as "added".
     const changedFiles: HistoryChangedFile[] = []
     let totalAdded = 0
     let totalRemoved = 0
@@ -358,54 +360,56 @@ export class LatexHistoryStore {
     let structuralChange = false
     let binaryAssetChanged = false
 
-    const allKeys = new Set([...Object.keys(prevManifest), ...sortedKeys])
-    for (const rel of Array.from(allKeys).sort()) {
-      const prevMeta = prevManifest[rel]
-      const nextMeta = manifest[rel]
-      if (!prevMeta && nextMeta) {
-        if (nextMeta.binary) {
-          binaryAssetChanged = true
-          changedFiles.push({ relativePath: rel, status: 'added', binary: true })
-        } else {
-          const text = pendingTextWrites.get(nextMeta.hash) ?? ''
-          const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length
-          totalAdded += lines
-          maxCharDelta = Math.max(maxCharDelta, text.length)
-          if (rel.endsWith('.tex')) structuralChange = true
-          changedFiles.push({ relativePath: rel, status: 'added', binary: false, added: lines, removed: 0 })
-        }
-      } else if (prevMeta && !nextMeta) {
-        if (prevMeta.binary) {
-          binaryAssetChanged = true
-          changedFiles.push({ relativePath: rel, status: 'deleted', binary: true })
-        } else {
-          const prevText = this.readBlob(prevMeta.hash) ?? ''
-          const lines = prevText.length === 0 ? 0 : prevText.split(/\r?\n/).length
-          totalRemoved += lines
-          maxCharDelta = Math.max(maxCharDelta, prevText.length)
-          if (rel.endsWith('.tex')) structuralChange = true
-          changedFiles.push({ relativePath: rel, status: 'deleted', binary: false, added: 0, removed: lines })
-        }
-      } else if (prevMeta && nextMeta && prevMeta.hash !== nextMeta.hash) {
-        if (nextMeta.binary || prevMeta.binary) {
-          binaryAssetChanged = true
-          changedFiles.push({ relativePath: rel, status: 'modified', binary: true })
-        } else {
-          const prevText = this.readBlob(prevMeta.hash) ?? ''
-          const nextText = pendingTextWrites.get(nextMeta.hash) ?? ''
-          const stats = countLineDelta(prevText, nextText)
-          const charDelta = computeTextChangeMagnitude(prevText, nextText)
-          totalAdded += stats.added
-          totalRemoved += stats.removed
-          maxCharDelta = Math.max(maxCharDelta, charDelta)
-          if (hasStructuralLatexChange(prevText, nextText)) structuralChange = true
-          changedFiles.push({
-            relativePath: rel,
-            status: 'modified',
-            binary: false,
-            added: stats.added,
-            removed: stats.removed,
-          })
+    if (prevProject) {
+      const allKeys = new Set([...Object.keys(prevManifest), ...sortedKeys])
+      for (const rel of Array.from(allKeys).sort()) {
+        const prevMeta = prevManifest[rel]
+        const nextMeta = manifest[rel]
+        if (!prevMeta && nextMeta) {
+          if (nextMeta.binary) {
+            binaryAssetChanged = true
+            changedFiles.push({ relativePath: rel, status: 'added', binary: true })
+          } else {
+            const text = pendingTextWrites.get(nextMeta.hash) ?? ''
+            const lines = text.length === 0 ? 0 : text.split(/\r?\n/).length
+            totalAdded += lines
+            maxCharDelta = Math.max(maxCharDelta, text.length)
+            if (rel.endsWith('.tex')) structuralChange = true
+            changedFiles.push({ relativePath: rel, status: 'added', binary: false, added: lines, removed: 0 })
+          }
+        } else if (prevMeta && !nextMeta) {
+          if (prevMeta.binary) {
+            binaryAssetChanged = true
+            changedFiles.push({ relativePath: rel, status: 'deleted', binary: true })
+          } else {
+            const prevText = this.readBlob(prevMeta.hash) ?? ''
+            const lines = prevText.length === 0 ? 0 : prevText.split(/\r?\n/).length
+            totalRemoved += lines
+            maxCharDelta = Math.max(maxCharDelta, prevText.length)
+            if (rel.endsWith('.tex')) structuralChange = true
+            changedFiles.push({ relativePath: rel, status: 'deleted', binary: false, added: 0, removed: lines })
+          }
+        } else if (prevMeta && nextMeta && prevMeta.hash !== nextMeta.hash) {
+          if (nextMeta.binary || prevMeta.binary) {
+            binaryAssetChanged = true
+            changedFiles.push({ relativePath: rel, status: 'modified', binary: true })
+          } else {
+            const prevText = this.readBlob(prevMeta.hash) ?? ''
+            const nextText = pendingTextWrites.get(nextMeta.hash) ?? ''
+            const stats = countLineDelta(prevText, nextText)
+            const charDelta = computeTextChangeMagnitude(prevText, nextText)
+            totalAdded += stats.added
+            totalRemoved += stats.removed
+            maxCharDelta = Math.max(maxCharDelta, charDelta)
+            if (hasStructuralLatexChange(prevText, nextText)) structuralChange = true
+            changedFiles.push({
+              relativePath: rel,
+              status: 'modified',
+              binary: false,
+              added: stats.added,
+              removed: stats.removed,
+            })
+          }
         }
       }
     }
@@ -541,6 +545,7 @@ export class LatexHistoryStore {
     options?: {
       relativePath?: string
       currentBinaryProvider?: (filePath: string) => Buffer | null
+      currentProjectFilesProvider?: (paperDir: string) => ProjectSnapshotFileInput[]
     },
   ): LatexHistoryDiff {
     const baseEntry = this.getEntry(baseId)
@@ -555,6 +560,113 @@ export class LatexHistoryStore {
     const baseDir = baseEntry.paperDir
       ? path.resolve(baseEntry.paperDir)
       : path.resolve(this.workspace)
+
+    // Compute live project-wide changed files between baseEntry and target (another snapshot or live workspace)
+    let compareChangedFiles: HistoryChangedFile[] | undefined
+    let compareAllFiles: string[] | undefined
+    if (baseEntry.scope === 'project' && baseEntry.files) {
+      const baseMap = baseEntry.files
+      if (targetEntry?.scope === 'project' && targetEntry.files) {
+        const targetMap = targetEntry.files
+        const union = Array.from(new Set([...Object.keys(baseMap), ...Object.keys(targetMap)])).sort()
+        const changes: HistoryChangedFile[] = []
+        for (const rel of union) {
+          const bMeta = baseMap[rel]
+          const tMeta = targetMap[rel]
+          if (!bMeta && tMeta) {
+            if (tMeta.binary) {
+              changes.push({ relativePath: rel, status: 'added', binary: true })
+            } else {
+              const txt = this.readBlob(tMeta.hash) ?? ''
+              const lines = txt.length === 0 ? 0 : txt.split(/\r?\n/).length
+              changes.push({ relativePath: rel, status: 'added', binary: false, added: lines, removed: 0 })
+            }
+          } else if (bMeta && !tMeta) {
+            if (bMeta.binary) {
+              changes.push({ relativePath: rel, status: 'deleted', binary: true })
+            } else {
+              const txt = this.readBlob(bMeta.hash) ?? ''
+              const lines = txt.length === 0 ? 0 : txt.split(/\r?\n/).length
+              changes.push({ relativePath: rel, status: 'deleted', binary: false, added: 0, removed: lines })
+            }
+          } else if (bMeta && tMeta && bMeta.hash !== tMeta.hash) {
+            if (bMeta.binary || tMeta.binary) {
+              changes.push({ relativePath: rel, status: 'modified', binary: true })
+            } else {
+              const bTxt = this.readBlob(bMeta.hash) ?? ''
+              const tTxt = this.readBlob(tMeta.hash) ?? ''
+              const stats = countLineDelta(bTxt, tTxt)
+              changes.push({
+                relativePath: rel,
+                status: 'modified',
+                binary: false,
+                added: stats.added,
+                removed: stats.removed,
+              })
+            }
+          }
+        }
+        compareChangedFiles = changes
+        compareAllFiles = union
+      } else if (targetId === 'current' && options?.currentProjectFilesProvider) {
+        const liveFiles = options.currentProjectFilesProvider(baseDir)
+        const liveMap = new Map<string, { hash: string; binary: boolean; text?: string }>()
+        for (const item of liveFiles) {
+          const rel = item.relativePath.split(path.sep).join('/')
+          if (!rel) continue
+          if (item.binary) {
+            const buf = item.buffer
+            if (!buf || buf.length > MAX_BINARY_ASSET_BYTES) continue
+            const hash = crypto.createHash('sha256').update(buf).digest('hex')
+            liveMap.set(rel, { hash, binary: true })
+          } else {
+            const text = item.text ?? ''
+            const hash = crypto.createHash('sha256').update(text, 'utf-8').digest('hex')
+            liveMap.set(rel, { hash, binary: false, text })
+          }
+        }
+        const union = Array.from(new Set([...Object.keys(baseMap), ...liveMap.keys()])).sort()
+        const changes: HistoryChangedFile[] = []
+        for (const rel of union) {
+          const bMeta = baseMap[rel]
+          const lMeta = liveMap.get(rel)
+          if (!bMeta && lMeta) {
+            if (lMeta.binary) {
+              changes.push({ relativePath: rel, status: 'added', binary: true })
+            } else {
+              const txt = lMeta.text ?? ''
+              const lines = txt.length === 0 ? 0 : txt.split(/\r?\n/).length
+              changes.push({ relativePath: rel, status: 'added', binary: false, added: lines, removed: 0 })
+            }
+          } else if (bMeta && !lMeta) {
+            if (bMeta.binary) {
+              changes.push({ relativePath: rel, status: 'deleted', binary: true })
+            } else {
+              const txt = this.readBlob(bMeta.hash) ?? ''
+              const lines = txt.length === 0 ? 0 : txt.split(/\r?\n/).length
+              changes.push({ relativePath: rel, status: 'deleted', binary: false, added: 0, removed: lines })
+            }
+          } else if (bMeta && lMeta && bMeta.hash !== lMeta.hash) {
+            if (bMeta.binary || lMeta.binary) {
+              changes.push({ relativePath: rel, status: 'modified', binary: true })
+            } else {
+              const bTxt = this.readBlob(bMeta.hash) ?? ''
+              const lTxt = lMeta.text ?? ''
+              const stats = countLineDelta(bTxt, lTxt)
+              changes.push({
+                relativePath: rel,
+                status: 'modified',
+                binary: false,
+                added: stats.added,
+                removed: stats.removed,
+              })
+            }
+          }
+        }
+        compareChangedFiles = changes
+        compareAllFiles = union
+      }
+    }
 
     const requestedRel = options?.relativePath?.trim()
       ? options.relativePath.split(path.sep).join('/')
@@ -612,6 +724,8 @@ export class LatexHistoryStore {
         targetHash: targetEntry ? targetFileMeta?.hash : currentHash,
         targetBytes: targetEntry ? targetFileMeta?.bytes : currentBytes,
         targetIsCurrent: targetId === 'current',
+        compareChangedFiles,
+        compareAllFiles,
       }
     }
 
@@ -640,6 +754,8 @@ export class LatexHistoryStore {
       added,
       removed,
       lines,
+      compareChangedFiles,
+      compareAllFiles,
     }
   }
 

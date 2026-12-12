@@ -1094,6 +1094,106 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   background: color-mix(in srgb, var(--lw-warn) 7%, transparent);
 }
 
+/* Prominent inline TODO / FIXME / NOTE / \todo highlights in the LaTeX editor */
+.dsh-lw-editor-wrap .cm-dsh-todo-line.cm-dsh-todo-line-todo {
+  box-shadow: inset 3px 0 0 #f59e0b;
+  background: rgba(245, 158, 11, 0.11);
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-line.cm-dsh-todo-line-todo {
+  box-shadow: inset 3px 0 0 #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-line.cm-dsh-todo-line-fixme {
+  box-shadow: inset 3px 0 0 #ef4444;
+  background: rgba(239, 68, 68, 0.11);
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-line.cm-dsh-todo-line-fixme {
+  box-shadow: inset 3px 0 0 #f87171;
+  background: rgba(239, 68, 68, 0.16);
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-line.cm-dsh-todo-line-note {
+  box-shadow: inset 3px 0 0 #10b981;
+  background: rgba(16, 185, 129, 0.10);
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-line.cm-dsh-todo-line-note {
+  box-shadow: inset 3px 0 0 #34d399;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.dsh-lw-editor-wrap .cm-dsh-todo-badge,
+.dsh-lw-editor-wrap .cm-dsh-todo-badge * {
+  font-weight: 700 !important;
+  font-style: normal !important;
+  letter-spacing: 0.02em;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-badge {
+  border-radius: 4px;
+  padding: 1px 5px;
+  margin: 0 2px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-badge-todo,
+.dsh-lw-editor-wrap .cm-dsh-todo-badge-todo * {
+  background: #f59e0b;
+  color: #ffffff !important;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-badge-todo,
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-badge-todo * {
+  background: #fbbf24;
+  color: #1c1917 !important;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-badge-fixme,
+.dsh-lw-editor-wrap .cm-dsh-todo-badge-fixme * {
+  background: #ef4444;
+  color: #ffffff !important;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-badge-fixme,
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-badge-fixme * {
+  background: #f87171;
+  color: #1f0a0a !important;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-badge-note,
+.dsh-lw-editor-wrap .cm-dsh-todo-badge-note * {
+  background: #10b981;
+  color: #ffffff !important;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-badge-note,
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-badge-note * {
+  background: #34d399;
+  color: #052e16 !important;
+}
+
+.dsh-lw-editor-wrap .cm-dsh-todo-body,
+.dsh-lw-editor-wrap .cm-dsh-todo-body * {
+  font-style: normal !important;
+  font-weight: 500;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-body-todo,
+.dsh-lw-editor-wrap .cm-dsh-todo-body-todo * {
+  color: #b45309 !important;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-body-todo,
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-body-todo * {
+  color: #fde68a !important;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-body-fixme,
+.dsh-lw-editor-wrap .cm-dsh-todo-body-fixme * {
+  color: #b91c1c !important;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-body-fixme,
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-body-fixme * {
+  color: #fecaca !important;
+}
+.dsh-lw-editor-wrap .cm-dsh-todo-body-note,
+.dsh-lw-editor-wrap .cm-dsh-todo-body-note * {
+  color: #047857 !important;
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-body-note,
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-dsh-todo-body-note * {
+  color: #a7f3d0 !important;
+}
+
 /* Floating annotation hover popover below the left note stripe (viewport-fixed, never clipped) */
 .dsh-lw-note-hover-card {
   position: fixed;
@@ -3726,7 +3826,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   color: var(--lw-fg);
 }
 .dsh-lw-tree-row.renaming {
-  background: var(--lw-bg-elevated);
+  background: var(--lw-bg-layer1);
   outline: 1px solid var(--lw-accent);
   padding-right: 4px;
 }
@@ -3743,12 +3843,71 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   outline: none;
 }
 .dsh-lw-confirm-modal {
-  width: min(400px, 90vw);
-  background: var(--lw-bg-elevated);
+  width: min(412px, 90vw);
+  background: var(--lw-bg, #ffffff);
+  color: var(--lw-fg);
   border: 1px solid var(--lw-border-strong);
   border-radius: 12px;
   padding: 18px 20px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.34), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+  animation: dshLwModalIn 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+[data-ds-dark-theme] .dsh-lw-confirm-modal {
+  background: var(--lw-bg-layer1, #1f2128);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+}
+
+/* History Modal Left Tree Changed-Only Filter Bar */
+.dsh-lw-ov-files-filter {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 0.5px solid var(--lw-border);
+  background: var(--lw-bg-layer1);
+  flex-shrink: 0;
+}
+.dsh-lw-ov-filter-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 0.5px solid var(--lw-border);
+  background: var(--lw-bg);
+  color: var(--lw-fg-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.dsh-lw-ov-filter-btn:hover:not(:disabled) {
+  background: var(--lw-hover);
+  color: var(--lw-fg);
+}
+.dsh-lw-ov-filter-btn.active {
+  background: var(--lw-accent-soft);
+  border-color: color-mix(in srgb, var(--lw-accent) 45%, transparent);
+  color: var(--lw-accent);
+  font-weight: 600;
+}
+.dsh-lw-ov-filter-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.dsh-lw-ov-baseline-pill {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--lw-hover);
+  color: var(--lw-fg-secondary);
+  flex-shrink: 0;
 }
 .dsh-lw-btn.danger {
   background: #dc2626;

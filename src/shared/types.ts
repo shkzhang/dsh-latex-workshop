@@ -416,6 +416,10 @@ export interface LatexHistoryDiff {
   targetHash?: string
   targetBytes?: number
   targetIsCurrent?: boolean
+  /** All files that actually differ between `baseId` and `targetId` (or live current workspace). */
+  compareChangedFiles?: HistoryChangedFile[]
+  /** Sorted union of all relative file paths across `baseId` and `targetId` (or live current workspace). */
+  compareAllFiles?: string[]
 }
 
 export type AnnotationAuthor = 'ai' | 'user'

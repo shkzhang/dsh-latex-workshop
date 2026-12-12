@@ -578,6 +578,7 @@ export class WorkspaceProject {
     targetId: string | 'current' = 'current',
     relativePath?: string,
   ): LatexHistoryDiff {
+    const config = this.getConfig(this.workspace)
     return this.history.computeDiff(baseId, targetId, file => safeRead(file), {
       relativePath,
       currentBinaryProvider: file => {
@@ -590,6 +591,7 @@ export class WorkspaceProject {
           return null
         }
       },
+      currentProjectFilesProvider: paperDir => this.collectPaperHistoryFiles(paperDir, config),
     })
   }
 

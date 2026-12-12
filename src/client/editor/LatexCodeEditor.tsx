@@ -39,11 +39,13 @@ import {
   User,
   Wand2,
 } from 'lucide-react'
-import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state'
+import { Compartment, EditorState, Prec, StateEffect, StateField, type Range } from '@codemirror/state'
 import {
   Decoration,
   type DecorationSet,
   EditorView,
+  ViewPlugin,
+  type ViewUpdate,
   WidgetType,
   drawSelection,
   highlightActiveLine,
@@ -374,6 +376,139 @@ const annotationsField = StateField.define<DecorationSet>({
   },
   provide: f => EditorView.decorations.from(f),
 })
+
+type TodoVisualGroup = 'todo' | 'fixme' | 'note'
+
+const EDITOR_COMMENT_TODO_RE = /^%\s*(TODO|FIXME|XXX|NOTE|HACK)\b/i
+const EDITOR_MACRO_TODO_RE = /\\(todo|TODO|fixme|FIXME|fxnote|fxwarning|fxerror)(?:\[[^\]]*\])?\{([^}]*)\}/g
+
+function findUnescapedPercentIndex(line: string): number {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '%') {
+      let backslashes = 0
+      for (let j = i - 1; j >= 0 && line[j] === '\\'; j--) backslashes++
+      if (backslashes % 2 === 0) return i
+    }
+  }
+  return -1
+}
+
+function todoGroupForTag(tag: string): TodoVisualGroup {
+  const upper = tag.toUpperCase()
+  if (upper === 'FIXME' || upper === 'XXX' || upper === 'HACK' || upper.includes('FIX') || upper.includes('ERR')) {
+    return 'fixme'
+  }
+  if (upper === 'NOTE' || upper.includes('NOTE')) {
+    return 'note'
+  }
+  return 'todo'
+}
+
+function buildTodoDecorations(view: EditorView): DecorationSet {
+  const ranges: Range<Decoration>[] = []
+  const visitedLines = new Set<number>()
+
+  for (const { from, to } of view.visibleRanges) {
+    let pos = from
+    while (pos <= to) {
+      const line = view.state.doc.lineAt(pos)
+      pos = line.to + 1
+      if (visitedLines.has(line.number)) continue
+      visitedLines.add(line.number)
+
+      const text = line.text
+      const commentPos = findUnescapedPercentIndex(text)
+      let lineDecorated = false
+
+      // 1. Highlight % TODO / % FIXME / % XXX / % HACK / % NOTE comments
+      if (commentPos >= 0) {
+        const commentSlice = text.slice(commentPos)
+        const hit = EDITOR_COMMENT_TODO_RE.exec(commentSlice)
+        if (hit) {
+          const kwRaw = hit[1]!
+          const group = todoGroupForTag(kwRaw)
+          const kwOffsetInSlice = hit[0]!.length - kwRaw.length
+          const kwFrom = line.from + commentPos + kwOffsetInSlice
+          const kwTo = kwFrom + kwRaw.length
+
+          ranges.push(
+            Decoration.line({
+              attributes: { class: `cm-dsh-todo-line cm-dsh-todo-line-${group}` },
+            }).range(line.from),
+          )
+          lineDecorated = true
+
+          ranges.push(
+            Decoration.mark({
+              class: `cm-dsh-todo-badge cm-dsh-todo-badge-${group}`,
+            }).range(kwFrom, kwTo),
+          )
+          if (kwTo < line.to) {
+            ranges.push(
+              Decoration.mark({
+                class: `cm-dsh-todo-body cm-dsh-todo-body-${group}`,
+              }).range(kwTo, line.to),
+            )
+          }
+        }
+      }
+
+      // 2. Highlight \todo{...} / \fixme{...} / \fxnote{...} macros outside comments
+      const codePart = commentPos >= 0 ? text.slice(0, commentPos) : text
+      if (codePart.includes('\\')) {
+        EDITOR_MACRO_TODO_RE.lastIndex = 0
+        let macroHit: RegExpExecArray | null
+        while ((macroHit = EDITOR_MACRO_TODO_RE.exec(codePart)) !== null) {
+          const cmdRaw = macroHit[1]!
+          const group = todoGroupForTag(cmdRaw)
+          const fullStart = line.from + macroHit.index
+          const cmdEnd = fullStart + 1 + cmdRaw.length
+          const fullEnd = fullStart + macroHit[0]!.length
+
+          if (!lineDecorated) {
+            ranges.push(
+              Decoration.line({
+                attributes: { class: `cm-dsh-todo-line cm-dsh-todo-line-${group}` },
+              }).range(line.from),
+            )
+            lineDecorated = true
+          }
+          ranges.push(
+            Decoration.mark({
+              class: `cm-dsh-todo-badge cm-dsh-todo-badge-${group}`,
+            }).range(fullStart, cmdEnd),
+          )
+          if (cmdEnd < fullEnd) {
+            ranges.push(
+              Decoration.mark({
+                class: `cm-dsh-todo-body cm-dsh-todo-body-${group}`,
+              }).range(cmdEnd, fullEnd),
+            )
+          }
+        }
+      }
+    }
+  }
+
+  return ranges.length > 0 ? Decoration.set(ranges, true) : Decoration.none
+}
+
+const todoHighlightPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet
+    constructor(view: EditorView) {
+      this.decorations = buildTodoDecorations(view)
+    }
+    update(update: ViewUpdate): void {
+      if (update.docChanged || update.viewportChanged) {
+        this.decorations = buildTodoDecorations(update.view)
+      }
+    }
+  },
+  {
+    decorations: v => v.decorations,
+  },
+)
 
 const latexStreamLanguage = StreamLanguage.define<{ inMath: boolean }>({
   startState: () => ({ inMath: false }),
@@ -916,6 +1051,7 @@ export function LatexCodeEditor({
           defaultKeymap: true,
         }),
         lintGutterCompartment.current.of([]),
+        todoHighlightPlugin,
         attentionField,
         annotationsField,
         ghostTextField,
