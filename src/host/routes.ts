@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
+import { INLINE_AFTER, INLINE_BEFORE, inlineCacheKey } from '../shared/inline-context.js'
 import { API_ROUTES, ROUTE_PREFIX, WS_PATH } from '../shared/routes.js'
 import { exportVsCodeSettings, mergeLatexConfig, redactConfigForClient } from '../shared/config-schema.js'
 import { locateHtmlAnchorInFiles } from '../shared/html-sync.js'
@@ -43,6 +44,8 @@ import {
   runWordCount,
 } from '../engine/extras/tools.js'
 import { scanProjectTodos, searchProjectFiles } from '../engine/search.js'
+import { inlinePrompt, sanitizeAiCompletion } from '../engine/completion/inline.js'
+export { sanitizeAiCompletion } from '../engine/completion/inline.js'
 import type { CompletionCatalog } from '../engine/completion/catalog.js'
 import { WordDictionaryService, parseAiWordSuggestions } from '../engine/completion/dictionary.js'
 import type { WorkspaceManager } from '../engine/workspace-manager.js'
@@ -196,10 +199,7 @@ export function lookupHostInlineAiCache(
   provider?: string
   model?: string
 } | null {
-  const prefixNorm = normalizeContextSlice(query.prefix)
-  const suffixHead = normalizeContextSlice(query.suffix).slice(0, 80)
-  const prefixTail = prefixNorm.slice(-200)
-  const exactKey = `${query.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  const { prefixTail: prefixNorm, suffixHead, key: exactKey } = inlineCacheKey(query)
   const exact = cache.get(exactKey)
   if (exact) {
     if (now - exact.at <= AI_CACHE_TTL_MS) {
@@ -227,8 +227,7 @@ export function lookupHostInlineAiCache(
     for (let deltaLen = 1; deltaLen <= maxDelta; deltaLen++) {
       const delta = prefixNorm.slice(prefixNorm.length - deltaLen)
       if (!entry.completion.startsWith(delta)) continue
-      const basePrefix = prefixNorm.slice(0, prefixNorm.length - deltaLen)
-      if (basePrefix.slice(-200) === entry.prefixTail) {
+      if ((entry.prefixTail + delta).slice(-INLINE_BEFORE) === prefixNorm) {
         const remaining = entry.completion.slice(deltaLen)
         const kind = remaining.length > 0 ? 'continuation' : 'exhausted'
         const score = entry.at + deltaLen * 10
@@ -255,9 +254,7 @@ export function storeHostInlineAiCache(
   now = Date.now(),
 ): void {
   if (!entry.completion) return
-  const prefixTail = normalizeContextSlice(entry.prefix).slice(-200)
-  const suffixHead = normalizeContextSlice(entry.suffix).slice(0, 80)
-  const key = `${entry.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  const { prefixTail, suffixHead, key } = inlineCacheKey(entry)
   if (cache.has(key)) cache.delete(key)
   cache.set(key, {
     modelKey: entry.modelKey,
@@ -1009,9 +1006,8 @@ async function handleHttp(
     if (!rawPrefix.trim()) {
       return sendJson(res, 200, { completion: '' })
     }
-    const prefix = rawPrefix.slice(-3200)
-    const suffix = rawSuffix.slice(0, 1000)
-    const fileLabel = body.file ? path.basename(body.file) : 'document.tex'
+    const prefix = rawPrefix.slice(-INLINE_BEFORE)
+    const suffix = rawSuffix.slice(0, INLINE_AFTER)
     const configuredProvider = cfg['dsh.completion.ai.provider'] || ''
     const configuredModel = cfg['dsh.completion.ai.model'] || ''
     const modelKey = `${configuredProvider}::${configuredModel}`
@@ -1048,134 +1044,62 @@ async function handleHttp(
       }
     }
 
-    const system = [
-      'You are a fast, high-precision inline LaTeX paper autocomplete engine (like GitHub Copilot / Cursor Tab).',
-      'Predict the exact continuation to insert at <<<CURSOR>>> given the surrounding paper context.',
-      'Rules:',
-      '1. Output ONLY the exact text to insert at <<<CURSOR>>>. Never repeat any characters from the end of BEFORE_CURSOR or start of AFTER_CURSOR.',
-      '2. If the cursor is mid-word (e.g. "How"), seamlessly finish that word first (e.g. "ever, ...").',
-      '3. Keep output natural, scholarly, and concise (1-4 sentences or a complete LaTeX equation/block matching the paper tone and notation).',
-      '4. Never wrap output in markdown fences, quotes, XML tags, or commentary.',
-    ].join('\n')
-
-    const userText = [
-      `File: ${fileLabel}${body.line ? ` (line ${body.line})` : ''}`,
-      '<<<BEFORE_CURSOR>>>',
-      prefix,
-      '<<<CURSOR>>>',
-      suffix,
-      '<<<AFTER_CURSOR>>>',
-    ].join('\n')
-
+    const plan = inlinePrompt(prefix, suffix)
     const ac = new AbortController()
     const onClose = () => ac.abort()
-    req.on('close', onClose)
-    const timer = setTimeout(() => ac.abort(), 18000)
-
-    if (body.stream && typeof deps.dshLlm.streamPrompt === 'function') {
-      res.writeHead(200, {
-        'Content-Type': 'application/x-ndjson; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'X-Accel-Buffering': 'no',
-      })
-      let rawAcc = ''
-      let lastSent = ''
-      let usedProvider = configuredProvider
-      let usedModel = configuredModel
-      try {
-        for await (const chunk of deps.dshLlm.streamPrompt({
-          provider: configuredProvider || undefined,
-          model: configuredModel || undefined,
-          system,
-          userText,
-          maxTokens: 180,
-          signal: ac.signal,
-        })) {
-          if (ac.signal.aborted) break
-          rawAcc += chunk.delta
-          if (chunk.provider) usedProvider = chunk.provider
-          if (chunk.model) usedModel = chunk.model
-          const cleaned = sanitizeAiCompletion(rawAcc, prefix, suffix, true)
-          if (cleaned && cleaned !== lastSent) {
-            lastSent = cleaned
-            res.write(`${JSON.stringify({ completion: cleaned, provider: usedProvider, model: usedModel, done: false })}\n`)
-          }
-          // Stop early once we have a clean complete multi-line or paragraph block
-          if (rawAcc.length >= 460 || rawAcc.split('\n').length > 7) {
-            ac.abort()
-            break
-          }
-        }
-        const finalClean = sanitizeAiCompletion(rawAcc, prefix, suffix, false)
-        if (finalClean) {
-          storeHostInlineAiCache(aiCaches.inlineAi, {
-            modelKey,
-            prefix,
-            suffix,
-            completion: finalClean,
-            provider: usedProvider,
-            model: usedModel,
-          })
-        }
-        if (!res.writableEnded) {
-          res.write(`${JSON.stringify({ completion: finalClean, provider: usedProvider, model: usedModel, done: true })}\n`)
-          res.end()
-        }
-      } catch (err) {
-        if (!res.writableEnded) {
-          res.write(
-            `${JSON.stringify({
-              completion: lastSent,
-              done: true,
-              error: ac.signal.aborted ? undefined : (err instanceof Error ? err.message : String(err)),
-            })}\n`,
-          )
-          res.end()
-        }
-      } finally {
-        clearTimeout(timer)
-        req.off('close', onClose)
-      }
-      return
+    res.on('close', onClose)
+    const timer = setTimeout(onClose, 18000)
+    const options = {
+      provider: configuredProvider || undefined,
+      model: configuredModel || undefined,
+      system: plan.system,
+      userText: plan.userText,
+      maxTokens: 180,
+      signal: ac.signal,
     }
-
+    let provider = configuredProvider
+    let model = configuredModel
+    let raw = ''
+    const finish = (completion: string, error?: string) => {
+      if (res.destroyed || res.writableEnded) return
+      const result = { completion, provider, model, cached: false, error, aborted: ac.signal.aborted }
+      if (res.headersSent) res.end(`${JSON.stringify({ ...result, done: true })}\n`)
+      else sendJson(res, 200, result)
+    }
     try {
-      const resp = await deps.dshLlm.runPrompt({
-        provider: configuredProvider || undefined,
-        model: configuredModel || undefined,
-        system,
-        userText,
-        maxTokens: 180,
-        signal: ac.signal,
-      })
-      const completion = sanitizeAiCompletion(resp.text, prefix, suffix)
-      if (completion) {
-        storeHostInlineAiCache(aiCaches.inlineAi, {
-          modelKey,
-          prefix,
-          suffix,
-          completion,
-          provider: resp.provider,
-          model: resp.model,
+      if (deps.dshLlm.streamPrompt) {
+        if (body.stream) res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Accel-Buffering': 'no',
         })
+        let lastSent = ''
+        for await (const chunk of deps.dshLlm.streamPrompt(options)) {
+          if (ac.signal.aborted) break
+          raw += chunk.delta
+          provider = chunk.provider || provider
+          model = chunk.model || model
+          if (!body.stream) continue
+          const completion = sanitizeAiCompletion(raw, prefix, suffix, true, plan)
+          if (completion !== lastSent) {
+            lastSent = completion
+            res.write(`${JSON.stringify({ completion, provider, model, done: false })}\n`)
+          }
+        }
+      } else {
+        const result = await deps.dshLlm.runPrompt(options)
+        raw = result.text
+        provider = result.provider
+        model = result.model
       }
-      return sendJson(res, 200, {
-        completion,
-        provider: resp.provider,
-        model: resp.model,
-        cached: false,
-      })
+      const completion = ac.signal.aborted ? '' : sanitizeAiCompletion(raw, prefix, suffix, false, plan)
+      if (completion) storeHostInlineAiCache(aiCaches.inlineAi, { modelKey, prefix, suffix, completion, provider, model })
+      return finish(completion)
     } catch (err) {
-      if (ac.signal.aborted) {
-        return sendJson(res, 200, { completion: '', aborted: true })
-      }
-      return sendJson(res, 200, {
-        completion: '',
-        error: err instanceof Error ? err.message : String(err),
-      })
+      return finish('', ac.signal.aborted ? undefined : err instanceof Error ? err.message : String(err))
     } finally {
       clearTimeout(timer)
-      req.off('close', onClose)
+      res.off('close', onClose)
     }
   }
 
@@ -1547,78 +1471,6 @@ async function handleHttp(
   }
 
   sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` })
-}
-
-export function sanitizeAiCompletion(
-  raw: string,
-  prefix: string,
-  suffix: string,
-  isStreaming = false,
-): string {
-  if (!raw) return ''
-  let text = raw.replace(/\r\n/g, '\n')
-  // Strip accidental markdown code fences
-  const fenceMatch = text.match(/^\s*```(?:latex|tex)?\s*\n?([\s\S]*?)\n?\s*```\s*$/i)
-  if (fenceMatch) {
-    text = fenceMatch[1] ?? ''
-  }
-  // Strip echoed cursor markers if any
-  text = text.replace(/<<<(?:BEFORE_CURSOR|CURSOR|AFTER_CURSOR)>>>/g, '')
-  // Trim trailing whitespace-only lines
-  text = text.replace(/\n+$/, '')
-
-  // Guard mid-word streaming echo (e.g., prefix ends with "Howev", first chunk is "How"):
-  // wait for subsequent chunks instead of flickering "HowevHow".
-  const trailingWordMatch = /([A-Za-z]{2,32})$/.exec(prefix)
-  if (trailingWordMatch) {
-    const trailingWord = trailingWordMatch[1]!
-    const textLower = text.toLowerCase()
-    const wordLower = trailingWord.toLowerCase()
-    if (isStreaming && text.length < trailingWord.length && wordLower.startsWith(textLower)) {
-      return ''
-    }
-    if (textLower.startsWith(wordLower)) {
-      text = text.slice(trailingWord.length)
-    }
-  }
-
-  // Remove accidental overlap with end of prefix (up to 80 chars)
-  const prefixTail = prefix.slice(-80)
-  const maxPrefixOverlap = Math.min(prefixTail.length, text.length)
-  for (let len = maxPrefixOverlap; len >= 3; len--) {
-    if (prefixTail.endsWith(text.slice(0, len))) {
-      text = text.slice(len)
-      break
-    }
-  }
-
-  // Remove accidental overlap with start of suffix (up to 80 chars, plus single closing delimiter)
-  const suffixHead = suffix.slice(0, 80)
-  const maxSuffixOverlap = Math.min(suffixHead.length, text.length)
-  let trimmedSuffix = false
-  for (let len = maxSuffixOverlap; len >= 2; len--) {
-    if (suffixHead.startsWith(text.slice(-len))) {
-      text = text.slice(0, text.length - len)
-      trimmedSuffix = true
-      break
-    }
-  }
-  if (!trimmedSuffix && text.length > 0 && suffixHead.length > 0) {
-    const lastCh = text[text.length - 1]!
-    if (suffixHead[0] === lastCh && (lastCh === '}' || lastCh === ']' || lastCh === ')' || lastCh === '$')) {
-      text = text.slice(0, -1)
-    }
-  }
-
-  // Cap completion length to keep inline ghost text tidy
-  const lines = text.split('\n')
-  if (lines.length > 6) {
-    text = lines.slice(0, 6).join('\n')
-  }
-  if (text.length > 420) {
-    text = text.slice(0, 420)
-  }
-  return text.trim().length === 0 ? '' : text
 }
 
 async function readJsonBody<T>(req: IncomingMessage, maxBytes = 12 * 1024 * 1024): Promise<T> {

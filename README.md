@@ -12,6 +12,12 @@ LaTeX Workshop Plus plugin for DeepSeek Harness (DSH `0.2.0+`).
 - **Visual 7-Tab Settings Center**: One-click presets, live toolchain health check, visual Recipe builder, translation connection test, secure DSH Credentials storage, and VS Code `settings.json` one-click import/export.
 - **Native Agent Tools**: `latex_build`, `latex_diagnostics`, `latex_outline`, `latex_wordcount`, `latex_clean`, `latex_checkcites`.
 
+## Inline completion
+
+Tab suggestions use the configured DSH model. In English prose the model returns the full first word. The editor inserts only the missing letters and the rest of the sentence. A suffix-only reply must match a unique entry in the built-in academic word list. A same-line gap can end before existing text; TeX math and commands use a separate insertion prompt. Local delimiter checks are not a LaTeX parser.
+
+While the sparkle is pulsing, the gray text is a preview. The accept controls appear only after the request finishes and the insertion passes validation. Tab accepts the suggestion, Cmd/Ctrl+Right accepts one word, and Esc dismisses it. Failed or canceled streams do not populate the suggestion caches. Oversized suggestions are rejected rather than cut mid-word.
+
 ## Build & Test
 
 ```sh

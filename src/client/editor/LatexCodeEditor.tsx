@@ -76,6 +76,7 @@ import type {
   LatexDiagnostic,
   WordCompletionSource,
 } from '../../shared/types.js'
+import { INLINE_AFTER, INLINE_BEFORE, inlineCacheKey } from '../../shared/inline-context.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
 import { ContextMenu, type ContextMenuEntry } from '../workbench/ContextMenu.js'
@@ -144,10 +145,8 @@ const setAnnotationsEffect = StateEffect.define<Array<{
   author: 'ai' | 'user'
 }>>()
 
-const setGhostTextEffect = StateEffect.define<{
-  pos: number
-  text: string
-} | null>()
+type GhostText = { pos: number; text: string; pending?: boolean }
+const setGhostTextEffect = StateEffect.define<GhostText | null>()
 
 class GhostTextWidget extends WidgetType {
   constructor(private readonly text: string) {
@@ -187,7 +186,7 @@ class GhostTextBlockWidget extends WidgetType {
   }
 }
 
-const ghostTextField = StateField.define<{ pos: number; lineEnd: number; text: string } | null>({
+const ghostTextField = StateField.define<(GhostText & { lineEnd: number }) | null>({
   create: () => null,
   update(value, tr) {
     let explicit = false
@@ -200,6 +199,7 @@ const ghostTextField = StateField.define<{ pos: number; lineEnd: number; text: s
             pos: safePos,
             lineEnd: tr.state.doc.lineAt(safePos).to,
             text: eff.value.text,
+            pending: eff.value.pending,
           }
         } else {
           next = null
@@ -213,7 +213,7 @@ const ghostTextField = StateField.define<{ pos: number; lineEnd: number; text: s
     // advance pos & slice remaining ghost text at 0ms latency instead of clearing!
     if (next && tr.docChanged) {
       let changeCount = 0
-      let matchedNext: { pos: number; lineEnd: number; text: string } | null = null
+      let matchedNext: (GhostText & { lineEnd: number }) | null = null
       let matched = false
       tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
         changeCount++
@@ -223,7 +223,7 @@ const ghostTextField = StateField.define<{ pos: number; lineEnd: number; text: s
             const remaining = next!.text.slice(typed.length)
             const newPos = next!.pos + typed.length
             matchedNext = remaining.length > 0
-              ? { pos: newPos, lineEnd: tr.state.doc.lineAt(newPos).to, text: remaining }
+              ? { ...next!, pos: newPos, lineEnd: tr.state.doc.lineAt(newPos).to, text: remaining }
               : null
             matched = true
           }
@@ -895,10 +895,7 @@ export function lookupClientInlineAiCache(
   cache: Map<string, ClientInlineAiCacheEntry>,
   query: { modelKey: string; prefix: string; suffix: string },
 ): { kind: 'exact' | 'continuation' | 'exhausted'; completion: string } | null {
-  const prefixNorm = query.prefix.replace(/\r\n/g, '\n')
-  const suffixHead = query.suffix.replace(/\r\n/g, '\n').slice(0, 80)
-  const prefixTail = prefixNorm.slice(-200)
-  const exactKey = `${query.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  const { prefixTail: prefixNorm, suffixHead, key: exactKey } = inlineCacheKey(query)
   const exact = cache.get(exactKey)
   if (exact && exact.completion) {
     return { kind: 'exact', completion: exact.completion }
@@ -913,8 +910,7 @@ export function lookupClientInlineAiCache(
     for (let deltaLen = 1; deltaLen <= maxDelta; deltaLen++) {
       const delta = prefixNorm.slice(prefixNorm.length - deltaLen)
       if (!entry.completion.startsWith(delta)) continue
-      const basePrefix = prefixNorm.slice(0, prefixNorm.length - deltaLen)
-      if (basePrefix.slice(-200) === entry.prefixTail) {
+      if ((entry.prefixTail + delta).slice(-INLINE_BEFORE) === prefixNorm) {
         const remaining = entry.completion.slice(deltaLen)
         const kind = remaining.length > 0 ? 'continuation' : 'exhausted'
         if (!best || deltaLen > best.deltaLen) {
@@ -932,9 +928,7 @@ export function storeClientInlineAiCache(
   maxSize = 80,
 ): void {
   if (!entry.completion) return
-  const prefixTail = entry.prefix.replace(/\r\n/g, '\n').slice(-200)
-  const suffixHead = entry.suffix.replace(/\r\n/g, '\n').slice(0, 80)
-  const key = `${entry.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  const { prefixTail, suffixHead, key } = inlineCacheKey(entry)
   if (cache.has(key)) cache.delete(key)
   cache.set(key, {
     modelKey: entry.modelKey,
@@ -1559,6 +1553,13 @@ export function LatexCodeEditor({
         clearTimeout(aiTimerRef.current)
         aiTimerRef.current = null
       }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort()
+        aiAbortRef.current = null
+        aiFlightSeqRef.current++
+        setAiStatus('idle')
+        setAiAnchor(null)
+      }
       if (!aiEnabledRef.current || !workspaceRef.current) return
       const sel = view.state.selection.main
       if (!sel.empty) return
@@ -1570,8 +1571,8 @@ export function LatexCodeEditor({
       const line = view.state.doc.lineAt(snapPos)
       const beforeOnLine = line.text.slice(0, snapPos - line.from)
       const afterOnLine = line.text.slice(snapPos - line.from)
-      const prefix = view.state.sliceDoc(Math.max(0, snapPos - 3200), snapPos)
-      const suffix = view.state.sliceDoc(snapPos, Math.min(docLen, snapPos + 1000))
+      const prefix = view.state.sliceDoc(Math.max(0, snapPos - INLINE_BEFORE), snapPos)
+      const suffix = view.state.sliceDoc(snapPos, Math.min(docLen, snapPos + INLINE_AFTER))
 
       if (
         !shouldAutoTriggerAiCompletion({
@@ -1636,8 +1637,8 @@ export function LatexCodeEditor({
         const fireLine = activeView.state.doc.lineAt(firePos)
         const fireBefore = fireLine.text.slice(0, firePos - fireLine.from)
         const fireAfter = fireLine.text.slice(firePos - fireLine.from)
-        const firePrefix = activeView.state.sliceDoc(Math.max(0, firePos - 3200), firePos)
-        const fireSuffix = activeView.state.sliceDoc(firePos, Math.min(fireDocLen, firePos + 1000))
+        const firePrefix = activeView.state.sliceDoc(Math.max(0, firePos - INLINE_BEFORE), firePos)
+        const fireSuffix = activeView.state.sliceDoc(firePos, Math.min(fireDocLen, firePos + INLINE_AFTER))
         if (
           !immediate &&
           !shouldAutoTriggerAiCompletion({
@@ -1684,115 +1685,61 @@ export function LatexCodeEditor({
         setAiErrorMsg(null)
         updateAiAnchorFromView(activeView, firePos, true)
 
-        let latestCompletion = ''
-        void latexApi
-          .aiCompleteStream(
-            {
-              workspace: wsPath,
-              file: fPath,
-              prefix: firePrefix,
-              suffix: fireSuffix,
-              line: fireLine.number,
-              column: firePos - fireLine.from,
-              immediate,
-            },
-            frame => {
-              if (ac.signal.aborted || aiFlightSeqRef.current !== flightSeq) return
-              const curView = viewRef.current
-              if (!curView) return
-              if (frame.disabled) {
-                setAiStatus('idle')
-                setAiAnchor(null)
-                return
-              }
-              if (frame.error) {
-                setAiStatus('error')
-                setAiErrorMsg(frame.error)
-                updateAiAnchorFromView(curView, firePos, false)
-                if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
-                aiErrorTimerRef.current = setTimeout(() => {
-                  setAiStatus('idle')
-                  setAiErrorMsg(null)
-                  setAiAnchor(null)
-                }, 4000)
-                return
-              }
-              if (frame.matchedExact) {
-                setAiStatus('idle')
-                setAiAnchor(null)
-                return
-              }
-              if (!frame.completion) {
-                if (frame.done && !latestCompletion) {
-                  setAiStatus('idle')
-                  setAiAnchor(null)
-                }
-                return
-              }
-              latestCompletion = frame.completion
-
-              const curSel = curView.state.selection.main
-              if (!curSel.empty) return
-              let displayPos = firePos
-              let displayText = frame.completion
-              if (curSel.head > firePos) {
-                const typedSinceFire = curView.state.sliceDoc(firePos, curSel.head)
-                if (frame.completion.startsWith(typedSinceFire)) {
-                  displayPos = curSel.head
-                  displayText = frame.completion.slice(typedSinceFire.length)
-                  if (aiTimerRef.current) {
-                    clearTimeout(aiTimerRef.current)
-                    aiTimerRef.current = null
-                    aiTimerSeqRef.current++
-                  }
-                } else {
-                  return
-                }
-              } else if (curSel.head !== firePos) {
-                return
-              }
-
-              if (displayText) {
-                curView.dispatch({
-                  effects: setGhostTextEffect.of({ pos: displayPos, text: displayText }),
-                })
-                setAiStatus('active')
-                updateAiAnchorFromView(curView, displayPos, false)
-              } else if (frame.done) {
-                setAiStatus('idle')
-                setAiAnchor(null)
-              }
-
-              if (frame.done && latestCompletion) {
-                storeClientInlineAiCache(aiCacheRef.current, {
-                  modelKey: fireModelKey,
-                  prefix: firePrefix,
-                  suffix: fireSuffix,
-                  completion: latestCompletion,
-                })
-              }
-            },
-            ac.signal,
-          )
-          .then(() => {
-            if (!ac.signal.aborted && aiFlightSeqRef.current === flightSeq && !latestCompletion) {
-              setAiStatus('idle')
-              setAiAnchor(null)
+        let finished = false
+        const live = () => !ac.signal.aborted && aiFlightSeqRef.current === flightSeq && viewRef.current === activeView
+        const withdraw = () => {
+          if (activeView.state.field(ghostTextField, false)?.pending) {
+            activeView.dispatch({ effects: setGhostTextEffect.of(null) })
+          }
+          setAiStatus('idle')
+          setAiAnchor(null)
+        }
+        const reportError = (message: string) => {
+          withdraw()
+          setAiStatus('error')
+          setAiErrorMsg(message)
+          updateAiAnchorFromView(activeView, firePos, false)
+          if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
+          aiErrorTimerRef.current = setTimeout(() => {
+            if (live()) withdraw()
+          }, 4000)
+        }
+        void latexApi.aiCompleteStream(
+          {
+            workspace: wsPath, file: fPath, prefix: firePrefix, suffix: fireSuffix,
+            line: fireLine.number, column: firePos - fireLine.from, immediate,
+          },
+          frame => {
+            if (!live() || finished) return
+            finished = !!frame.done || !!frame.error || !!frame.disabled
+            if (frame.error) return reportError(frame.error)
+            const sel = activeView.state.selection.main
+            const inserted = activeView.state.sliceDoc(firePos, Math.max(sel.head, firePos))
+            if (!sel.empty || sel.head < firePos || !frame.completion || !frame.completion.startsWith(inserted) ||
+                activeView.state.sliceDoc(Math.max(0, firePos - INLINE_BEFORE), firePos) !== firePrefix ||
+                activeView.state.sliceDoc(sel.head, Math.min(activeView.state.doc.length, sel.head + INLINE_AFTER)) !== fireSuffix) {
+              withdraw()
+              return
             }
-          })
-          .catch(err => {
-            if (ac.signal.aborted || aiFlightSeqRef.current !== flightSeq) return
-            setAiStatus('error')
-            setAiErrorMsg(err instanceof Error ? err.message : String(err))
-            const curView = viewRef.current
-            if (curView) updateAiAnchorFromView(curView, firePos, false)
-            if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
-            aiErrorTimerRef.current = setTimeout(() => {
-              setAiStatus('idle')
-              setAiErrorMsg(null)
-              setAiAnchor(null)
-            }, 4000)
-          })
+            const text = frame.completion.slice(inserted.length)
+            if (!text) return withdraw()
+            activeView.dispatch({ effects: setGhostTextEffect.of({ pos: sel.head, text, pending: !finished }) })
+            setAiStatus(finished ? 'active' : 'loading')
+            updateAiAnchorFromView(activeView, sel.head, !finished)
+            if (frame.done) {
+              storeClientInlineAiCache(aiCacheRef.current, {
+                modelKey: fireModelKey, prefix: firePrefix, suffix: fireSuffix, completion: frame.completion,
+              })
+            }
+          },
+          ac.signal,
+        ).then(() => {
+          if (live() && !finished) withdraw()
+        }).catch(err => {
+          if (live()) reportError(err instanceof Error ? err.message : String(err))
+        }).finally(() => {
+          if (aiAbortRef.current === ac) aiAbortRef.current = null
+        })
       }, delay)
     }
 
@@ -1837,7 +1784,8 @@ export function LatexCodeEditor({
                   return acceptCompletion(view)
                 }
                 const ghost = view.state.field(ghostTextField, false)
-                if (ghost && ghost.text) {
+                if (ghost?.pending && !compOpen) return true
+                if (ghost && ghost.text && !ghost.pending) {
                   if (compOpen) closeCompletion(view)
                   view.dispatch({
                     changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
@@ -1859,7 +1807,7 @@ export function LatexCodeEditor({
               run: view => {
                 if (completionStatus(view.state) !== null && activeCompletionKindRef.current === 'latex') return false
                 const ghost = view.state.field(ghostTextField, false)
-                if (!ghost || !ghost.text) return false
+                if (!ghost || !ghost.text || ghost.pending) return false
                 const word = nextWordChunk(ghost.text)
                 const rest = ghost.text.slice(word.length)
                 view.dispatch({
@@ -2174,8 +2122,8 @@ export function LatexCodeEditor({
                 aiTimerRef.current = null
                 aiTimerSeqRef.current++
               }
-              setAiStatus('active')
-              updateAiAnchorFromView(update.view, currentGhost.pos)
+              setAiStatus(currentGhost.pending ? 'loading' : 'active')
+              updateAiAnchorFromView(update.view, currentGhost.pos, !!currentGhost.pending)
             } else if (matchedPrevGhost) {
               // User just finished typing the exact end of the AI prediction — wait for new input!
               cancelPendingAiCompletion(false)
@@ -2194,7 +2142,7 @@ export function LatexCodeEditor({
           } else if (update.selectionSet) {
             const currentGhost = update.state.field(ghostTextField, false)
             if (!currentGhost) {
-              if (aiStatusRef.current === 'loading') {
+              if (aiAbortRef.current || aiTimerRef.current || aiStatusRef.current === 'loading') {
                 cancelPendingAiCompletion(false)
               } else if (aiStatusRef.current === 'active') {
                 setAiStatus('idle')
@@ -2338,21 +2286,16 @@ export function LatexCodeEditor({
   }, [filePath])
 
   useEffect(() => {
-    if (!aiCompletionEnabled) {
-      if (aiTimerRef.current) {
-        clearTimeout(aiTimerRef.current)
-        aiTimerRef.current = null
-      }
-      if (aiAbortRef.current) {
-        aiAbortRef.current.abort()
-        aiAbortRef.current = null
-      }
-      const view = viewRef.current
-      if (view && view.state.field(ghostTextField, false)) {
-        view.dispatch({ effects: setGhostTextEffect.of(null) })
-      }
-    }
-  }, [aiCompletionEnabled])
+    if (aiTimerRef.current) clearTimeout(aiTimerRef.current)
+    aiTimerRef.current = null
+    aiAbortRef.current?.abort()
+    aiAbortRef.current = null
+    aiFlightSeqRef.current++
+    const view = viewRef.current
+    if (view?.state.field(ghostTextField, false)) view.dispatch({ effects: setGhostTextEffect.of(null) })
+    setAiStatus('idle')
+    setAiAnchor(null)
+  }, [aiCompletionEnabled, aiCompletionModelKey])
 
   useEffect(() => {
     const view = viewRef.current
@@ -2888,7 +2831,7 @@ export function LatexCodeEditor({
                     const v = viewRef.current
                     if (!v) return
                     const ghost = v.state.field(ghostTextField, false)
-                    if (!ghost || !ghost.text) return
+                    if (!ghost || !ghost.text || ghost.pending) return
                     if (completionStatus(v.state) !== null) closeCompletion(v)
                     v.dispatch({
                       changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },

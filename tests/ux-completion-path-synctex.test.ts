@@ -289,7 +289,16 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
       },
       streamPrompt: async function* (opts) {
         llmCalls.push({ provider: opts.provider, model: opts.model, userText: opts.userText })
-        yield { delta: 'ever, the predictive ', provider: opts.provider || 'deepseek', model: opts.model || 'deepseek-chat' }
+        if (opts.userText.includes('E = mc^2')) {
+          yield { delta: '\\label{eq:energy}\n\\end{equation}', provider: 'deepseek', model: 'deepseek-chat' }
+          return
+        }
+        if (opts.userText.includes('Word fragment: Theref')) {
+          yield { delta: 'Therefore, this is', provider: 'deepseek', model: 'deepseek-chat' }
+          throw new Error('interrupted')
+        }
+        yield { delta: 'Ho', provider: 'deepseek', model: 'deepseek-chat' }
+        yield { delta: 'wever, the predictive ', provider: opts.provider || 'deepseek', model: opts.model || 'deepseek-chat' }
         yield { delta: 'value of a modality.', provider: opts.provider || 'deepseek', model: opts.model || 'deepseek-chat' }
       },
     }
@@ -417,6 +426,23 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
     expect(ndjsonLines[0]!.completion).toContain('ever,')
     expect(ndjsonLines[ndjsonLines.length - 1]!.done).toBe(true)
     expect(ndjsonLines[ndjsonLines.length - 1]!.completion).toBe('ever, the predictive value of a modality.')
+    expect(llmCalls.at(-1)?.userText).toContain('Word fragment: How')
+    const request = async (prefix: string) => {
+      const res = await fetch(`${baseUrl}${API_ROUTES.aiComplete}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: tmpWs, prefix, stream: true }),
+      })
+      return (await res.text()).trim().split('\n').map(line => JSON.parse(line))
+    }
+    expect(await request('Howe')).toMatchObject([{ completion: 'ver, the predictive value of a modality.', cached: true, done: true }])
+    const count = llmCalls.length
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await request('Theref')).toMatchObject([
+        { completion: 'ore, this is', done: false },
+        { completion: '', done: true, error: 'interrupted' },
+      ])
+    }
+    expect(llmCalls).toHaveLength(count + 2)
   })
 
   it('clears stale LaTeX build diagnostics immediately when a file is edited', async () => {

@@ -28,7 +28,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..')
 interface DshHostLlmServiceLike {
   listProviders?: () => Array<{ id: string; name: string }>
   listModels?: (providerId: string) => Promise<Array<{ id: string; name: string }>>
-  stream?: (options: Record<string, unknown>) => AsyncIterable<{ type?: string; text?: string; delta?: string }>
+  stream?: (options: Record<string, unknown>) => AsyncIterable<{ type?: string; text?: string; delta?: string; reason?: { kind?: string } }>
   complete?: (req: unknown) => Promise<{ text?: string; content?: string }>
   chat?: (req: unknown) => Promise<{ text?: string; content?: string }>
 }
@@ -174,18 +174,19 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
         purpose: 'session-title',
         signal: opts.signal,
       })
+      let stopped = false
       for await (const chunk of stream) {
-        if (opts.signal?.aborted) break
-        const delta =
-          chunk && (chunk.type === 'text-delta' || chunk.type === 'text') && typeof chunk.text === 'string'
-            ? chunk.text
-            : chunk && typeof chunk.delta === 'string'
-              ? chunk.delta
-              : ''
-        if (delta) {
-          yield { delta, provider, model }
+        if (opts.signal?.aborted) return
+        if (chunk.type === 'finish') {
+          if (chunk.reason?.kind !== 'stop') throw new Error(`DSH LLM: ${chunk.reason?.kind ?? 'missing finish reason'}`)
+          stopped = true
+          continue
         }
+        if (chunk.type && chunk.type !== 'text-delta' && chunk.type !== 'text') continue
+        const delta = chunk.text ?? chunk.delta
+        if (delta) yield { delta, provider, model }
       }
+      if (!stopped && !opts.signal?.aborted) throw new Error('DSH LLM: stream ended without a finish event')
       return
     }
     const res = await runPrompt(opts)

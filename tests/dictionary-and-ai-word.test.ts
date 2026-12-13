@@ -253,6 +253,21 @@ describe('English word completion (Dictionary + AI), ECDICT parser & mid-word AI
     expect(hostHit?.items.map(i => i.word)).toEqual(['however'])
   })
 
+  it('uses all the text sent to the model and accounts for the sliding prefix window', () => {
+    const client = new Map<string, ClientInlineAiCacheEntry>()
+    const host = new Map<string, HostInlineAiCacheEntry>()
+    const entry = { modelKey: 'test', prefix: 'A'.repeat(3196) + 'Howe', suffix: '\n'.repeat(90) + 'Next.', completion: 'ver, we agree.' }
+    storeClientInlineAiCache(client, entry)
+    storeHostInlineAiCache(host, entry)
+    for (const query of [{ ...entry, prefix: 'B' + entry.prefix.slice(1) }, { ...entry, suffix: entry.suffix + ' More.' }]) {
+      expect(lookupClientInlineAiCache(client, query)).toBeNull()
+      expect(lookupHostInlineAiCache(host, query)).toBeNull()
+    }
+    const typed = { ...entry, prefix: entry.prefix.slice(1) + 'v' }
+    expect(lookupClientInlineAiCache(client, typed)?.completion).toBe('er, we agree.')
+    expect(lookupHostInlineAiCache(host, typed)?.completion).toBe('er, we agree.')
+  })
+
   it('hits Tab AI context cache on exact match, prefix continuation, and suppresses re-prediction on exact exhaustion', () => {
     const clientCache = new Map<string, ClientInlineAiCacheEntry>()
     const hostCache = new Map<string, HostInlineAiCacheEntry>()
