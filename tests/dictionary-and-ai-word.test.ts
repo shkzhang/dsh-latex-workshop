@@ -326,6 +326,15 @@ describe('English word completion (Dictionary + AI), ECDICT parser & mid-word AI
     expect(editorSrc).toContain("maxWidth: '12px'")
     expect(editorSrc).toContain('onDocChange: true')
     expect(editorSrc).toContain('matchedPrevGhost')
+
+    // Ensure Settings config saves immediately sync all open/idle WorkspaceClientStore instances and refresh on return
+    const apiSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'client', 'api.ts'),
+      'utf-8',
+    )
+    expect(apiSrc).toContain('syncStoresAfterConfigSave')
+    expect(apiSrc).toContain('if (wasIdle)')
+    expect(apiSrc).toContain('void this.refreshConfig()')
   })
 
   it('supports full extended edition rare/specialized words and ranks strictly by corpus frequency + user recent high-frequency usage', () => {

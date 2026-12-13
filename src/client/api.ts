@@ -386,18 +386,24 @@ export const latexApi = {
     if (workspace) qs.set('workspace', workspace)
     return fetchJson<Record<string, unknown>>(`${API_ROUTES.config}?${qs.toString()}`)
   },
-  saveConfig: (patch: Partial<LatexWorkshopConfig>, scope: 'global' | 'workspace' = 'global', workspace?: string) =>
-    fetchJson<{ config: LatexWorkshopConfig }>(API_ROUTES.config, {
+  saveConfig: async (patch: Partial<LatexWorkshopConfig>, scope: 'global' | 'workspace' = 'global', workspace?: string) => {
+    const res = await fetchJson<{ config: LatexWorkshopConfig }>(API_ROUTES.config, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scope, workspace, patch }),
-    }),
-  importVsCodeConfig: (settings: Record<string, unknown>, workspace?: string) =>
-    fetchJson<{ config: LatexWorkshopConfig; importedKeys: string[] }>(API_ROUTES.configImport, {
+    })
+    syncStoresAfterConfigSave(res.config, scope, workspace)
+    return res
+  },
+  importVsCodeConfig: async (settings: Record<string, unknown>, workspace?: string) => {
+    const res = await fetchJson<{ config: LatexWorkshopConfig; importedKeys: string[] }>(API_ROUTES.configImport, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ settings, workspace }),
-    }),
+    })
+    syncStoresAfterConfigSave(res.config, workspace ? 'workspace' : 'global', workspace)
+    return res
+  },
   testTranslation: (engine: TranslationEngineName, isFallback = false, configOverride?: Partial<LatexWorkshopConfig>, workspace?: string) =>
     fetchJson<{ ok: boolean; sample?: string; latencyMs: number; error?: string }>(API_ROUTES.translateTest, {
       method: 'POST',
@@ -795,18 +801,48 @@ class WorkspaceClientStore {
   getSnapshot = (): WorkspaceUiState => this.state
 
   subscribe = (listener: Listener): (() => void) => {
+    const wasIdle = this.listeners.size === 0
     this.cancelIdleDisconnect()
     this.listeners.add(listener)
     this.attachWindowLifecycleListeners()
     if (!this.initialized) {
       this.initialized = true
       void this.bootstrap()
-    } else if (!this.ws) {
-      this.connectWs()
+    } else {
+      if (!this.ws) {
+        this.connectWs()
+      }
+      // Refresh latest global/workspace config whenever returning to the workbench (e.g. from Settings page)
+      if (wasIdle) {
+        void this.refreshConfig()
+      }
     }
     return () => {
       this.listeners.delete(listener)
       this.scheduleIdleDisconnectIfUnused()
+    }
+  }
+
+  async refreshConfig(): Promise<void> {
+    try {
+      const cfgRes = await latexApi.getConfig(this.state.workspace)
+      this.applyConfigSnapshot(cfgRes.config)
+    } catch {
+      // Ignore transient refresh failures.
+    }
+  }
+
+  applyConfigSnapshot(nextConfig: LatexWorkshopConfig): void {
+    this.setState(s => ({ ...s, config: nextConfig }))
+    const mode = nextConfig['dsh.editor.autoSave'] ?? 'afterDelay'
+    if (mode !== 'afterDelay') {
+      this.clearAllAutoSaveTimers()
+    } else {
+      for (const [filePath, buf] of Object.entries(this.state.buffers)) {
+        if (buf.dirty && !buf.externalChanged && !buf.loading) {
+          this.scheduleAutoSave(filePath)
+        }
+      }
     }
   }
 
@@ -1790,6 +1826,7 @@ class WorkspaceClientStore {
       ws.onopen = () => {
         if (this.wsConnectedOnce) {
           void this.syncOpenBuffersFromDisk()
+          void this.refreshConfig()
         }
         this.wsConnectedOnce = true
       }
@@ -1853,16 +1890,10 @@ class WorkspaceClientStore {
       return
     }
     if (msg.type === 'config-updated') {
-      this.setState(s => ({ ...s, config: msg.config }))
-      const mode = msg.config['dsh.editor.autoSave'] ?? 'afterDelay'
-      if (mode !== 'afterDelay') {
-        this.clearAllAutoSaveTimers()
-      } else {
-        for (const [filePath, buf] of Object.entries(this.state.buffers)) {
-          if (buf.dirty && !buf.externalChanged && !buf.loading) {
-            this.scheduleAutoSave(filePath)
-          }
-        }
+      this.applyConfigSnapshot(msg.config)
+      if (!msg.workspace) {
+        // Re-fetch merged workspace config in case `.dsh-latex.json` has workspace-specific overrides (e.g. paperDir)
+        void this.refreshConfig()
       }
       return
     }
@@ -1891,6 +1922,21 @@ class WorkspaceClientStore {
 }
 
 const stores = new Map<string, WorkspaceClientStore>()
+
+function syncStoresAfterConfigSave(
+  savedConfig: LatexWorkshopConfig,
+  scope: 'global' | 'workspace',
+  workspace?: string,
+): void {
+  const targetKey = workspace ? workspace.replace(/\/+$/, '') : null
+  for (const [key, store] of stores) {
+    if (scope === 'workspace' && targetKey && key !== targetKey) continue
+    store.applyConfigSnapshot(savedConfig)
+    if (scope === 'global') {
+      void store.refreshConfig()
+    }
+  }
+}
 
 export function getWorkspaceStore(workspace: string): WorkspaceClientStore {
   const key = workspace.replace(/\/+$/, '')
