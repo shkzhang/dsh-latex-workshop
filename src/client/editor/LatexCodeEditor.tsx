@@ -78,6 +78,7 @@ import type {
 } from '../../shared/types.js'
 import { INLINE_AFTER, INLINE_BEFORE, inlineCacheKey } from '../../shared/inline-context.js'
 import { latexApi } from '../api.js'
+import { applyCommandSnippet, commandFields, dismissArguments, moveArgument, optionalArguments } from './command-snippet.js'
 import type { PluginLang } from '../i18n.js'
 import { ContextMenu, type ContextMenuEntry } from '../workbench/ContextMenu.js'
 
@@ -517,39 +518,6 @@ function hasMatchingEndEnvAhead(docText: string, fromPos: number, envName: strin
   if (!firstEnd) return false
   const firstBegin = beginRe.exec(tail)
   return !firstBegin || firstEnd.index < firstBegin.index
-}
-
-function applyCommandSnippet(
-  view: EditorView,
-  snippet: string,
-  from: number,
-  to: number,
-  triggerSuggestAfter = false,
-): void {
-  let cursorOffset: number | null = null
-  const rendered = snippet
-    .replace(/\$\{\d+:\$\{TM_SELECTED_TEXT\}\}/g, '')
-    .replace(/\$\{(\d+)(?::([^}]*))?\}|\$(\d+)/g, (_m, g1, defVal, g3) => {
-      const idx = g1 || g3
-      const replacement = typeof defVal === 'string' ? defVal : ''
-      if ((idx === '1' || idx === '0') && cursorOffset === null) {
-        cursorOffset = 0
-        return `\u0000${replacement}`
-      }
-      return replacement
-    })
-  const sentinelIdx = rendered.indexOf('\u0000')
-  const cleanText = sentinelIdx >= 0 ? rendered.replace('\u0000', '') : rendered
-  const anchor = sentinelIdx >= 0 ? from + sentinelIdx : from + cleanText.length
-  view.dispatch({
-    changes: { from, to, insert: cleanText },
-    selection: { anchor },
-  })
-  if (triggerSuggestAfter) {
-    queueMicrotask(() => {
-      startCompletion(view)
-    })
-  }
 }
 
 const attentionField = StateField.define<DecorationSet>({
@@ -1287,7 +1255,7 @@ export function LatexCodeEditor({
         }
       }
 
-      const fileMatch = /\\(input|include|subfile|includegraphics|bibliography|addbibresource)(?:\[[^\]]*\])?\{([^}]*)$/.exec(before)
+      const fileMatch = /\\(input|include|subfile|includegraphics|bibliography|addbibresource)\*?(?:\[[^\]]*\])?\{([^}]*)$/.exec(before)
       if (fileMatch) {
         activeCompletionKindRef.current = 'latex'
         const cmd = fileMatch[1]
@@ -1333,7 +1301,7 @@ export function LatexCodeEditor({
             boost: c.boost ?? 0,
             type: 'function',
             apply: (view, _completion, from, to) => {
-              applyCommandSnippet(view, c.insertText || c.label, from, to, Boolean(c.triggerSuggest))
+              applyCommandSnippet(view, c.insertText || c.label, from, to, Boolean(c.triggerSuggest) || /^\\includegraphics\*/.test(c.label))
             },
           })),
         }
@@ -1780,18 +1748,13 @@ export function LatexCodeEditor({
         highlightSelectionMatches(),
         latexStreamLanguage,
         syntaxHighlighting(adaptiveLatexHighlight),
-        autocompletion({
-          override: [completionSource],
-          activateOnTyping: true,
-          maxRenderedOptions: 60,
-          icons: true,
-          defaultKeymap: true,
-        }),
         lintGutter(),
         todoHighlightPlugin,
         attentionField,
         annotationsField,
         ghostTextField,
+        commandFields,
+        optionalArguments,
         wrapCompartment.current.of(wordWrap ? EditorView.lineWrapping : []),
         themeCompartment.current.of(buildEditorTheme(fontSize, fontFamily)),
         phrasesCompartment.current.of(buildSearchPhrases(lang)),
@@ -1802,7 +1765,9 @@ export function LatexCodeEditor({
               run: view => {
                 const compOpen = completionStatus(view.state) !== null
                 if (compOpen && activeCompletionKindRef.current === 'latex') {
-                  return acceptCompletion(view)
+                  // A newly opened picker can decline Tab during its interaction delay. Never indent instead.
+                  acceptCompletion(view)
+                  return true
                 }
                 const ghost = view.state.field(ghostTextField, false)
                 if (ghost?.pending && !compOpen) return true
@@ -1817,11 +1782,16 @@ export function LatexCodeEditor({
                   setAiAnchor(null)
                   return true
                 }
+                if (moveArgument(view, 1)) return true
                 if (compOpen) {
                   return acceptCompletion(view)
                 }
                 return false
               },
+            },
+            {
+              key: 'Shift-Tab',
+              run: view => moveArgument(view, -1),
             },
             {
               key: 'Mod-ArrowRight',
@@ -1849,7 +1819,8 @@ export function LatexCodeEditor({
               key: 'Escape',
               run: view => {
                 const ghost = view.state.field(ghostTextField, false)
-                if (!ghost && aiStatusRef.current !== 'loading') return false
+                const dismissed = dismissArguments(view)
+                if (!ghost && aiStatusRef.current !== 'loading') return dismissed
                 cancelPendingAiCompletion(true, view)
                 return true
               },
@@ -1888,6 +1859,13 @@ export function LatexCodeEditor({
             },
           ]),
         ),
+        autocompletion({
+          override: [completionSource],
+          activateOnTyping: true,
+          maxRenderedOptions: 60,
+          icons: true,
+          defaultKeymap: true,
+        }),
         keymap.of([
           {
             key: 'Mod-s',
@@ -2150,7 +2128,7 @@ export function LatexCodeEditor({
               cancelPendingAiCompletion(false)
               setAiStatus('idle')
               setAiAnchor(null)
-            } else if (isDeleteOrUndo || (insertedLength === 0 && deletedLength > 0)) {
+            } else if (update.state.field(commandFields) || isDeleteOrUndo || (insertedLength === 0 && deletedLength > 0)) {
               cancelPendingAiCompletion(false)
             } else {
               scheduleAiCompletion(update.view, false, {

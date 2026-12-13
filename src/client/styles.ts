@@ -2758,6 +2758,17 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   word-break: break-word;
 }
 
+.cm-lw-argument-hint {
+  color: var(--lw-fg-tertiary, #71717a);
+  font-style: italic;
+  user-select: none;
+  cursor: text;
+}
+.cm-lw-argument-active {
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+}
+
 /* CodeMirror AI Inline Ghost Text (Cursor/VS Code Tab style, multi-line aware) */
 .cm-dsh-ghost-text {
   color: var(--lw-fg-tertiary, #71717a);
