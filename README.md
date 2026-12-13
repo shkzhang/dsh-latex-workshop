@@ -16,6 +16,8 @@ LaTeX Workshop Plus plugin for DeepSeek Harness (DSH `0.2.0+`).
 
 Tab suggestions use the configured DSH model. In English prose the model returns the full first word. The editor inserts only the missing letters and the rest of the sentence. A suffix-only reply must match a unique entry in the built-in academic word list. A same-line gap can end before existing text; TeX math and commands use a separate insertion prompt. Local delimiter checks are not a LaTeX parser.
 
+On a blank line after the last `\includegraphics` in a `figure`, `figure*` or `subfigure`, the editor suggests a missing `\caption{...}` and derives a `\label{fig:...}` from the filename. It checks both sides of the caret within the context window and avoids keys in the project index or current file. The model supplies only the caption text. If the reply is incomplete or unusable, Tab inserts the template with the caret inside `\caption{}`. A missing label alone needs no model call.
+
 While the sparkle is pulsing, the gray text is a preview. The accept controls appear only after the request finishes and the insertion passes validation. Tab accepts the suggestion, Cmd/Ctrl+Right accepts one word, and Esc dismisses it. Failed or canceled streams do not populate the suggestion caches. Oversized suggestions are rejected rather than cut mid-word.
 
 ## Build & Test

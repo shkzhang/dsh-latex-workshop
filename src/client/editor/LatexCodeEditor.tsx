@@ -146,6 +146,10 @@ const setAnnotationsEffect = StateEffect.define<Array<{
 }>>()
 
 type GhostText = { pos: number; text: string; pending?: boolean }
+function acceptedCaret(ghost: GhostText): number {
+  return ghost.pos + (ghost.text.startsWith('\\caption{}') ? '\\caption{'.length : ghost.text.length)
+}
+
 const setGhostTextEffect = StateEffect.define<GhostText | null>()
 
 class GhostTextWidget extends WidgetType {
@@ -1544,6 +1548,17 @@ export function LatexCodeEditor({
       }
     }
 
+    // Resolve generated keys against both the project index and unsaved edits before previewing them.
+    const previewText = (view: EditorView, text: string) => text.replace(/(^|\n[ \t]*)\\label\{(fig:[a-zA-Z0-9_-]+)\}$/, (_match, indent: string, base: string) => {
+      const used = new Set(completionsRef.current.references.map(r => r.label))
+      for (const [, key] of view.state.doc.toString().matchAll(/%[^\n]*|\\label\s*\{([^{}]+)\}|\\./g)) {
+        if (key) used.add(key)
+      }
+      let key = base
+      for (let n = 2; used.has(key); n++) key = `${base}-${n}`
+      return `${indent}\\label{${key}}`
+    })
+
     const scheduleAiCompletion = (
       view: EditorView,
       immediate = false,
@@ -1607,10 +1622,16 @@ export function LatexCodeEditor({
           return
         }
         if (cached.completion) {
-          view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: cached.completion }) })
-          setAiStatus('active')
-          setAiErrorMsg(null)
-          updateAiAnchorFromView(view, snapPos, false)
+          // A cache hit can occur inside CodeMirror's update listener, which cannot dispatch recursively.
+          const seq = ++aiTimerSeqRef.current
+          const doc = view.state.doc
+          queueMicrotask(() => {
+            if (viewRef.current !== view || seq !== aiTimerSeqRef.current || view.state.doc !== doc || !view.state.selection.main.eq(sel)) return
+            view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: previewText(view, cached.completion) }) })
+            setAiStatus('active')
+            setAiErrorMsg(null)
+            updateAiAnchorFromView(view, snapPos, false)
+          })
           return
         }
       }
@@ -1667,7 +1688,7 @@ export function LatexCodeEditor({
             return
           }
           if (fireCached.completion) {
-            activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: fireCached.completion }) })
+            activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: previewText(activeView, fireCached.completion) }) })
             setAiStatus('active')
             setAiErrorMsg(null)
             updateAiAnchorFromView(activeView, firePos, false)
@@ -1721,12 +1742,12 @@ export function LatexCodeEditor({
               withdraw()
               return
             }
-            const text = frame.completion.slice(inserted.length)
+            const text = previewText(activeView, frame.completion.slice(inserted.length))
             if (!text) return withdraw()
             activeView.dispatch({ effects: setGhostTextEffect.of({ pos: sel.head, text, pending: !finished }) })
             setAiStatus(finished ? 'active' : 'loading')
             updateAiAnchorFromView(activeView, sel.head, !finished)
-            if (frame.done) {
+            if (frame.done && !frame.completion.startsWith('\\caption{}')) {
               storeClientInlineAiCache(aiCacheRef.current, {
                 modelKey: fireModelKey, prefix: firePrefix, suffix: fireSuffix, completion: frame.completion,
               })
@@ -1789,7 +1810,7 @@ export function LatexCodeEditor({
                   if (compOpen) closeCompletion(view)
                   view.dispatch({
                     changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
-                    selection: { anchor: ghost.pos + ghost.text.length },
+                    selection: { anchor: acceptedCaret(ghost) },
                     effects: setGhostTextEffect.of(null),
                   })
                   setAiStatus('idle')
@@ -2835,7 +2856,7 @@ export function LatexCodeEditor({
                     if (completionStatus(v.state) !== null) closeCompletion(v)
                     v.dispatch({
                       changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
-                      selection: { anchor: ghost.pos + ghost.text.length },
+                      selection: { anchor: acceptedCaret(ghost) },
                       effects: setGhostTextEffect.of(null),
                     })
                     setAiStatus('idle')

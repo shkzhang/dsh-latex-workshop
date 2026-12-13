@@ -998,9 +998,6 @@ async function handleHttp(
     if (!cfg['dsh.completion.ai.enabled']) {
       return sendJson(res, 200, { completion: '', disabled: true })
     }
-    if (!deps.dshLlm) {
-      return sendJson(res, 200, { completion: '', unavailable: true })
-    }
     const rawPrefix = typeof body.prefix === 'string' ? body.prefix : ''
     const rawSuffix = typeof body.suffix === 'string' ? body.suffix : ''
     if (!rawPrefix.trim()) {
@@ -1011,6 +1008,12 @@ async function handleHttp(
     const configuredProvider = cfg['dsh.completion.ai.provider'] || ''
     const configuredModel = cfg['dsh.completion.ai.model'] || ''
     const modelKey = `${configuredProvider}::${configuredModel}`
+
+    const plan = inlinePrompt(prefix, suffix)
+    if (!deps.dshLlm || (plan.figure && !plan.figure.generateCaption)) {
+      const completion = plan.figure ? sanitizeAiCompletion('', prefix, suffix, false, plan) : ''
+      return sendJson(res, 200, { completion, done: true, unavailable: !deps.dshLlm && !completion })
+    }
 
     // Host-side context cache lookup (exact hit, prefix-continuation slice, or exact-match suppression)
     const cachedInline = lookupHostInlineAiCache(aiCaches.inlineAi, { modelKey, prefix, suffix })
@@ -1044,7 +1047,6 @@ async function handleHttp(
       }
     }
 
-    const plan = inlinePrompt(prefix, suffix)
     const ac = new AbortController()
     const onClose = () => ac.abort()
     res.on('close', onClose)
@@ -1092,10 +1094,12 @@ async function handleHttp(
         provider = result.provider
         model = result.model
       }
-      const completion = ac.signal.aborted ? '' : sanitizeAiCompletion(raw, prefix, suffix, false, plan)
-      if (completion) storeHostInlineAiCache(aiCaches.inlineAi, { modelKey, prefix, suffix, completion, provider, model })
+      if (ac.signal.aborted) return finish(sanitizeAiCompletion('', prefix, suffix, false, plan))
+      const completion = sanitizeAiCompletion(raw, prefix, suffix, false, plan)
+      if (completion && completion !== plan.figure?.template) storeHostInlineAiCache(aiCaches.inlineAi, { modelKey, prefix, suffix, completion, provider, model })
       return finish(completion)
     } catch (err) {
+      if (plan.figure && !res.destroyed) return finish(sanitizeAiCompletion('', prefix, suffix, false, plan))
       return finish('', ac.signal.aborted ? undefined : err instanceof Error ? err.message : String(err))
     } finally {
       clearTimeout(timer)

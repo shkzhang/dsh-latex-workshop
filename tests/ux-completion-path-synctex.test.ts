@@ -289,6 +289,12 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
       },
       streamPrompt: async function* (opts) {
         llmCalls.push({ provider: opts.provider, model: opts.model, userText: opts.userText })
+        if (opts.userText.includes('Image filename:')) {
+          yield { delta: '\\caption{A', provider: 'deepseek', model: 'deepseek-chat' }
+          if (opts.userText.includes('broken.pdf')) throw new Error('interrupted')
+          yield { delta: ' pipeline}', provider: 'deepseek', model: 'deepseek-chat' }
+          return
+        }
         if (opts.userText.includes('E = mc^2')) {
           yield { delta: '\\label{eq:energy}\n\\end{equation}', provider: 'deepseek', model: 'deepseek-chat' }
           return
@@ -427,10 +433,10 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
     expect(ndjsonLines[ndjsonLines.length - 1]!.done).toBe(true)
     expect(ndjsonLines[ndjsonLines.length - 1]!.completion).toBe('ever, the predictive value of a modality.')
     expect(llmCalls.at(-1)?.userText).toContain('Word fragment: How')
-    const request = async (prefix: string) => {
+    const request = async (prefix: string, suffix = '') => {
       const res = await fetch(`${baseUrl}${API_ROUTES.aiComplete}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workspace: tmpWs, prefix, stream: true }),
+        body: JSON.stringify({ workspace: tmpWs, prefix, suffix, stream: true }),
       })
       return (await res.text()).trim().split('\n').map(line => JSON.parse(line))
     }
@@ -443,6 +449,21 @@ describe('Host AI completion, DSH models catalog, and stale diagnostics clearing
       ])
     }
     expect(llmCalls).toHaveLength(count + 2)
+
+    const figure = '\\begin{figure}\n  \\includegraphics{pipeline.pdf}\n  '
+    const end = '\n\\end{figure}'
+    const labelled = '\\caption{A pipeline}\n  \\label{fig:pipeline}'
+    expect(await request(figure + '\\caption{Existing}\n  ', end)).toMatchObject([{ completion: '\\label{fig:pipeline}', done: true }])
+    expect(await request(figure + labelled + '\n  ', end)).toMatchObject([{ completion: '', done: true }])
+    expect(llmCalls).toHaveLength(count + 2)
+    expect(await request(figure, end)).toMatchObject([{ completion: labelled, done: true }])
+    expect(await request(figure, end)).toMatchObject([{ completion: labelled, cached: true, done: true }])
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await request(figure.replace('pipeline', 'broken'), end)).toMatchObject([
+        { completion: '\\caption{}\n  \\label{fig:broken}', done: true },
+      ])
+    }
+    expect(llmCalls).toHaveLength(count + 5)
   })
 
   it('clears stale LaTeX build diagnostics immediately when a file is edited', async () => {
