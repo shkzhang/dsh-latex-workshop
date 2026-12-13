@@ -17,8 +17,27 @@ export const ECDICT_SOURCE_NAME = 'ECDICT (skywind3000/ECDICT)'
 export const ECDICT_LICENSE = 'MIT'
 export const ECDICT_RAW_URL = 'https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv'
 
-const MAX_INDEXED_WORDS = 80_000
+const MAX_CORE_INDEXED_WORDS = 80_000
+const MAX_FULL_INDEXED_WORDS = 450_000
 const CLEAN_WORD_RE = /^[a-zA-Z][a-zA-Z'-]{1,28}$/
+const USER_FREQ_HALF_LIFE_DAYS = 7
+const USER_FREQ_MAX_ENTRIES = 800
+const USER_FREQ_ACTIVE_THRESHOLD = 0.4
+
+interface UserWordFreqRecord {
+  count: number
+  lastUsedAt: number
+}
+
+/**
+ * Exponentially decayed frecency score (7-day half-life) so recently & frequently used words
+ * naturally float to the top of word completions and gradually fade when unused.
+ */
+export function computeUserWordFrecency(count: number, lastUsedAt: number, now = Date.now()): number {
+  if (!Number.isFinite(count) || count <= 0) return 0
+  const ageDays = Math.max(0, (now - lastUsedAt) / 86_400_000)
+  return count * Math.pow(0.5, ageDays / USER_FREQ_HALF_LIFE_DAYS)
+}
 
 interface StoredDictEntry {
   lower: string
@@ -110,28 +129,50 @@ function formatExamTags(rawTag: string, oxford: string, collins: string): string
   return labels.slice(0, 3).join(' · ')
 }
 
-function computeEcdictRank(oxford: string, collins: string, rawTag: string, bnc: string, frq: string): number {
-  let score = 0
-  if (oxford === '1') score += 400
-  const colNum = Number.parseInt(collins, 10)
-  if (Number.isFinite(colNum) && colNum > 0) score += colNum * 70
-  if (rawTag.trim()) score += 160
+/**
+ * Computes dictionary frequency-first rank score:
+ * - Primary (1000..10000): ECDICT real corpus frequency (`frq` contemporary corpus + `bnc` British National Corpus).
+ *   Lower corpus rank number (e.g. 1..500) => higher frequency => strictly higher score.
+ * - Secondary (0..425): Collins stars / Oxford 3000 / exam tags for tie-breaking & unranked words.
+ */
+export function computeEcdictRank(
+  oxford: string,
+  collins: string,
+  rawTag: string,
+  bnc: string,
+  frq: string,
+): number {
   const bncNum = Number.parseInt(bnc, 10)
-  if (Number.isFinite(bncNum) && bncNum > 0) {
-    score += Math.max(10, Math.round(320 - Math.min(300, Math.log10(bncNum + 1) * 70)))
-  }
   const frqNum = Number.parseInt(frq, 10)
-  if (Number.isFinite(frqNum) && frqNum > 0) {
-    score += Math.max(10, Math.round(300 - Math.min(280, Math.log10(frqNum + 1) * 65)))
+  const hasBnc = Number.isFinite(bncNum) && bncNum > 0
+  const hasFrq = Number.isFinite(frqNum) && frqNum > 0
+
+  let freqScore = 0
+  if (hasFrq || hasBnc) {
+    const effFreq = hasFrq && hasBnc
+      ? frqNum * 0.55 + bncNum * 0.45
+      : hasFrq
+        ? frqNum * 1.15
+        : bncNum * 1.15
+    freqScore = Math.max(1000, Math.round(10_000 - Math.log10(effFreq + 1) * 1800))
   }
-  return score
+
+  let secondary = 0
+  const colNum = Number.parseInt(collins, 10)
+  if (Number.isFinite(colNum) && colNum > 0) secondary += colNum * 45
+  if (oxford === '1') secondary += 120
+  if (rawTag.trim()) secondary += 60
+
+  return freqScore + secondary
 }
 
 /**
  * Parses an ECDICT CSV line (`word,phonetic,definition,translation,pos,collins,oxford,tag,bnc,frq,...`)
- * into a compact StoredDictEntry, filtering out noisy abbreviations and empty entries.
+ * into a compact StoredDictEntry.
+ * - `includeRare = false`: core edition (only words with corpus frequency / exam / Oxford / Collins tags).
+ * - `includeRare = true`: full extended edition (includes rare, domain-specific, and specialized single words).
  */
-export function parseEcdictRow(line: string): StoredDictEntry | null {
+export function parseEcdictRow(line: string, includeRare = false): StoredDictEntry | null {
   if (!line || line.startsWith('word,')) return null
   const cols = parseCsvRow(line)
   if (cols.length < 10) return null
@@ -153,7 +194,14 @@ export function parseEcdictRow(line: string): StoredDictEntry | null {
   const frqNum = Number.parseInt(frq, 10) || 0
   const colNum = Number.parseInt(collins, 10) || 0
   const hasImportance = oxford === '1' || colNum > 0 || rawTag.length > 0 || bncNum > 0 || frqNum > 0
-  if (!hasImportance) return null
+  if (!includeRare && !hasImportance) return null
+
+  let rank = computeEcdictRank(oxford, collins, rawTag, bnc, frq)
+  if (rank === 0 && translation && definition) {
+    rank = 20
+  } else if (rank === 0 && translation) {
+    rank = 10
+  }
 
   return {
     lower: word.toLowerCase(),
@@ -162,7 +210,7 @@ export function parseEcdictRow(line: string): StoredDictEntry | null {
     translation: restoreNewlines(translation),
     definition: restoreNewlines(definition),
     tag: formatExamTags(rawTag, oxford, collins),
-    rank: computeEcdictRank(oxford, collins, rawTag, bnc, frq),
+    rank,
   }
 }
 
@@ -170,6 +218,7 @@ export class WordDictionaryService {
   private readonly dir: string
   private readonly indexPath: string
   private readonly metaPath: string
+  private readonly userFreqPath: string
   private readonly bundledIndexPath: string | null
   private readonly builtinEntries: StoredDictEntry[]
   private ecdictEntries: StoredDictEntry[] | null = null
@@ -177,6 +226,8 @@ export class WordDictionaryService {
   private loadedSource: 'downloaded' | 'bundled' | null = null
   private bundledEntryCount = 0
   private meta: DictMetaFile | null = null
+  private userFreqMap = new Map<string, UserWordFreqRecord>()
+  private userFreqSaveTimer: ReturnType<typeof setTimeout> | null = null
 
   private downloading = false
   private phase: DictionaryStatus['phase'] = 'idle'
@@ -191,6 +242,7 @@ export class WordDictionaryService {
     this.dir = path.join(baseHome, 'dsh-latex-workshop', 'dictionaries')
     this.indexPath = path.join(this.dir, 'ecdict-index.tsv')
     this.metaPath = path.join(this.dir, 'meta.json')
+    this.userFreqPath = path.join(this.dir, 'user-word-freq.json')
     this.bundledIndexPath = bundledDataDir
       ? path.join(bundledDataDir, 'ecdict-index.tsv.gz')
       : null
@@ -204,6 +256,83 @@ export class WordDictionaryService {
       rank: item.rank ?? 500,
     }))
     this.readMetaFromDisk()
+    this.loadUserFreqFromDisk()
+  }
+
+  private loadUserFreqFromDisk(): void {
+    try {
+      if (!fs.existsSync(this.userFreqPath)) return
+      const parsed = JSON.parse(fs.readFileSync(this.userFreqPath, 'utf-8')) as Record<string, UserWordFreqRecord>
+      if (!parsed || typeof parsed !== 'object') return
+      for (const [k, v] of Object.entries(parsed)) {
+        if (
+          typeof k === 'string' &&
+          v &&
+          typeof v.count === 'number' &&
+          typeof v.lastUsedAt === 'number' &&
+          Number.isFinite(v.count) &&
+          v.count > 0
+        ) {
+          this.userFreqMap.set(k.toLowerCase(), { count: v.count, lastUsedAt: v.lastUsedAt })
+        }
+      }
+    } catch {
+      // Ignore malformed user frequency file.
+    }
+  }
+
+  private persistUserFreqNow(now = Date.now()): void {
+    try {
+      if (this.userFreqMap.size > USER_FREQ_MAX_ENTRIES) {
+        const sorted = [...this.userFreqMap.entries()]
+          .map(([k, rec]) => ({ k, rec, score: computeUserWordFrecency(rec.count, rec.lastUsedAt, now) }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, USER_FREQ_MAX_ENTRIES)
+        this.userFreqMap = new Map(sorted.map(x => [x.k, x.rec]))
+      }
+      fs.mkdirSync(this.dir, { recursive: true })
+      const obj: Record<string, UserWordFreqRecord> = {}
+      for (const [k, v] of this.userFreqMap) {
+        obj[k] = v
+      }
+      const tmp = `${this.userFreqPath}.tmp-${process.pid}`
+      fs.writeFileSync(tmp, JSON.stringify(obj), 'utf-8')
+      fs.renameSync(tmp, this.userFreqPath)
+    } catch {
+      // Ignore disk write errors for usage telemetry.
+    }
+  }
+
+  recordWordUsage(wordRaw: string, weight = 1, now = Date.now(), immediateFlush = false): void {
+    const clean = wordRaw.trim().toLowerCase()
+    if (!CLEAN_WORD_RE.test(clean)) return
+    const delta = Math.max(0.25, Math.min(10, Number.isFinite(weight) ? weight : 1))
+    const prev = this.userFreqMap.get(clean)
+    const decayedPrev = prev ? computeUserWordFrecency(prev.count, prev.lastUsedAt, now) : 0
+    this.userFreqMap.set(clean, {
+      count: Math.min(500, +(decayedPrev + delta).toFixed(3)),
+      lastUsedAt: now,
+    })
+    if (immediateFlush) {
+      if (this.userFreqSaveTimer) {
+        clearTimeout(this.userFreqSaveTimer)
+        this.userFreqSaveTimer = null
+      }
+      this.persistUserFreqNow(now)
+      return
+    }
+    if (!this.userFreqSaveTimer) {
+      this.userFreqSaveTimer = setTimeout(() => {
+        this.userFreqSaveTimer = null
+        this.persistUserFreqNow()
+      }, 600)
+    }
+  }
+
+  getUserWordFrecency(wordLower: string, now = Date.now()): number {
+    const rec = this.userFreqMap.get(wordLower)
+    if (!rec) return 0
+    return computeUserWordFrecency(rec.count, rec.lastUsedAt, now)
   }
 
   private hasBundledArchive(): boolean {
@@ -314,6 +443,7 @@ export class WordDictionaryService {
     return {
       installed,
       bundled: hasBundled && !hasDownloaded,
+      edition: hasDownloaded ? 'full' : (hasBundled ? 'bundled' : 'builtin'),
       bundledWordCount: hasBundled ? (this.bundledEntryCount || this.ecdictEntries?.length || 58199) : 0,
       bundledBytes,
       source: installed ? 'ecdict' : 'builtin',
@@ -335,9 +465,13 @@ export class WordDictionaryService {
 
   /**
    * Fast binary-search prefix lookup across installed ECDICT + built-in academic core words.
-   * Returns entries sorted by exact-match priority, frequency/importance rank, and word length.
+   * Ranking priority:
+   * 1. User's recent high-frequency words (exponentially decayed frecency)
+   * 2. Exact match (among non-user-boosted words)
+   * 3. Dictionary corpus frequency (`frq` + `bnc` rank)
+   * 4. Word length & alphabetical tie-breaker
    */
-  lookup(prefixRaw: string, limit = 25): { items: DictionaryWordEntry[]; source: 'ecdict' | 'builtin' } {
+  lookup(prefixRaw: string, limit = 25, now = Date.now()): { items: DictionaryWordEntry[]; source: 'ecdict' | 'builtin' } {
     const prefix = prefixRaw.trim().toLowerCase()
     const cap = Math.max(1, Math.min(60, limit))
     if (prefix.length < 2) {
@@ -348,7 +482,7 @@ export class WordDictionaryService {
     const hasEcdict = Boolean(this.ecdictEntries && this.ecdictEntries.length > 0)
     const merged = new Map<string, StoredDictEntry>()
 
-    const collectPrefix = (sortedList: StoredDictEntry[], rankBonus: number): void => {
+    const collectPrefix = (sortedList: StoredDictEntry[], rankBonus: number, preserveExistingRank = false): void => {
       let lo = 0
       let hi = sortedList.length
       while (lo < hi) {
@@ -356,50 +490,72 @@ export class WordDictionaryService {
         if (sortedList[mid]!.lower < prefix) lo = mid + 1
         else hi = mid
       }
-      // Scan bounded window of matching prefix entries (enough to find highest-frequency words)
-      const scanCap = Math.min(sortedList.length, lo + 800)
+      // Generous scan cap so full 300k+ word dictionary never misses high-frequency words on common prefixes (e.g. "pro", "con")
+      const scanCap = Math.min(sortedList.length, lo + 25_000)
       for (let i = lo; i < scanCap; i++) {
         const item = sortedList[i]!
         if (!item.lower.startsWith(prefix)) break
         const existing = merged.get(item.lower)
         const boostedRank = item.rank + rankBonus
-        if (!existing || boostedRank > existing.rank) {
+        if (!existing) {
+          merged.set(item.lower, { ...item, rank: boostedRank })
+        } else if (!preserveExistingRank && boostedRank > existing.rank) {
           merged.set(item.lower, {
             ...item,
             rank: boostedRank,
-            translation: item.translation || existing?.translation || '',
-            definition: item.definition || existing?.definition || '',
-            phonetic: item.phonetic || existing?.phonetic || '',
-            tag: item.tag || existing?.tag || '',
+            translation: item.translation || existing.translation || '',
+            definition: item.definition || existing.definition || '',
+            phonetic: item.phonetic || existing.phonetic || '',
+            tag: item.tag || existing.tag || '',
+          })
+        } else {
+          // Enrich missing fields without distorting corpus frequency rank
+          merged.set(item.lower, {
+            ...existing,
+            translation: existing.translation || item.translation || '',
+            definition: existing.definition || item.definition || '',
+            phonetic: existing.phonetic || item.phonetic || '',
+            tag: existing.tag || item.tag || '',
           })
         }
       }
     }
 
     if (hasEcdict && this.ecdictEntries) {
-      collectPrefix(this.ecdictEntries, 0)
+      collectPrefix(this.ecdictEntries, 0, false)
+      // Enrich with built-in academic definitions without overriding real ECDICT corpus frequency
+      collectPrefix(this.builtinEntries, 0, true)
+    } else {
+      collectPrefix(this.builtinEntries, 0, false)
     }
-    // Always merge built-in academic vocabulary with a mild relevance boost for paper writing
-    collectPrefix(this.builtinEntries, 140)
 
-    const ranked = [...merged.values()]
+    const scored = [...merged.values()].map(entry => {
+      const userScore = this.getUserWordFrecency(entry.lower, now)
+      return { entry, userScore }
+    })
+
+    const ranked = scored
       .sort((a, b) => {
-        const aExact = a.lower === prefix ? 1 : 0
-        const bExact = b.lower === prefix ? 1 : 0
+        const aBoost = a.userScore >= USER_FREQ_ACTIVE_THRESHOLD ? a.userScore : 0
+        const bBoost = b.userScore >= USER_FREQ_ACTIVE_THRESHOLD ? b.userScore : 0
+        if (aBoost !== bBoost) return bBoost - aBoost
+        if (b.entry.rank !== a.entry.rank) return b.entry.rank - a.entry.rank
+        const aExact = a.entry.lower === prefix ? 1 : 0
+        const bExact = b.entry.lower === prefix ? 1 : 0
         if (aExact !== bExact) return bExact - aExact
-        if (b.rank !== a.rank) return b.rank - a.rank
-        if (a.word.length !== b.word.length) return a.word.length - b.word.length
-        return a.lower.localeCompare(b.lower)
+        if (a.entry.word.length !== b.entry.word.length) return a.entry.word.length - b.entry.word.length
+        return a.entry.lower.localeCompare(b.entry.lower)
       })
       .slice(0, cap)
       .map(
-        (e): DictionaryWordEntry => ({
+        ({ entry: e, userScore }): DictionaryWordEntry => ({
           word: e.word,
           phonetic: e.phonetic || undefined,
           translation: e.translation,
           definition: e.definition || undefined,
           tag: e.tag || undefined,
           rank: e.rank,
+          userFreq: userScore >= USER_FREQ_ACTIVE_THRESHOLD ? +userScore.toFixed(2) : undefined,
         }),
       )
 
@@ -414,7 +570,7 @@ export class WordDictionaryService {
    * Returns immediately with current status while running in background so Settings UI
    * can smoothly poll live download progress without hitting HTTP timeouts.
    */
-  startDownload(customUrl?: string): DictionaryStatus {
+  startDownload(customUrl?: string, includeRare = true): DictionaryStatus {
     if (this.downloading) {
       return this.getStatus()
     }
@@ -430,11 +586,11 @@ export class WordDictionaryService {
     const ac = new AbortController()
     this.activeAbort = ac
 
-    void this.runDownloadTask(url, ac.signal)
+    void this.runDownloadTask(url, ac.signal, includeRare)
     return this.getStatus()
   }
 
-  async downloadAndIndexNow(customUrl?: string): Promise<DictionaryStatus> {
+  async downloadAndIndexNow(customUrl?: string, includeRare = true): Promise<DictionaryStatus> {
     const url = (customUrl && /^https?:\/\//i.test(customUrl.trim()))
       ? customUrl.trim()
       : ECDICT_RAW_URL
@@ -449,11 +605,11 @@ export class WordDictionaryService {
     this.lastError = undefined
     const ac = new AbortController()
     this.activeAbort = ac
-    await this.runDownloadTask(url, ac.signal)
+    await this.runDownloadTask(url, ac.signal, includeRare)
     return this.getStatus()
   }
 
-  private async runDownloadTask(url: string, signal: AbortSignal): Promise<void> {
+  private async runDownloadTask(url: string, signal: AbortSignal, includeRare = true): Promise<void> {
     try {
       const resp = await fetch(url, {
         signal,
@@ -474,7 +630,7 @@ export class WordDictionaryService {
       const dedup = new Map<string, StoredDictEntry>()
 
       const ingestLine = (line: string): void => {
-        const entry = parseEcdictRow(line)
+        const entry = parseEcdictRow(line, includeRare)
         if (!entry) return
         const prev = dedup.get(entry.lower)
         if (!prev || entry.rank > prev.rank) {
@@ -510,9 +666,10 @@ export class WordDictionaryService {
       }
 
       this.phase = 'indexing'
+      const maxWords = includeRare ? MAX_FULL_INDEXED_WORDS : MAX_CORE_INDEXED_WORDS
       const topRanked = [...dedup.values()]
         .sort((a, b) => b.rank - a.rank)
-        .slice(0, MAX_INDEXED_WORDS)
+        .slice(0, maxWords)
         .sort((a, b) => a.lower.localeCompare(b.lower))
 
       fs.mkdirSync(this.dir, { recursive: true })

@@ -34,6 +34,7 @@ export const API_ROUTES = {
   dictionaryDownload: `${ROUTE_PREFIX}/api/dictionary/download`,
   dictionaryDelete: `${ROUTE_PREFIX}/api/dictionary/delete`,
   dictionaryLookup: `${ROUTE_PREFIX}/api/dictionary/lookup`,
+  dictionaryRecordUsage: `${ROUTE_PREFIX}/api/dictionary/record-usage`,
   dictionaryAiSuggest: `${ROUTE_PREFIX}/api/dictionary/ai-suggest`,
   aiComplete: `${ROUTE_PREFIX}/api/complete/ai`,
   dshModels: `${ROUTE_PREFIX}/api/models`,

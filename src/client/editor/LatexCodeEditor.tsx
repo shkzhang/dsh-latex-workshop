@@ -282,6 +282,105 @@ function buildCompletionInfo(detail?: string, doc?: string): (() => Node) | unde
   }
 }
 
+const USER_WORD_FREQ_STORAGE_KEY = 'dsh-latex-workshop:word-frecency:v1'
+const USER_WORD_FREQ_HALF_LIFE_DAYS = 7
+const USER_WORD_FREQ_MAX_ITEMS = 600
+const USER_WORD_FREQ_THRESHOLD = 0.4
+
+export interface ClientUserWordFreqEntry {
+  count: number
+  lastUsedAt: number
+}
+
+function readClientWordFreqMap(): Map<string, ClientUserWordFreqEntry> {
+  const map = new Map<string, ClientUserWordFreqEntry>()
+  if (typeof localStorage === 'undefined') return map
+  try {
+    const raw = localStorage.getItem(USER_WORD_FREQ_STORAGE_KEY)
+    if (!raw) return map
+    const parsed = JSON.parse(raw) as Record<string, ClientUserWordFreqEntry>
+    if (!parsed || typeof parsed !== 'object') return map
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v.count === 'number' && typeof v.lastUsedAt === 'number' && v.count > 0) {
+        map.set(k.toLowerCase(), { count: v.count, lastUsedAt: v.lastUsedAt })
+      }
+    }
+  } catch {
+    // Ignore storage read errors.
+  }
+  return map
+}
+
+function writeClientWordFreqMap(map: Map<string, ClientUserWordFreqEntry>, now = Date.now()): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    if (map.size > USER_WORD_FREQ_MAX_ITEMS) {
+      const sorted = [...map.entries()]
+        .map(([k, v]) => ({ k, v, s: computeClientWordFrecency(v.count, v.lastUsedAt, now) }))
+        .sort((a, b) => b.s - a.s)
+        .slice(0, USER_WORD_FREQ_MAX_ITEMS)
+      map.clear()
+      for (const item of sorted) map.set(item.k, item.v)
+    }
+    const obj: Record<string, ClientUserWordFreqEntry> = {}
+    for (const [k, v] of map) obj[k] = v
+    localStorage.setItem(USER_WORD_FREQ_STORAGE_KEY, JSON.stringify(obj))
+  } catch {
+    // Ignore quota/storage errors.
+  }
+}
+
+export function computeClientWordFrecency(count: number, lastUsedAt: number, now = Date.now()): number {
+  if (!Number.isFinite(count) || count <= 0) return 0
+  const ageDays = Math.max(0, (now - lastUsedAt) / 86_400_000)
+  return count * Math.pow(0.5, ageDays / USER_WORD_FREQ_HALF_LIFE_DAYS)
+}
+
+export function recordClientWordUsage(
+  map: Map<string, ClientUserWordFreqEntry>,
+  wordRaw: string,
+  weight = 1,
+  now = Date.now(),
+): void {
+  const clean = wordRaw.trim().toLowerCase()
+  if (!/^[a-z][a-z'-]{1,28}$/.test(clean)) return
+  const prev = map.get(clean)
+  const decayed = prev ? computeClientWordFrecency(prev.count, prev.lastUsedAt, now) : 0
+  map.set(clean, {
+    count: Math.min(500, +(decayed + Math.max(0.25, Math.min(10, weight))).toFixed(3)),
+    lastUsedAt: now,
+  })
+}
+
+export function rerankEntriesWithUserFrecency(
+  items: DictionaryWordEntry[],
+  userFreqMap: Map<string, ClientUserWordFreqEntry>,
+  now = Date.now(),
+): DictionaryWordEntry[] {
+  if (items.length <= 1) return items
+  return items
+    .map((entry, idx) => {
+      const lower = entry.word.toLowerCase()
+      const localRec = userFreqMap.get(lower)
+      const localScore = localRec ? computeClientWordFrecency(localRec.count, localRec.lastUsedAt, now) : 0
+      const score = Math.max(entry.userFreq ?? 0, localScore)
+      const effectiveFreq = score >= USER_WORD_FREQ_THRESHOLD ? +score.toFixed(2) : undefined
+      return {
+        entry: effectiveFreq ? { ...entry, userFreq: effectiveFreq } : entry,
+        score: effectiveFreq ?? 0,
+        idx,
+      }
+    })
+    .sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score
+      const aRank = a.entry.rank ?? 0
+      const bRank = b.entry.rank ?? 0
+      if (aRank !== bRank) return bRank - aRank
+      return a.idx - b.idx
+    })
+    .map(x => x.entry)
+}
+
 export function preserveWordCase(typed: string, candidate: string): string {
   if (!typed || !candidate) return candidate
   if (typed.length >= 2 && typed === typed.toUpperCase() && /[A-Z]/.test(typed)) {
@@ -317,6 +416,13 @@ function buildWordCompletionInfo(displayWord: string, entry: DictionaryWordEntry
       ph.className = 'dsh-lw-word-info-phonetic'
       ph.textContent = `/${entry.phonetic}/`
       head.appendChild(ph)
+    }
+
+    if (entry.userFreq && entry.userFreq >= USER_WORD_FREQ_THRESHOLD) {
+      const freqTag = document.createElement('span')
+      freqTag.className = 'dsh-lw-word-info-tag ai'
+      freqTag.textContent = lang === 'zh' ? '常用' : 'Frequent'
+      head.appendChild(freqTag)
     }
 
     if (entry.tag) {
@@ -950,6 +1056,10 @@ export function LatexCodeEditor({
   const wordAiModelKeyRef = useRef(wordCompletionAiModelKey)
   const wordDictCacheRef = useRef<Map<string, DictionaryWordEntry[]>>(new Map())
   const wordAiCacheRef = useRef<Map<string, ClientWordAiCacheEntry>>(new Map())
+  const userWordFreqRef = useRef<Map<string, ClientUserWordFreqEntry> | null>(null)
+  if (userWordFreqRef.current === null) {
+    userWordFreqRef.current = readClientWordFreqMap()
+  }
   const activeCompletionKindRef = useRef<'latex' | 'word' | null>(null)
   const aiEnabledRef = useRef(aiCompletionEnabled)
   const aiModelKeyRef = useRef(aiCompletionModelKey)
@@ -1058,6 +1168,24 @@ export function LatexCodeEditor({
   useEffect(() => {
     const container = hostRef.current
     if (!container) return
+
+    const recordUsedWord = (word: string, weight = 1): void => {
+      const clean = word.trim()
+      if (!/^[A-Za-z][A-Za-z'-]{2,28}$/.test(clean)) return
+      const freqMap = userWordFreqRef.current
+      if (freqMap) {
+        recordClientWordUsage(freqMap, clean, weight)
+        writeClientWordFreqMap(freqMap)
+      }
+      // Invalidate cached dictionary prefix lookups that match this word so next popup immediately promotes it
+      const lower = clean.toLowerCase()
+      for (const cachedPrefix of [...wordDictCacheRef.current.keys()]) {
+        if (lower.startsWith(cachedPrefix)) {
+          wordDictCacheRef.current.delete(cachedPrefix)
+        }
+      }
+      void latexApi.dictionaryRecordUsage(clean, weight)
+    }
 
     const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
       const comps = completionsRef.current
@@ -1293,19 +1421,28 @@ export function LatexCodeEditor({
               }
             }
             if (!items || items.length === 0) return null
+            const rankedAiItems = userWordFreqRef.current
+              ? rerankEntriesWithUserFrecency(items, userWordFreqRef.current)
+              : items
             activeCompletionKindRef.current = 'word'
             return {
               from: wordFrom,
               filter: false,
-              options: items.map((entry, idx): Completion => {
+              options: rankedAiItems.map((entry, idx): Completion => {
                 const displayWord = preserveWordCase(typed, entry.word)
                 return {
                   label: displayWord,
                   detail: summarizeWordDetail(entry),
                   info: buildWordCompletionInfo(displayWord, entry, curLang),
                   type: 'aiword',
-                  boost: 90 - idx * 5,
-                  apply: displayWord,
+                  boost: Math.max(-90, 95 - idx * 4),
+                  apply: (view, _completion, from, to) => {
+                    view.dispatch({
+                      changes: { from, to, insert: displayWord },
+                      selection: { anchor: from + displayWord.length },
+                    })
+                    recordUsedWord(displayWord, 3)
+                  },
                 }
               }),
             }
@@ -1330,12 +1467,17 @@ export function LatexCodeEditor({
 
           const seenLower = new Set(items.map(i => i.word.toLowerCase()))
           const docWords = collectDocumentWords(context.state.doc.toString(), lower, seenLower, 5)
-          const combined = [...items, ...docWords]
+          const combinedRaw = [...items, ...docWords]
+          const combined = userWordFreqRef.current
+            ? rerankEntriesWithUserFrecency(combinedRaw, userWordFreqRef.current)
+            : combinedRaw
           if (combined.length === 0) return null
 
           activeCompletionKindRef.current = 'word'
           return {
             from: wordFrom,
+            // Preserve exact User Recent Frequency -> Dictionary Corpus Frequency order
+            filter: false,
             options: combined.map((entry, idx): Completion => {
               const displayWord = preserveWordCase(typed, entry.word)
               const detailText = entry.translation || entry.definition
@@ -1346,8 +1488,14 @@ export function LatexCodeEditor({
                 detail: detailText,
                 info: buildWordCompletionInfo(displayWord, entry, curLang),
                 type: 'word',
-                boost: entry.tag === 'Doc' ? -10 - idx : 60 - idx,
-                apply: displayWord,
+                boost: Math.max(-90, 95 - idx * 3),
+                apply: (view, _completion, from, to) => {
+                  view.dispatch({
+                    changes: { from, to, insert: displayWord },
+                    selection: { anchor: from + displayWord.length },
+                  })
+                  recordUsedWord(displayWord, 3)
+                },
               }
             }),
           }
@@ -1972,6 +2120,22 @@ export function LatexCodeEditor({
                 tr.isUserEvent('redo') ||
                 tr.effects.some(e => e.is(setGhostTextEffect) && e.value === null),
             )
+
+            // Record completed English words typed naturally (e.g. followed by space/punctuation) for recent-frequency boost
+            if (
+              wordCompEnabledRef.current &&
+              changeCount === 1 &&
+              deletedLength === 0 &&
+              insertedLength === 1 &&
+              /^[\s.,;:!?)}\]]$/.test(insertedText) &&
+              firstChangeFromA > 0
+            ) {
+              const beforeDelim = update.startState.sliceDoc(Math.max(0, firstChangeFromA - 32), firstChangeFromA)
+              const finishedWordMatch = /(?:^|[^\\A-Za-z])([A-Za-z]{3,28})$/.exec(beforeDelim)
+              if (finishedWordMatch?.[1]) {
+                recordUsedWord(finishedWordMatch[1], 1)
+              }
+            }
 
             // Instant zero-char LaTeX autocomplete trigger when typing `\`, `{`, `,`, or `/`
             const sel = update.state.selection.main

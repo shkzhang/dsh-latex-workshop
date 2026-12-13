@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/shared/defaults.js'
 import {
   WordDictionaryService,
+  computeEcdictRank,
+  computeUserWordFrecency,
   parseAiWordSuggestions,
   parseEcdictRow,
 } from '../src/engine/completion/dictionary.js'
@@ -22,9 +24,12 @@ import {
   lookupClientInlineAiCache,
   lookupClientWordAiCache,
   preserveWordCase,
+  recordClientWordUsage,
+  rerankEntriesWithUserFrecency,
   storeClientInlineAiCache,
   storeClientWordAiCache,
   type ClientInlineAiCacheEntry,
+  type ClientUserWordFreqEntry,
   type ClientWordAiCacheEntry,
 } from '../src/client/editor/LatexCodeEditor.js'
 import { LATEX_WORKSHOP_CSS } from '../src/client/styles.js'
@@ -321,5 +326,63 @@ describe('English word completion (Dictionary + AI), ECDICT parser & mid-word AI
     expect(editorSrc).toContain("maxWidth: '12px'")
     expect(editorSrc).toContain('onDocChange: true')
     expect(editorSrc).toContain('matchedPrevGhost')
+  })
+
+  it('supports full extended edition rare/specialized words and ranks strictly by corpus frequency + user recent high-frequency usage', () => {
+    // Rare/specialized word without frequency/exam tags is excluded in core mode but included in full mode
+    const rareRow = 'eigenvalue,"ˈaɪɡənˌvæljuː","n. characteristic root of a matrix","n. [数] 特征值；本征值",,0,0,,0,0,,,'
+    expect(parseEcdictRow(rareRow, false)).toBeNull()
+    const fullParsed = parseEcdictRow(rareRow, true)
+    expect(fullParsed?.word).toBe('eigenvalue')
+    expect(fullParsed?.translation).toContain('特征值')
+
+    // Corpus frequency dominates exam tags: high-frequency word (frq=80, bnc=90) beats rarer Oxford word (frq=15000, bnc=18000)
+    const highFreqRank = computeEcdictRank('0', '0', '', '90', '80')
+    const rarerOxfordRank = computeEcdictRank('1', '3', 'cet4 cet6', '18000', '15000')
+    expect(highFreqRank).toBeGreaterThan(rarerOxfordRank)
+
+    // Bundled ECDICT ranks high-frequency words first (e.g. `problem` before `pro`, `expect` before `exp`)
+    const dshHome = makeTempDir('dsh-dict-freq-')
+    const bundledDir = path.join(PLUGIN_ROOT, 'assets', 'data')
+    const svc = new WordDictionaryService(dshHome, bundledDir)
+    expect(svc.getStatus().edition).toBe('bundled')
+
+    const beforePro = svc.lookup('pro', 8)
+    expect(beforePro.items[0]?.word).toBe('problem')
+    expect(beforePro.items.slice(0, 4).map(i => i.word)).toContain('provide')
+    const beforeExp = svc.lookup('exp', 8)
+    expect(beforeExp.items[0]?.word).toBe('expect')
+
+    // User recently & frequently uses `probabilistic` -> promoted to #1 and persisted across service reload!
+    const now = Date.now()
+    svc.recordWordUsage('probabilistic', 3, now, true)
+    svc.recordWordUsage('probabilistic', 3, now + 1000, true)
+    const afterPro = svc.lookup('pro', 8, now + 2000)
+    expect(afterPro.items[0]?.word).toBe('probabilistic')
+    expect(afterPro.items[0]?.userFreq).toBeGreaterThan(5)
+
+    // Persisted on disk for next session
+    const svcReloaded = new WordDictionaryService(dshHome, bundledDir)
+    const reloadedPro = svcReloaded.lookup('pro', 8, now + 3000)
+    expect(reloadedPro.items[0]?.word).toBe('probabilistic')
+
+    // Recency decay: 7 days later frecency halves naturally
+    const freshScore = computeUserWordFrecency(4, now, now)
+    const weekOldScore = computeUserWordFrecency(4, now, now + 7 * 86_400_000)
+    expect(weekOldScore).toBeCloseTo(freshScore / 2, 2)
+
+    // Client-side frecency rerank promotes user's recently used word to the front
+    const clientFreq = new Map<string, ClientUserWordFreqEntry>()
+    recordClientWordUsage(clientFreq, 'propagation', 4, now)
+    const reranked = rerankEntriesWithUserFrecency(
+      [
+        { word: 'problem', translation: 'n. 问题', rank: 6400 },
+        { word: 'propagation', translation: 'n. 传播', rank: 3100 },
+      ],
+      clientFreq,
+      now + 500,
+    )
+    expect(reranked[0]?.word).toBe('propagation')
+    expect(reranked[0]?.userFreq).toBeGreaterThan(3)
   })
 })

@@ -438,6 +438,12 @@ export const latexApi = {
       { signal },
     )
   },
+  dictionaryRecordUsage: (word: string, weight = 1) =>
+    fetchJson<{ ok: boolean }>(API_ROUTES.dictionaryRecordUsage, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ word, weight }),
+    }).catch(() => ({ ok: false })),
   dictionaryAiSuggest: (
     payload: {
       workspace?: string

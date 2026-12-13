@@ -845,6 +845,15 @@ async function handleHttp(
     return sendJson(res, 200, dict.lookup(q, limit))
   }
 
+  if (pathname === API_ROUTES.dictionaryRecordUsage && method === 'POST') {
+    const body = await readJsonBody<{ word?: string; weight?: number }>(req)
+    if (body.word && body.word.trim().length >= 2) {
+      const dict = deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME)
+      dict.recordWordUsage(body.word, body.weight)
+    }
+    return sendJson(res, 200, { ok: true })
+  }
+
   if (pathname === API_ROUTES.dictionaryAiSuggest && method === 'POST') {
     const body = await readJsonBody<{
       workspace?: string

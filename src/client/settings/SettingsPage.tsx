@@ -1109,8 +1109,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 <SettingRow
                   label={isZh ? '开源英汉词典（ECDICT）' : 'Open-Source Dictionary (ECDICT)'}
                   desc={isZh
-                    ? '插件已内置压缩版 MIT 开源 ECDICT 完整英汉词典（5.8万+ 常用/四六级/雅思/托福/GRE/牛津词条，仅 3.5 MB，开箱即用无需下载）；也支持按需在线更新。'
-                    : 'Full open-source ECDICT (MIT, 58k+ words, 3.5 MB compressed) is bundled directly inside the plugin and works offline out of the box.'}
+                    ? '已内置核心词频版 ECDICT（5.8 万常用/学术/考纲词，仅 3.6 MB，按真实词频 + 最近高频使用排序，离线开箱即用）；如需冷僻词或学科专有名词，可下载全量扩展版。'
+                    : 'Core frequency-ranked ECDICT (58k words, 3.6 MB) is bundled offline out of the box and ranked by corpus frequency + your recent usage. Optionally download the full extended edition for rare/specialized terms.'}
                 >
                   <div className="dsh-lw-dict-card">
                     <div className="dsh-lw-dict-meta">
@@ -1118,11 +1118,11 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                         {dictStatus?.installed
                           ? (dictStatus.bundled
                             ? (isZh
-                              ? `已内置完整 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(2)} MB）`
-                              : `Bundled ECDICT ready (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(2)} MB)`)
+                              ? `已内置核心词频版 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(2)} MB）`
+                              : `Bundled Core ECDICT (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(2)} MB)`)
                             : (isZh
-                              ? `已安装在线更新版 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB）`
-                              : `Updated ECDICT installed (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB)`))
+                              ? `已安装全量扩展词典（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB，含冷僻/专业词）`
+                              : `Full Extended ECDICT installed (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB)`))
                           : (isZh
                             ? `当前使用内置学术词库（${dictStatus?.builtinCount ?? 230} 词）`
                             : `Using built-in academic dictionary (${dictStatus?.builtinCount ?? 230} words)`)}
@@ -1145,11 +1145,11 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                         <div className="dsh-lw-dict-sub">
                           {dictStatus.phase === 'indexing'
                             ? (isZh
-                              ? `正在构建本地词典索引（已解析 ${dictStatus.parsedCount.toLocaleString()} 词）…`
-                              : `Building local index (${dictStatus.parsedCount.toLocaleString()} words)…`)
+                              ? `正在构建全量词典索引（已解析 ${dictStatus.parsedCount.toLocaleString()} 词）…`
+                              : `Building full extended index (${dictStatus.parsedCount.toLocaleString()} words)…`)
                             : (isZh
-                              ? `正在下载 ECDICT：已接收 ${(dictStatus.downloadedBytes / (1024 * 1024)).toFixed(1)} MB · 已解析 ${dictStatus.parsedCount.toLocaleString()} 词…`
-                              : `Downloading ECDICT: ${(dictStatus.downloadedBytes / (1024 * 1024)).toFixed(1)} MB · ${dictStatus.parsedCount.toLocaleString()} words…`)}
+                              ? `正在下载全量词典：已接收 ${(dictStatus.downloadedBytes / (1024 * 1024)).toFixed(1)} MB · 已解析 ${dictStatus.parsedCount.toLocaleString()} 词…`
+                              : `Downloading full dictionary: ${(dictStatus.downloadedBytes / (1024 * 1024)).toFixed(1)} MB · ${dictStatus.parsedCount.toLocaleString()} words…`)}
                         </div>
                       </>
                     ) : null}
@@ -1163,7 +1163,7 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <button
                         type="button"
-                        className={`dsh-lw-btn ${dictStatus?.installed ? 'subtle' : 'primary'}`}
+                        className={`dsh-lw-btn ${dictStatus?.edition === 'full' ? 'subtle' : 'primary'}`}
                         disabled={dictBusy || Boolean(dictStatus?.downloading)}
                         onClick={() => { void handleDownloadDictionary() }}
                       >
@@ -1171,9 +1171,9 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                         <span>
                           {dictStatus?.downloading
                             ? (isZh ? '下载中…' : 'Downloading…')
-                            : dictStatus?.installed
-                              ? (isZh ? '在线更新词典' : 'Update Online')
-                              : (isZh ? '下载开源词典 (ECDICT)' : 'Download ECDICT')}
+                            : dictStatus?.edition === 'full'
+                              ? (isZh ? '重新下载全量扩展词典' : 'Redownload Full Edition')
+                              : (isZh ? '下载全量扩展词典（含冷僻词/专业词）' : 'Download Full Extended Dictionary')}
                         </span>
                       </button>
                       {dictStatus?.installed && !dictStatus.bundled && !dictStatus.downloading ? (
@@ -1184,7 +1184,7 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                           onClick={() => { void handleDeleteDictionary() }}
                         >
                           <Trash2 size={12} />
-                          <span>{dictStatus.bundledWordCount ? (isZh ? '恢复内置词典' : 'Restore Bundled') : (isZh ? '移除扩展词典' : 'Remove')}</span>
+                          <span>{dictStatus.bundledWordCount ? (isZh ? '恢复内置核心版' : 'Restore Bundled Core') : (isZh ? '移除扩展词典' : 'Remove')}</span>
                         </button>
                       ) : null}
                     </div>

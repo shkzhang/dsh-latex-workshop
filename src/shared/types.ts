@@ -310,11 +310,13 @@ export interface DictionaryWordEntry {
   definition?: string
   tag?: string
   rank?: number
+  userFreq?: number
 }
 
 export interface DictionaryStatus {
   installed: boolean
   bundled?: boolean
+  edition?: 'builtin' | 'bundled' | 'full'
   bundledWordCount?: number
   bundledBytes?: number
   source: 'builtin' | 'ecdict'
