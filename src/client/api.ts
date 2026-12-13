@@ -443,12 +443,14 @@ export const latexApi = {
       workspace?: string
       prefix: string
       context: string
+      beforeContext?: string
+      afterContext?: string
       lang?: string
       limit?: number
     },
     signal?: AbortSignal,
   ) =>
-    fetchJson<{ items: DictionaryWordEntry[]; source: 'ai'; provider?: string; model?: string; error?: string; unavailable?: boolean }>(
+    fetchJson<{ items: DictionaryWordEntry[]; source: 'ai'; provider?: string; model?: string; cached?: boolean; error?: string; unavailable?: boolean }>(
       API_ROUTES.dictionaryAiSuggest,
       {
         method: 'POST',
@@ -465,10 +467,11 @@ export const latexApi = {
       suffix: string
       line?: number
       column?: number
+      immediate?: boolean
     },
     signal?: AbortSignal,
   ) =>
-    fetchJson<{ completion: string; provider?: string; model?: string; disabled?: boolean; unavailable?: boolean; aborted?: boolean; error?: string }>(
+    fetchJson<{ completion: string; provider?: string; model?: string; cached?: boolean; matchedExact?: boolean; disabled?: boolean; unavailable?: boolean; aborted?: boolean; error?: string }>(
       API_ROUTES.aiComplete,
       {
         method: 'POST',
@@ -485,8 +488,9 @@ export const latexApi = {
       suffix: string
       line?: number
       column?: number
+      immediate?: boolean
     },
-    onFrame: (frame: { completion: string; provider?: string; model?: string; done?: boolean; error?: string; disabled?: boolean }) => void,
+    onFrame: (frame: { completion: string; provider?: string; model?: string; cached?: boolean; matchedExact?: boolean; done?: boolean; error?: string; disabled?: boolean }) => void,
     signal?: AbortSignal,
   ): Promise<void> => {
     const res = await fetch(API_ROUTES.aiComplete, {

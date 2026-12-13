@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_CONFIG } from '../src/shared/defaults.js'
 import {
@@ -8,9 +9,28 @@ import {
   parseAiWordSuggestions,
   parseEcdictRow,
 } from '../src/engine/completion/dictionary.js'
-import { sanitizeAiCompletion } from '../src/host/routes.js'
-import { preserveWordCase } from '../src/client/editor/LatexCodeEditor.js'
+import {
+  lookupHostInlineAiCache,
+  lookupHostWordAiCache,
+  sanitizeAiCompletion,
+  storeHostInlineAiCache,
+  storeHostWordAiCache,
+  type HostInlineAiCacheEntry,
+  type HostWordAiCacheEntry,
+} from '../src/host/routes.js'
+import {
+  lookupClientInlineAiCache,
+  lookupClientWordAiCache,
+  preserveWordCase,
+  storeClientInlineAiCache,
+  storeClientWordAiCache,
+  type ClientInlineAiCacheEntry,
+  type ClientWordAiCacheEntry,
+} from '../src/client/editor/LatexCodeEditor.js'
 import { LATEX_WORKSHOP_CSS } from '../src/client/styles.js'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const PLUGIN_ROOT = path.resolve(__dirname, '..')
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
@@ -106,5 +126,200 @@ describe('English word completion (Dictionary + AI), ECDICT parser & mid-word AI
     expect(LATEX_WORKSHOP_CSS).toContain('.cm-completionIcon-word')
     expect(LATEX_WORKSHOP_CSS).toContain('.cm-completionIcon-aiword')
     expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-dict-card')
+  })
+
+  it('bundles compressed ECDICT (<10MB) inside assets/data and serves 50k+ words offline out of the box', () => {
+    const bundledPath = path.join(PLUGIN_ROOT, 'assets', 'data', 'ecdict-index.tsv.gz')
+    expect(fs.existsSync(bundledPath)).toBe(true)
+    const sizeBytes = fs.statSync(bundledPath).size
+    expect(sizeBytes).toBeGreaterThan(1_000_000)
+    expect(sizeBytes).toBeLessThan(10 * 1024 * 1024)
+
+    const dshHome = makeTempDir('dsh-dict-bundled-')
+    const svc = new WordDictionaryService(dshHome, path.join(PLUGIN_ROOT, 'assets', 'data'))
+    const status = svc.getStatus()
+    expect(status.installed).toBe(true)
+    expect(status.bundled).toBe(true)
+    expect(status.source).toBe('ecdict')
+    expect(status.wordCount).toBeGreaterThan(50_000)
+
+    const academic = svc.lookup('howev', 5)
+    expect(academic.source).toBe('ecdict')
+    expect(academic.items[0]?.word).toBe('however')
+
+    // Non-academic general word should also resolve immediately from bundled ECDICT
+    const general = svc.lookup('umbr', 5)
+    expect(general.items.some(i => i.word === 'umbrella')).toBe(true)
+  })
+
+  it('recovers valid AI word suggestions from wrapped objects, truncated JSON, and plain text lists', () => {
+    const wrapped = JSON.stringify({
+      words: [
+        { word: 'however', phonetic: 'haʊˈevər', translation: 'adv. 然而' },
+        { word: 'hover', phonetic: 'ˈhʌvər', translation: 'v. 盘旋；悬停' },
+      ],
+    })
+    expect(parseAiWordSuggestions(wrapped, 5).map(i => i.word)).toEqual(['however', 'hover'])
+
+    // Truncated mid-array JSON (e.g. hit maxTokens before closing ])
+    const truncated =
+      '[{"word":"however","phonetic":"haʊˈevər","translation":"adv. 然而"},{"word":"howsoever","translation":"adv. 无论如何"},{"word":"hov'
+    expect(parseAiWordSuggestions(truncated, 5).map(i => i.word)).toEqual(['however', 'howsoever'])
+
+    // Numbered plain-text fallback
+    const plain = '1. however (/haʊˈevər/) - adv. 然而；但是\n2. hover - v. 悬停'
+    const parsedPlain = parseAiWordSuggestions(plain, 5)
+    expect(parsedPlain.map(i => i.word)).toEqual(['however', 'hover'])
+    expect(parsedPlain[0]?.phonetic).toBe('haʊˈevər')
+    expect(parsedPlain[0]?.translation).toContain('然而')
+  })
+
+  it('supports dedicated Word AI model config and hits client + host context caches with prefix filtering', () => {
+    expect(DEFAULT_CONFIG['dsh.completion.dictionary.ai.provider']).toBe('')
+    expect(DEFAULT_CONFIG['dsh.completion.dictionary.ai.model']).toBe('')
+
+    const clientCache = new Map<string, ClientWordAiCacheEntry>()
+    const items = [
+      { word: 'however', translation: 'adv. 然而', tag: 'AI' },
+      { word: 'hover', translation: 'v. 悬停', tag: 'AI' },
+    ]
+    storeClientWordAiCache(clientCache, {
+      modelKey: 'openai::gpt-4o-mini',
+      lang: 'zh',
+      beforeWord: 'Our method outperforms baselines. ',
+      afterWord: ' the variance remains small.',
+      typedLower: 'how',
+      items,
+    })
+
+    // Exact hit
+    const exact = lookupClientWordAiCache(clientCache, {
+      modelKey: 'openai::gpt-4o-mini',
+      lang: 'zh',
+      beforeWord: 'Our method outperforms baselines. ',
+      afterWord: ' the variance remains small.',
+      typedLower: 'how',
+    })
+    expect(exact?.kind).toBe('exact')
+    expect(exact?.items).toHaveLength(2)
+
+    // Prefix continuation hit (same context, longer prefix narrows candidates at 0ms)
+    const prefixHit = lookupClientWordAiCache(clientCache, {
+      modelKey: 'openai::gpt-4o-mini',
+      lang: 'zh',
+      beforeWord: 'Our method outperforms baselines. ',
+      afterWord: ' the variance remains small.',
+      typedLower: 'howe',
+    })
+    expect(prefixHit?.kind).toBe('prefix')
+    expect(prefixHit?.items.map(i => i.word)).toEqual(['however'])
+
+    // Different model key isolates cache
+    expect(
+      lookupClientWordAiCache(clientCache, {
+        modelKey: 'deepseek::deepseek-chat',
+        lang: 'zh',
+        beforeWord: 'Our method outperforms baselines. ',
+        afterWord: ' the variance remains small.',
+        typedLower: 'how',
+      }),
+    ).toBeNull()
+
+    // Host cache exact + prefix match
+    const hostCache = new Map<string, HostWordAiCacheEntry>()
+    storeHostWordAiCache(hostCache, {
+      modelKey: 'openai::gpt-4o-mini',
+      lang: 'zh',
+      beforeTail: 'Our method outperforms baselines. ',
+      afterHead: ' the variance remains small.',
+      typedLower: 'how',
+      items,
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+    })
+    const hostHit = lookupHostWordAiCache(hostCache, {
+      modelKey: 'openai::gpt-4o-mini',
+      lang: 'zh',
+      beforeTail: 'Our method outperforms baselines. ',
+      afterHead: ' the variance remains small.',
+      typedLower: 'howev',
+    })
+    expect(hostHit?.kind).toBe('prefix')
+    expect(hostHit?.items.map(i => i.word)).toEqual(['however'])
+  })
+
+  it('hits Tab AI context cache on exact match, prefix continuation, and suppresses re-prediction on exact exhaustion', () => {
+    const clientCache = new Map<string, ClientInlineAiCacheEntry>()
+    const hostCache = new Map<string, HostInlineAiCacheEntry>()
+
+    const basePrefix = 'We study active perception. How'
+    const suffix = '\n\\end{abstract}'
+    const completion = 'ever, our method remains robust.'
+
+    storeClientInlineAiCache(clientCache, {
+      modelKey: 'deepseek::deepseek-chat',
+      prefix: basePrefix,
+      suffix,
+      completion,
+    })
+    storeHostInlineAiCache(hostCache, {
+      modelKey: 'deepseek::deepseek-chat',
+      prefix: basePrefix,
+      suffix,
+      completion,
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+    })
+
+    // Exact context hit
+    expect(
+      lookupClientInlineAiCache(clientCache, { modelKey: 'deepseek::deepseek-chat', prefix: basePrefix, suffix }),
+    ).toEqual({ kind: 'exact', completion })
+
+    // User types "ev" matching AI prediction -> 0ms continuation slice, zero API call
+    expect(
+      lookupClientInlineAiCache(clientCache, { modelKey: 'deepseek::deepseek-chat', prefix: `${basePrefix}ev`, suffix }),
+    ).toEqual({ kind: 'continuation', completion: 'er, our method remains robust.' })
+    expect(
+      lookupHostInlineAiCache(hostCache, { modelKey: 'deepseek::deepseek-chat', prefix: `${basePrefix}ev`, suffix }),
+    ).toMatchObject({ kind: 'continuation', completion: 'er, our method remains robust.' })
+
+    // User finishes typing the exact full AI prediction -> exhausted (no re-prediction until new content)
+    expect(
+      lookupClientInlineAiCache(clientCache, {
+        modelKey: 'deepseek::deepseek-chat',
+        prefix: `${basePrefix}${completion}`,
+        suffix,
+      }),
+    ).toEqual({ kind: 'exhausted', completion: '' })
+    expect(
+      lookupHostInlineAiCache(hostCache, {
+        modelKey: 'deepseek::deepseek-chat',
+        prefix: `${basePrefix}${completion}`,
+        suffix,
+      }),
+    ).toMatchObject({ kind: 'exhausted', completion: '' })
+
+    // User types genuinely new text after the prediction -> cache miss, ready for new prediction
+    expect(
+      lookupClientInlineAiCache(clientCache, {
+        modelKey: 'deepseek::deepseek-chat',
+        prefix: `${basePrefix}${completion} Next`,
+        suffix,
+      }),
+    ).toBeNull()
+  })
+
+  it('keeps lintGutter permanently mounted with fixed width so compilation diagnostics never shift editor width', () => {
+    const editorSrc = fs.readFileSync(
+      path.join(PLUGIN_ROOT, 'src', 'client', 'editor', 'LatexCodeEditor.tsx'),
+      'utf-8',
+    )
+    expect(editorSrc).toContain('lintGutter(),')
+    expect(editorSrc).not.toContain('lintGutterCompartment')
+    expect(editorSrc).toContain("minWidth: '12px'")
+    expect(editorSrc).toContain("maxWidth: '12px'")
+    expect(editorSrc).toContain('onDocChange: true')
+    expect(editorSrc).toContain('matchedPrevGhost')
   })
 })

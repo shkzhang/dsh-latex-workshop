@@ -15,6 +15,7 @@ import type {
   AnnotationAuthor,
   AnnotationCategory,
   AnnotationStatus,
+  DictionaryWordEntry,
   DshModelGroup,
   HtmlSyncAnchor,
   LatexWorkshopConfig,
@@ -91,6 +92,194 @@ export interface HostRouteDeps {
   dshLlm?: DshLlmBridge
 }
 
+const AI_CACHE_TTL_MS = 10 * 60_000
+const MAX_WORD_AI_CACHE = 160
+const MAX_INLINE_AI_CACHE = 120
+
+export interface HostWordAiCacheEntry {
+  modelKey: string
+  lang: string
+  beforeTail: string
+  afterHead: string
+  typedLower: string
+  items: DictionaryWordEntry[]
+  provider?: string
+  model?: string
+  at: number
+}
+
+export interface HostInlineAiCacheEntry {
+  modelKey: string
+  prefixTail: string
+  suffixHead: string
+  completion: string
+  provider?: string
+  model?: string
+  at: number
+}
+
+function normalizeContextSlice(raw: string): string {
+  return raw.replace(/\r\n/g, '\n')
+}
+
+export function lookupHostWordAiCache(
+  cache: Map<string, HostWordAiCacheEntry>,
+  query: { modelKey: string; lang: string; beforeTail: string; afterHead: string; typedLower: string },
+  now = Date.now(),
+): { items: DictionaryWordEntry[]; provider?: string; model?: string; kind: 'exact' | 'prefix' } | null {
+  const exactKey = `${query.modelKey}|${query.lang}|${query.beforeTail}<<|>>${query.afterHead}|${query.typedLower}`
+  const exact = cache.get(exactKey)
+  if (exact) {
+    if (now - exact.at <= AI_CACHE_TTL_MS) {
+      return { items: exact.items, provider: exact.provider, model: exact.model, kind: 'exact' }
+    }
+    cache.delete(exactKey)
+  }
+
+  // Prefix-continuation match: same surrounding context, shorter cached prefix whose candidates still match typedLower
+  let bestEntry: HostWordAiCacheEntry | null = null
+  let bestMatches: DictionaryWordEntry[] = []
+  for (const [k, entry] of cache) {
+    if (now - entry.at > AI_CACHE_TTL_MS) {
+      cache.delete(k)
+      continue
+    }
+    if (
+      entry.modelKey !== query.modelKey ||
+      entry.lang !== query.lang ||
+      entry.beforeTail !== query.beforeTail ||
+      entry.afterHead !== query.afterHead
+    ) {
+      continue
+    }
+    if (query.typedLower.length > entry.typedLower.length && query.typedLower.startsWith(entry.typedLower)) {
+      const matched = entry.items.filter(it => it.word.toLowerCase().startsWith(query.typedLower))
+      if (matched.length > 0 && (!bestEntry || entry.typedLower.length > bestEntry.typedLower.length)) {
+        bestEntry = entry
+        bestMatches = matched
+      }
+    }
+  }
+  if (bestEntry && bestMatches.length > 0) {
+    return {
+      items: bestMatches,
+      provider: bestEntry.provider,
+      model: bestEntry.model,
+      kind: 'prefix',
+    }
+  }
+  return null
+}
+
+export function storeHostWordAiCache(
+  cache: Map<string, HostWordAiCacheEntry>,
+  entry: Omit<HostWordAiCacheEntry, 'at'>,
+  now = Date.now(),
+): void {
+  const key = `${entry.modelKey}|${entry.lang}|${entry.beforeTail}<<|>>${entry.afterHead}|${entry.typedLower}`
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, { ...entry, at: now })
+  while (cache.size > MAX_WORD_AI_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+    else break
+  }
+}
+
+export function lookupHostInlineAiCache(
+  cache: Map<string, HostInlineAiCacheEntry>,
+  query: { modelKey: string; prefix: string; suffix: string },
+  now = Date.now(),
+): {
+  kind: 'exact' | 'continuation' | 'exhausted'
+  completion: string
+  provider?: string
+  model?: string
+} | null {
+  const prefixNorm = normalizeContextSlice(query.prefix)
+  const suffixHead = normalizeContextSlice(query.suffix).slice(0, 80)
+  const prefixTail = prefixNorm.slice(-200)
+  const exactKey = `${query.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  const exact = cache.get(exactKey)
+  if (exact) {
+    if (now - exact.at <= AI_CACHE_TTL_MS) {
+      return {
+        kind: 'exact',
+        completion: exact.completion,
+        provider: exact.provider,
+        model: exact.model,
+      }
+    }
+    cache.delete(exactKey)
+  }
+
+  // Continuation match: user typed `delta` matching the beginning of a cached completion for the same suffix
+  let best: { kind: 'continuation' | 'exhausted'; completion: string; provider?: string; model?: string; score: number } | null = null
+  for (const [k, entry] of cache) {
+    if (now - entry.at > AI_CACHE_TTL_MS) {
+      cache.delete(k)
+      continue
+    }
+    if (entry.modelKey !== query.modelKey || entry.suffixHead !== suffixHead || !entry.completion) {
+      continue
+    }
+    const maxDelta = Math.min(entry.completion.length, prefixNorm.length)
+    for (let deltaLen = 1; deltaLen <= maxDelta; deltaLen++) {
+      const delta = prefixNorm.slice(prefixNorm.length - deltaLen)
+      if (!entry.completion.startsWith(delta)) continue
+      const basePrefix = prefixNorm.slice(0, prefixNorm.length - deltaLen)
+      if (basePrefix.slice(-200) === entry.prefixTail) {
+        const remaining = entry.completion.slice(deltaLen)
+        const kind = remaining.length > 0 ? 'continuation' : 'exhausted'
+        const score = entry.at + deltaLen * 10
+        if (!best || score > best.score) {
+          best = {
+            kind,
+            completion: remaining,
+            provider: entry.provider,
+            model: entry.model,
+            score,
+          }
+        }
+      }
+    }
+  }
+  return best
+    ? { kind: best.kind, completion: best.completion, provider: best.provider, model: best.model }
+    : null
+}
+
+export function storeHostInlineAiCache(
+  cache: Map<string, HostInlineAiCacheEntry>,
+  entry: { modelKey: string; prefix: string; suffix: string; completion: string; provider?: string; model?: string },
+  now = Date.now(),
+): void {
+  if (!entry.completion) return
+  const prefixTail = normalizeContextSlice(entry.prefix).slice(-200)
+  const suffixHead = normalizeContextSlice(entry.suffix).slice(0, 80)
+  const key = `${entry.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, {
+    modelKey: entry.modelKey,
+    prefixTail,
+    suffixHead,
+    completion: entry.completion,
+    provider: entry.provider,
+    model: entry.model,
+    at: now,
+  })
+  while (cache.size > MAX_INLINE_AI_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+    else break
+  }
+}
+
+interface HostAiCaches {
+  wordAi: Map<string, HostWordAiCacheEntry>
+  inlineAi: Map<string, HostInlineAiCacheEntry>
+}
+
 export function mountHostRoutes(deps: HostRouteDeps): {
   broadcast: (event: WsServerEvent) => void
   dispose: () => void
@@ -99,6 +288,10 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   const resolvedDeps: HostRouteDeps & { dictionaryService: WordDictionaryService } = {
     ...deps,
     dictionaryService: deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME),
+  }
+  const aiCaches: HostAiCaches = {
+    wordAi: new Map(),
+    inlineAi: new Map(),
   }
   const wss = new WebSocketServer({ noServer: true })
   const clients = new Map<WebSocket, { workspace?: string }>()
@@ -181,7 +374,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     path: ROUTE_PREFIX,
     handler: async (req, res) => {
       try {
-        await handleHttp(req, res, resolvedDeps, broadcast)
+        await handleHttp(req, res, resolvedDeps, broadcast, aiCaches)
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         sendJson(res, 500, { error: message })
@@ -207,6 +400,7 @@ async function handleHttp(
   res: ServerResponse,
   deps: HostRouteDeps,
   broadcast: (event: WsServerEvent) => void,
+  aiCaches: HostAiCaches,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const pathname = url.pathname
@@ -656,6 +850,8 @@ async function handleHttp(
       workspace?: string
       prefix?: string
       context?: string
+      beforeContext?: string
+      afterContext?: string
       lang?: string
       limit?: number
     }>(req)
@@ -668,20 +864,64 @@ async function handleHttp(
       return sendJson(res, 200, { items: [], source: 'ai', unavailable: true })
     }
     const maxItems = Math.max(3, Math.min(10, body.limit ?? 7))
-    const contextSnippet = (body.context ?? '').slice(-320).trim()
-    const isEn = body.lang === 'en'
+    const langKey = body.lang === 'en' ? 'en' : 'zh'
+    const isEn = langKey === 'en'
+
+    // Separate model config for Word Completion AI (falls back to Tab AI model if unset, then Auto)
+    const configuredProvider =
+      cfg['dsh.completion.dictionary.ai.provider'] ||
+      cfg['dsh.completion.ai.provider'] ||
+      ''
+    const configuredModel =
+      cfg['dsh.completion.dictionary.ai.model'] ||
+      cfg['dsh.completion.ai.model'] ||
+      ''
+    const modelKey = `${configuredProvider}::${configuredModel}`
+
+    const beforeTail = normalizeContextSlice(
+      typeof body.beforeContext === 'string'
+        ? body.beforeContext
+        : (body.context ?? ''),
+    ).slice(-180)
+    const afterHead = normalizeContextSlice(
+      typeof body.afterContext === 'string' ? body.afterContext : '',
+    ).slice(0, 80)
+    const typedLower = typed.toLowerCase()
+
+    const cached = lookupHostWordAiCache(aiCaches.wordAi, {
+      modelKey,
+      lang: langKey,
+      beforeTail,
+      afterHead,
+      typedLower,
+    })
+    if (cached) {
+      return sendJson(res, 200, {
+        items: cached.items.slice(0, maxItems),
+        source: 'ai',
+        provider: cached.provider,
+        model: cached.model,
+        cached: true,
+      })
+    }
+
+    const contextSnippet = (
+      typeof body.context === 'string' && body.context.trim()
+        ? body.context
+        : `${beforeTail}[${typed}]${afterHead}`
+    ).slice(-320).trim()
     const system = isEn
       ? [
           'You are a fast academic writing word-completion assistant.',
-          'Given surrounding context and the partial or possibly misspelled letters the author is typing, provide 5-8 best candidate English words with concise meanings.',
-          'Output ONLY a strict JSON array with no markdown fences or extra text:',
-          '[{"word":"however","phonetic":"haʊˈevə(r)","translation":"adv. nevertheless; on the other hand","definition":"used to introduce a contrasting statement"}]',
+          'Given surrounding context and the partial or possibly misspelled letters the author is typing, provide 5-7 best candidate English words with concise meanings.',
+          'Output ONLY a compact JSON array with no markdown fences or extra text:',
+          '[{"word":"however","phonetic":"haʊˈevər","translation":"adv. nevertheless; on the other hand"}]',
         ].join('\n')
       : [
-          '你是一个学术写作单词补全助手，你需要协助作者快速写作。',
-          '你的任务是根据上下文给出用户正在输入的单词备选补全（用户可能只输入了单词的一部分，也可能有拼写错误或字母颠倒），请提供 5-8 个最贴合语境的备选英文单词并附上简明音标与中英文释义。',
-          '严格只输出 JSON 数组，不要输出任何额外解释或代码块标记，格式如下：',
-          '[{"word":"however","phonetic":"haʊˈevə(r)","translation":"adv. 然而；但是","definition":"used to introduce a contrasting statement"}]',
+          '你是一个补全助手，你需要协助作者快速写作。',
+          '你当前的任务是根据上下文给出用户正在输入的单词备选补全，用户可能输入了单词的一个部分，也可能有错误的字母，你需要提供 5-7 个备选英文单词并附上简明音标与中文释义。',
+          '严格只输出紧凑 JSON 数组，不要输出多余说明或代码块标记，格式如下：',
+          '[{"word":"however","phonetic":"haʊˈevər","translation":"adv. 然而；但是"}]',
         ].join('\n')
     const userText = [
       `用户输入附近的上下文【${contextSnippet || '(无)'}】`,
@@ -691,22 +931,35 @@ async function handleHttp(
     const ac = new AbortController()
     const onClose = () => ac.abort()
     req.on('close', onClose)
-    const timer = setTimeout(() => ac.abort(), 12000)
+    const timer = setTimeout(() => ac.abort(), 16000)
     try {
       const resp = await deps.dshLlm.runPrompt({
-        provider: cfg['dsh.completion.ai.provider'] || undefined,
-        model: cfg['dsh.completion.ai.model'] || undefined,
+        provider: configuredProvider || undefined,
+        model: configuredModel || undefined,
         system,
         userText,
-        maxTokens: 320,
+        maxTokens: 700,
         signal: ac.signal,
       })
       const items = parseAiWordSuggestions(resp.text, maxItems)
+      if (items.length > 0) {
+        storeHostWordAiCache(aiCaches.wordAi, {
+          modelKey,
+          lang: langKey,
+          beforeTail,
+          afterHead,
+          typedLower,
+          items,
+          provider: resp.provider,
+          model: resp.model,
+        })
+      }
       return sendJson(res, 200, {
         items,
         source: 'ai',
         provider: resp.provider,
         model: resp.model,
+        cached: false,
       })
     } catch (err) {
       if (ac.signal.aborted) {
@@ -733,6 +986,7 @@ async function handleHttp(
       line?: number
       column?: number
       stream?: boolean
+      immediate?: boolean
     }>(req)
     const cfg = deps.configStore.getConfig(body.workspace)
     if (!cfg['dsh.completion.ai.enabled']) {
@@ -749,6 +1003,41 @@ async function handleHttp(
     const prefix = rawPrefix.slice(-3200)
     const suffix = rawSuffix.slice(0, 1000)
     const fileLabel = body.file ? path.basename(body.file) : 'document.tex'
+    const configuredProvider = cfg['dsh.completion.ai.provider'] || ''
+    const configuredModel = cfg['dsh.completion.ai.model'] || ''
+    const modelKey = `${configuredProvider}::${configuredModel}`
+
+    // Host-side context cache lookup (exact hit, prefix-continuation slice, or exact-match suppression)
+    const cachedInline = lookupHostInlineAiCache(aiCaches.inlineAi, { modelKey, prefix, suffix })
+    if (cachedInline) {
+      if (cachedInline.kind === 'exhausted' && !body.immediate) {
+        if (body.stream) {
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' })
+          res.end(`${JSON.stringify({ completion: '', provider: cachedInline.provider, model: cachedInline.model, cached: true, matchedExact: true, done: true })}\n`)
+          return
+        }
+        return sendJson(res, 200, {
+          completion: '',
+          provider: cachedInline.provider,
+          model: cachedInline.model,
+          cached: true,
+          matchedExact: true,
+        })
+      }
+      if (cachedInline.completion) {
+        if (body.stream) {
+          res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' })
+          res.end(`${JSON.stringify({ completion: cachedInline.completion, provider: cachedInline.provider, model: cachedInline.model, cached: true, done: true })}\n`)
+          return
+        }
+        return sendJson(res, 200, {
+          completion: cachedInline.completion,
+          provider: cachedInline.provider,
+          model: cachedInline.model,
+          cached: true,
+        })
+      }
+    }
 
     const system = [
       'You are a fast, high-precision inline LaTeX paper autocomplete engine (like GitHub Copilot / Cursor Tab).',
@@ -782,12 +1071,12 @@ async function handleHttp(
       })
       let rawAcc = ''
       let lastSent = ''
-      let usedProvider = cfg['dsh.completion.ai.provider'] || ''
-      let usedModel = cfg['dsh.completion.ai.model'] || ''
+      let usedProvider = configuredProvider
+      let usedModel = configuredModel
       try {
         for await (const chunk of deps.dshLlm.streamPrompt({
-          provider: cfg['dsh.completion.ai.provider'] || undefined,
-          model: cfg['dsh.completion.ai.model'] || undefined,
+          provider: configuredProvider || undefined,
+          model: configuredModel || undefined,
           system,
           userText,
           maxTokens: 180,
@@ -809,6 +1098,16 @@ async function handleHttp(
           }
         }
         const finalClean = sanitizeAiCompletion(rawAcc, prefix, suffix, false)
+        if (finalClean) {
+          storeHostInlineAiCache(aiCaches.inlineAi, {
+            modelKey,
+            prefix,
+            suffix,
+            completion: finalClean,
+            provider: usedProvider,
+            model: usedModel,
+          })
+        }
         if (!res.writableEnded) {
           res.write(`${JSON.stringify({ completion: finalClean, provider: usedProvider, model: usedModel, done: true })}\n`)
           res.end()
@@ -833,18 +1132,29 @@ async function handleHttp(
 
     try {
       const resp = await deps.dshLlm.runPrompt({
-        provider: cfg['dsh.completion.ai.provider'] || undefined,
-        model: cfg['dsh.completion.ai.model'] || undefined,
+        provider: configuredProvider || undefined,
+        model: configuredModel || undefined,
         system,
         userText,
         maxTokens: 180,
         signal: ac.signal,
       })
       const completion = sanitizeAiCompletion(resp.text, prefix, suffix)
+      if (completion) {
+        storeHostInlineAiCache(aiCaches.inlineAi, {
+          modelKey,
+          prefix,
+          suffix,
+          completion,
+          provider: resp.provider,
+          model: resp.model,
+        })
+      }
       return sendJson(res, 200, {
         completion,
         provider: resp.provider,
         model: resp.model,
+        cached: false,
       })
     } catch (err) {
       if (ac.signal.aborted) {

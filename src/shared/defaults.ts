@@ -269,6 +269,8 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'dsh.agentTools.enabled': true,
   'dsh.completion.dictionary.enabled': true,
   'dsh.completion.dictionary.source': 'dictionary',
+  'dsh.completion.dictionary.ai.provider': '',
+  'dsh.completion.dictionary.ai.model': '',
   'dsh.completion.ai.enabled': false,
   'dsh.completion.ai.provider': '',
   'dsh.completion.ai.model': '',

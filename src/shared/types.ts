@@ -145,6 +145,8 @@ export interface LatexWorkshopConfig {
   'dsh.agentTools.enabled': boolean
   'dsh.completion.dictionary.enabled': boolean
   'dsh.completion.dictionary.source': WordCompletionSource
+  'dsh.completion.dictionary.ai.provider': string
+  'dsh.completion.dictionary.ai.model': string
   'dsh.completion.ai.enabled': boolean
   'dsh.completion.ai.provider': string
   'dsh.completion.ai.model': string
@@ -312,6 +314,9 @@ export interface DictionaryWordEntry {
 
 export interface DictionaryStatus {
   installed: boolean
+  bundled?: boolean
+  bundledWordCount?: number
+  bundledBytes?: number
   source: 'builtin' | 'ecdict'
   wordCount: number
   builtinCount: number

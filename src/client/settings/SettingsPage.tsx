@@ -1107,18 +1107,22 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
 
               {(config['dsh.completion.dictionary.source'] ?? 'dictionary') === 'dictionary' ? (
                 <SettingRow
-                  label={isZh ? '开源英汉词典扩展包（ECDICT）' : 'Open-Source Dictionary Pack (ECDICT)'}
+                  label={isZh ? '开源英汉词典（ECDICT）' : 'Open-Source Dictionary (ECDICT)'}
                   desc={isZh
-                    ? '内置核心学术词库开箱即用；可选一键下载 MIT 开源 ECDICT 完整英汉词典（6万+常用/四六级/雅思/托福/GRE/牛津词条，带音标与释义）。'
-                    : 'Built-in academic core dictionary works out of the box. Optionally download open-source ECDICT (MIT, 60k+ words with IPA & definitions).'}
+                    ? '插件已内置压缩版 MIT 开源 ECDICT 完整英汉词典（5.8万+ 常用/四六级/雅思/托福/GRE/牛津词条，仅 3.5 MB，开箱即用无需下载）；也支持按需在线更新。'
+                    : 'Full open-source ECDICT (MIT, 58k+ words, 3.5 MB compressed) is bundled directly inside the plugin and works offline out of the box.'}
                 >
                   <div className="dsh-lw-dict-card">
                     <div className="dsh-lw-dict-meta">
                       <span style={{ fontWeight: 600 }}>
                         {dictStatus?.installed
-                          ? (isZh
-                            ? `已安装 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB）`
-                            : `ECDICT installed (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB)`)
+                          ? (dictStatus.bundled
+                            ? (isZh
+                              ? `已内置完整 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(2)} MB）`
+                              : `Bundled ECDICT ready (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(2)} MB)`)
+                            : (isZh
+                              ? `已安装在线更新版 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB）`
+                              : `Updated ECDICT installed (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB)`))
                           : (isZh
                             ? `当前使用内置学术词库（${dictStatus?.builtinCount ?? 230} 词）`
                             : `Using built-in academic dictionary (${dictStatus?.builtinCount ?? 230} words)`)}
@@ -1159,7 +1163,7 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <button
                         type="button"
-                        className="dsh-lw-btn primary"
+                        className={`dsh-lw-btn ${dictStatus?.installed ? 'subtle' : 'primary'}`}
                         disabled={dictBusy || Boolean(dictStatus?.downloading)}
                         onClick={() => { void handleDownloadDictionary() }}
                       >
@@ -1168,11 +1172,11 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                           {dictStatus?.downloading
                             ? (isZh ? '下载中…' : 'Downloading…')
                             : dictStatus?.installed
-                              ? (isZh ? '重新下载更新' : 'Redownload')
+                              ? (isZh ? '在线更新词典' : 'Update Online')
                               : (isZh ? '下载开源词典 (ECDICT)' : 'Download ECDICT')}
                         </span>
                       </button>
-                      {dictStatus?.installed && !dictStatus.downloading ? (
+                      {dictStatus?.installed && !dictStatus.bundled && !dictStatus.downloading ? (
                         <button
                           type="button"
                           className="dsh-lw-btn subtle"
@@ -1180,13 +1184,85 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                           onClick={() => { void handleDeleteDictionary() }}
                         >
                           <Trash2 size={12} />
-                          <span>{isZh ? '移除扩展词典' : 'Remove'}</span>
+                          <span>{dictStatus.bundledWordCount ? (isZh ? '恢复内置词典' : 'Restore Bundled') : (isZh ? '移除扩展词典' : 'Remove')}</span>
                         </button>
                       ) : null}
                     </div>
                   </div>
                 </SettingRow>
-              ) : null}
+              ) : (
+                <SettingRow
+                  label={isZh ? '单词补全 AI 模型（独立配置）' : 'Word Completion AI Model'}
+                  desc={isZh
+                    ? '为「AI 单词补全」单独选择响应更快的 DSH 模型（带上下文缓存，同上下文瞬间命中）；留空则跟随 Tab 补全模型或自动选用首个可用模型。'
+                    : 'Choose a dedicated fast DSH model for AI word completion (with context caching). Leave empty to follow the Tab AI model or auto-select.'}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <select
+                      className="dsh-lw-sselect"
+                      style={{ minWidth: 220, maxWidth: 290 }}
+                      value={
+                        config['dsh.completion.dictionary.ai.provider'] && config['dsh.completion.dictionary.ai.model']
+                          ? `${config['dsh.completion.dictionary.ai.provider']}::${config['dsh.completion.dictionary.ai.model']}`
+                          : ''
+                      }
+                      onChange={e => {
+                        const val = e.target.value
+                        let provider = ''
+                        let model = ''
+                        if (val.includes('::')) {
+                          const idx = val.indexOf('::')
+                          provider = val.slice(0, idx)
+                          model = val.slice(idx + 2)
+                        }
+                        const next: LatexWorkshopConfig = {
+                          ...latestConfigRef.current,
+                          'dsh.completion.dictionary.ai.provider': provider,
+                          'dsh.completion.dictionary.ai.model': model,
+                        }
+                        latestConfigRef.current = next
+                        setConfig(next)
+                        void persistConfig(next)
+                      }}
+                    >
+                      <option value="">
+                        {dshModelsAvailable
+                          ? (isZh ? '跟随 Tab 补全模型 / 自动' : 'Follow Tab AI / Auto')
+                          : (isZh ? '未检测到可用 DSH 模型' : 'No DSH models available')}
+                      </option>
+                      {config['dsh.completion.dictionary.ai.provider'] &&
+                      config['dsh.completion.dictionary.ai.model'] &&
+                      !dshModels.some(
+                        g =>
+                          g.id === config['dsh.completion.dictionary.ai.provider'] &&
+                          g.models.some(m => m.id === config['dsh.completion.dictionary.ai.model']),
+                      ) ? (
+                        <option value={`${config['dsh.completion.dictionary.ai.provider']}::${config['dsh.completion.dictionary.ai.model']}`}>
+                          {config['dsh.completion.dictionary.ai.provider']} / {config['dsh.completion.dictionary.ai.model']}
+                        </option>
+                      ) : null}
+                      {dshModels.map(group => (
+                        <optgroup key={group.id} label={group.name}>
+                          {group.models.map(m => (
+                            <option key={`${group.id}::${m.id}`} value={`${group.id}::${m.id}`}>
+                              {m.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="dsh-lw-btn icon-only"
+                      disabled={modelsLoading}
+                      onClick={() => { void refreshDshModels(true) }}
+                      title={isZh ? '刷新 DSH 模型列表' : 'Refresh DSH models'}
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                  </div>
+                </SettingRow>
+              )}
             </>
           ) : null}
 
@@ -1202,15 +1278,13 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             />
           </SettingRow>
 
-          {(config['dsh.completion.ai.enabled'] ||
-            (config['dsh.completion.dictionary.enabled'] !== false &&
-              (config['dsh.completion.dictionary.source'] ?? 'dictionary') === 'ai')) ? (
+          {config['dsh.completion.ai.enabled'] ? (
             <>
               <SettingRow
-                label={isZh ? 'AI 补全模型（DSH 已配置模型）' : 'AI Completion Model (DSH)'}
+                label={isZh ? 'Tab 补全 AI 模型（DSH 已配置模型）' : 'Tab AI Completion Model (DSH)'}
                 desc={isZh
-                  ? '供 AI 虚影补全与「AI 单词补全」共同使用；直接复用 DeepSeek Harness 已配置的模型列表，留空则自动选用首个可用模型。'
-                  : 'Shared by AI inline ghost completion and AI word completion. Leave empty to use the first available DSH model.'}
+                  ? '供 Tab 虚影补全使用；直接复用 DeepSeek Harness 已配置的模型列表，留空则自动选用首个可用模型。'
+                  : 'Used for Tab inline ghost completion. Leave empty to use the first available DSH model.'}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <select

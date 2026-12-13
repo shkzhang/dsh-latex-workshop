@@ -9,6 +9,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import * as zlib from 'node:zlib'
 import type { DictionaryStatus, DictionaryWordEntry } from '../../shared/types.js'
 import { BUILTIN_ACADEMIC_DICTIONARY } from './academic-core-dict.js'
 
@@ -169,9 +170,12 @@ export class WordDictionaryService {
   private readonly dir: string
   private readonly indexPath: string
   private readonly metaPath: string
+  private readonly bundledIndexPath: string | null
   private readonly builtinEntries: StoredDictEntry[]
   private ecdictEntries: StoredDictEntry[] | null = null
   private loadedFromDisk = false
+  private loadedSource: 'downloaded' | 'bundled' | null = null
+  private bundledEntryCount = 0
   private meta: DictMetaFile | null = null
 
   private downloading = false
@@ -182,11 +186,14 @@ export class WordDictionaryService {
   private lastError: string | undefined
   private activeAbort: AbortController | null = null
 
-  constructor(dshHome?: string) {
+  constructor(dshHome?: string, bundledDataDir?: string) {
     const baseHome = dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
     this.dir = path.join(baseHome, 'dsh-latex-workshop', 'dictionaries')
     this.indexPath = path.join(this.dir, 'ecdict-index.tsv')
     this.metaPath = path.join(this.dir, 'meta.json')
+    this.bundledIndexPath = bundledDataDir
+      ? path.join(bundledDataDir, 'ecdict-index.tsv.gz')
+      : null
     this.builtinEntries = BUILTIN_ACADEMIC_DICTIONARY.map(item => ({
       lower: item.word.toLowerCase(),
       word: item.word,
@@ -197,6 +204,31 @@ export class WordDictionaryService {
       rank: item.rank ?? 500,
     }))
     this.readMetaFromDisk()
+  }
+
+  private hasBundledArchive(): boolean {
+    return Boolean(this.bundledIndexPath && fs.existsSync(this.bundledIndexPath))
+  }
+
+  private parseTsvText(raw: string): StoredDictEntry[] {
+    const lines = raw.split('\n')
+    const entries: StoredDictEntry[] = []
+    for (const line of lines) {
+      if (!line) continue
+      const parts = line.split('\t')
+      const word = parts[0]
+      if (!word) continue
+      entries.push({
+        lower: word.toLowerCase(),
+        word,
+        phonetic: parts[1] ?? '',
+        translation: restoreNewlines(parts[2] ?? ''),
+        definition: restoreNewlines(parts[3] ?? ''),
+        tag: parts[4] ?? '',
+        rank: Number.parseInt(parts[5] ?? '0', 10) || 0,
+      })
+    }
+    return entries
   }
 
   private readMetaFromDisk(): void {
@@ -217,57 +249,78 @@ export class WordDictionaryService {
   private ensureDiskIndexLoaded(): void {
     if (this.loadedFromDisk) return
     this.loadedFromDisk = true
-    if (!fs.existsSync(this.indexPath)) {
-      this.ecdictEntries = null
-      return
-    }
-    try {
-      const raw = fs.readFileSync(this.indexPath, 'utf-8')
-      const lines = raw.split('\n')
-      const entries: StoredDictEntry[] = []
-      for (const line of lines) {
-        if (!line) continue
-        const parts = line.split('\t')
-        const word = parts[0]
-        if (!word) continue
-        entries.push({
-          lower: word.toLowerCase(),
-          word,
-          phonetic: parts[1] ?? '',
-          translation: restoreNewlines(parts[2] ?? ''),
-          definition: restoreNewlines(parts[3] ?? ''),
-          tag: parts[4] ?? '',
-          rank: Number.parseInt(parts[5] ?? '0', 10) || 0,
-        })
+    if (fs.existsSync(this.indexPath)) {
+      try {
+        const raw = fs.readFileSync(this.indexPath, 'utf-8')
+        const entries = this.parseTsvText(raw)
+        if (entries.length > 0) {
+          this.ecdictEntries = entries
+          this.loadedSource = 'downloaded'
+          return
+        }
+      } catch {
+        // Fall through to bundled archive if downloaded file is corrupt.
       }
-      if (entries.length > 0) {
-        this.ecdictEntries = entries
-      }
-    } catch {
-      this.ecdictEntries = null
     }
+    if (this.bundledIndexPath && fs.existsSync(this.bundledIndexPath)) {
+      try {
+        const gz = fs.readFileSync(this.bundledIndexPath)
+        const raw = zlib.gunzipSync(gz).toString('utf-8')
+        const entries = this.parseTsvText(raw)
+        if (entries.length > 0) {
+          this.ecdictEntries = entries
+          this.bundledEntryCount = entries.length
+          this.loadedSource = 'bundled'
+          return
+        }
+      } catch {
+        // Ignore bundled read errors and fall back to built-in academic core.
+      }
+    }
+    this.ecdictEntries = null
+    this.loadedSource = null
   }
 
   getStatus(): DictionaryStatus {
-    const installed = fs.existsSync(this.indexPath)
+    const hasDownloaded = fs.existsSync(this.indexPath)
+    const hasBundled = this.hasBundledArchive()
+    const installed = hasDownloaded || hasBundled
+    let bundledBytes = 0
+    if (hasBundled && this.bundledIndexPath) {
+      try {
+        bundledBytes = fs.statSync(this.bundledIndexPath).size
+      } catch {
+        bundledBytes = 0
+      }
+    }
     let diskBytes = 0
-    if (installed) {
+    if (hasDownloaded) {
       try {
         diskBytes = fs.statSync(this.indexPath).size
       } catch {
         diskBytes = 0
       }
+    } else if (hasBundled) {
+      diskBytes = bundledBytes
+      if (!this.loadedFromDisk) {
+        this.ensureDiskIndexLoaded()
+      }
     }
-    const wordCount = installed
-      ? (this.ecdictEntries?.length ?? this.meta?.wordCount ?? 0)
-      : this.builtinEntries.length
+    const wordCount = hasDownloaded
+      ? (this.loadedSource === 'downloaded' && this.ecdictEntries ? this.ecdictEntries.length : (this.meta?.wordCount ?? 0))
+      : hasBundled
+        ? (this.bundledEntryCount || this.ecdictEntries?.length || 58199)
+        : this.builtinEntries.length
     return {
       installed,
+      bundled: hasBundled && !hasDownloaded,
+      bundledWordCount: hasBundled ? (this.bundledEntryCount || this.ecdictEntries?.length || 58199) : 0,
+      bundledBytes,
       source: installed ? 'ecdict' : 'builtin',
       wordCount,
       builtinCount: this.builtinEntries.length,
       diskBytes,
-      updatedAt: this.meta?.updatedAt,
+      updatedAt: hasDownloaded ? this.meta?.updatedAt : undefined,
       downloading: this.downloading,
       phase: this.downloading ? this.phase : (installed ? 'ready' : (this.lastError ? 'error' : 'idle')),
       downloadedBytes: this.downloadedBytes,
@@ -488,6 +541,7 @@ export class WordDictionaryService {
 
       this.meta = nextMeta
       this.ecdictEntries = topRanked
+      this.loadedSource = 'downloaded'
       this.loadedFromDisk = true
       this.parsedCount = topRanked.length
       this.phase = 'ready'
@@ -520,8 +574,9 @@ export class WordDictionaryService {
     this.parsedCount = 0
     this.lastError = undefined
     this.ecdictEntries = null
+    this.loadedSource = null
     this.meta = null
-    this.loadedFromDisk = true
+    this.loadedFromDisk = false
     for (const p of [this.indexPath, `${this.indexPath}.tmp`, this.metaPath]) {
       try {
         if (fs.existsSync(p)) fs.unlinkSync(p)
@@ -533,55 +588,173 @@ export class WordDictionaryService {
   }
 }
 
+function normalizeAiWordItem(rawItem: unknown, idx: number): DictionaryWordEntry | null {
+  if (!rawItem || typeof rawItem !== 'object') return null
+  const obj = rawItem as Record<string, unknown>
+  const word = (
+    (typeof obj.word === 'string' && obj.word) ||
+    (typeof obj.candidate === 'string' && obj.candidate) ||
+    (typeof obj.text === 'string' && obj.text) ||
+    ''
+  ).trim()
+  if (!word || !/^[a-zA-Z][a-zA-Z' -]{0,36}$/.test(word)) return null
+  const translation =
+    (typeof obj.translation === 'string' && obj.translation.trim()) ||
+    (typeof obj.meaning === 'string' && obj.meaning.trim()) ||
+    (typeof obj.explanation === 'string' && obj.explanation.trim()) ||
+    (typeof obj.zh === 'string' && obj.zh.trim()) ||
+    (typeof obj.definition === 'string' && obj.definition.trim()) ||
+    ''
+  const definition =
+    typeof obj.definition === 'string' && obj.definition.trim() !== translation
+      ? obj.definition.trim()
+      : (typeof obj.en === 'string' ? obj.en.trim() : undefined)
+  const phonetic = typeof obj.phonetic === 'string'
+    ? obj.phonetic.trim().replace(/^\/|\/$/g, '')
+    : (typeof obj.ipa === 'string' ? obj.ipa.trim().replace(/^\/|\/$/g, '') : undefined)
+  return {
+    word,
+    phonetic: phonetic || undefined,
+    translation,
+    definition: definition || undefined,
+    tag: 'AI',
+    rank: 1000 - idx * 10,
+  }
+}
+
+function extractBalancedJsonObjects(text: string): unknown[] {
+  const results: unknown[] = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+    } else if (ch === '}' && depth > 0) {
+      depth--
+      if (depth === 0 && start >= 0) {
+        const snippet = text.slice(start, i + 1)
+        try {
+          results.push(JSON.parse(snippet))
+        } catch {
+          // Ignore malformed individual object fragment.
+        }
+        start = -1
+      }
+    }
+  }
+  return results
+}
+
+function extractPlainTextWordSuggestions(raw: string, maxItems: number): DictionaryWordEntry[] {
+  const out: DictionaryWordEntry[] = []
+  const seen = new Set<string>()
+  const lines = raw.split(/\r?\n/)
+  for (const line of lines) {
+    const trimmed = line.trim().replace(/^(?:[-*•]|\d+[.)、])\s*/, '')
+    if (!trimmed) continue
+    const m = /^\*{0,2}([a-zA-Z][a-zA-Z'-]{1,32})\*{0,2}(?:\s*(?:\(|\[)?\/([^/\])]+)\/(?:\)|\])?)?\s*(?:[-–—:：|]\s*(.+))?$/.exec(trimmed)
+    if (!m) continue
+    const word = m[1]!.trim()
+    const key = word.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      word,
+      phonetic: m[2]?.trim() || undefined,
+      translation: (m[3] ?? '').trim(),
+      tag: 'AI',
+      rank: 1000 - out.length * 10,
+    })
+    if (out.length >= maxItems) break
+  }
+  return out
+}
+
 /**
- * Parses AI word-completion JSON output into clean DictionaryWordEntry items.
+ * Parses AI word-completion output into clean DictionaryWordEntry items.
+ * Resilient to markdown fences, wrapped JSON objects (`{"words":[...]}`),
+ * truncated JSON arrays, and numbered plain-text fallback lists.
  */
 export function parseAiWordSuggestions(raw: string, maxItems = 8): DictionaryWordEntry[] {
   if (!raw) return []
   let cleaned = raw.trim()
   const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fence?.[1]) cleaned = fence[1].trim()
-  const start = cleaned.indexOf('[')
-  const end = cleaned.lastIndexOf(']')
-  if (start >= 0 && end > start) {
-    cleaned = cleaned.slice(start, end + 1)
+  if (fence?.[1]) {
+    cleaned = fence[1].trim()
+  } else if (cleaned.startsWith('```')) {
+    // Handle truncated fenced block (opening ```json without closing ```)
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').trim()
   }
-  try {
-    const parsed = JSON.parse(cleaned) as unknown
-    if (!Array.isArray(parsed)) return []
-    const out: DictionaryWordEntry[] = []
-    const seen = new Set<string>()
-    for (const item of parsed) {
-      if (!item || typeof item !== 'object') continue
-      const obj = item as Record<string, unknown>
-      const word = typeof obj.word === 'string' ? obj.word.trim() : ''
-      if (!word || !/^[a-zA-Z][a-zA-Z' -]{0,36}$/.test(word)) continue
-      const key = word.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      const translation =
-        (typeof obj.translation === 'string' && obj.translation.trim()) ||
-        (typeof obj.meaning === 'string' && obj.meaning.trim()) ||
-        (typeof obj.zh === 'string' && obj.zh.trim()) ||
-        (typeof obj.definition === 'string' && obj.definition.trim()) ||
-        ''
-      const definition =
-        typeof obj.definition === 'string' && obj.definition.trim() !== translation
-          ? obj.definition.trim()
-          : (typeof obj.en === 'string' ? obj.en.trim() : undefined)
-      const phonetic = typeof obj.phonetic === 'string' ? obj.phonetic.trim().replace(/^\/|\/$/g, '') : undefined
-      out.push({
-        word,
-        phonetic: phonetic || undefined,
-        translation,
-        definition: definition || undefined,
-        tag: 'AI',
-        rank: 1000 - out.length * 10,
-      })
-      if (out.length >= maxItems) break
+
+  let candidateList: unknown[] = []
+  const tryParseJson = (src: string): unknown | null => {
+    try {
+      return JSON.parse(src)
+    } catch {
+      return null
     }
-    return out
-  } catch {
-    return []
   }
+
+  const parsedDirect = tryParseJson(cleaned)
+  if (Array.isArray(parsedDirect)) {
+    candidateList = parsedDirect
+  } else if (parsedDirect && typeof parsedDirect === 'object') {
+    const obj = parsedDirect as Record<string, unknown>
+    for (const key of ['words', 'candidates', 'suggestions', 'items', 'results', 'data']) {
+      if (Array.isArray(obj[key])) {
+        candidateList = obj[key] as unknown[]
+        break
+      }
+    }
+  }
+
+  if (candidateList.length === 0) {
+    const start = cleaned.indexOf('[')
+    const end = cleaned.lastIndexOf(']')
+    if (start >= 0 && end > start) {
+      const sliced = tryParseJson(cleaned.slice(start, end + 1))
+      if (Array.isArray(sliced)) {
+        candidateList = sliced
+      }
+    }
+  }
+
+  // Fallback 1: recover all complete JSON objects even if the trailing JSON array was truncated
+  if (candidateList.length === 0 && cleaned.includes('{')) {
+    candidateList = extractBalancedJsonObjects(cleaned)
+  }
+
+  const out: DictionaryWordEntry[] = []
+  const seen = new Set<string>()
+  for (const item of candidateList) {
+    const normalized = normalizeAiWordItem(item, out.length)
+    if (!normalized) continue
+    const key = normalized.word.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(normalized)
+    if (out.length >= maxItems) break
+  }
+
+  if (out.length > 0) return out
+  // Fallback 2: plain numbered/bulleted text lines
+  return extractPlainTextWordSuggestions(cleaned, maxItems)
 }

@@ -175,8 +175,10 @@ export function TexFileTab({
           }
           wordCompletionEnabled={state.config['dsh.completion.dictionary.enabled'] !== false}
           wordCompletionSource={state.config['dsh.completion.dictionary.source'] ?? 'dictionary'}
+          wordCompletionAiModelKey={`${state.config['dsh.completion.dictionary.ai.provider'] || state.config['dsh.completion.ai.provider'] || ''}::${state.config['dsh.completion.dictionary.ai.model'] || state.config['dsh.completion.ai.model'] || ''}`}
           aiCompletionEnabled={Boolean(state.config['dsh.completion.ai.enabled'])}
-          aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 450}
+          aiCompletionModelKey={`${state.config['dsh.completion.ai.provider'] || ''}::${state.config['dsh.completion.ai.model'] || ''}`}
+          aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 250}
           annotations={state.annotations.filter(a => a.file === filePath)}
           diagnostics={fileDiags}
           completions={state.completions}

@@ -100,7 +100,9 @@ export interface LatexCodeEditorProps {
   syncKeybinding?: 'ctrl-click' | 'double-click'
   wordCompletionEnabled?: boolean
   wordCompletionSource?: WordCompletionSource
+  wordCompletionAiModelKey?: string
   aiCompletionEnabled?: boolean
+  aiCompletionModelKey?: string
   aiCompletionDebounceMs?: number
   diagnostics: LatexDiagnostic[]
   completions: {
@@ -697,6 +699,150 @@ export interface AiTriggerCheckInput {
  * Prevents the jarring anti-pattern of firing completions immediately after Backspace/Delete,
  * Undo/Redo, large pastes, LaTeX command/reference autocomplete, or mid-word cursor positions.
  */
+export interface ClientWordAiCacheEntry {
+  modelKey: string
+  lang: PluginLang
+  beforeTail: string
+  afterHead: string
+  typedLower: string
+  items: DictionaryWordEntry[]
+}
+
+export interface ClientInlineAiCacheEntry {
+  modelKey: string
+  prefixTail: string
+  suffixHead: string
+  completion: string
+}
+
+export function lookupClientWordAiCache(
+  cache: Map<string, ClientWordAiCacheEntry>,
+  query: {
+    modelKey: string
+    lang: PluginLang
+    beforeWord: string
+    afterWord: string
+    typedLower: string
+  },
+): { items: DictionaryWordEntry[]; kind: 'exact' | 'prefix' } | null {
+  const beforeTail = query.beforeWord.slice(-180)
+  const afterHead = query.afterWord.slice(0, 80)
+  const exactKey = `${query.modelKey}|${query.lang}|${beforeTail}<<|>>${afterHead}|${query.typedLower}`
+  const exact = cache.get(exactKey)
+  if (exact) {
+    return { items: exact.items, kind: 'exact' }
+  }
+  let bestPrefixLen = -1
+  let bestMatches: DictionaryWordEntry[] | null = null
+  for (const entry of cache.values()) {
+    if (
+      entry.modelKey !== query.modelKey ||
+      entry.lang !== query.lang ||
+      entry.beforeTail !== beforeTail ||
+      entry.afterHead !== afterHead
+    ) {
+      continue
+    }
+    if (query.typedLower.length > entry.typedLower.length && query.typedLower.startsWith(entry.typedLower)) {
+      const matched = entry.items.filter(it => it.word.toLowerCase().startsWith(query.typedLower))
+      if (matched.length > 0 && entry.typedLower.length > bestPrefixLen) {
+        bestPrefixLen = entry.typedLower.length
+        bestMatches = matched
+      }
+    }
+  }
+  return bestMatches ? { items: bestMatches, kind: 'prefix' } : null
+}
+
+export function storeClientWordAiCache(
+  cache: Map<string, ClientWordAiCacheEntry>,
+  entry: {
+    modelKey: string
+    lang: PluginLang
+    beforeWord: string
+    afterWord: string
+    typedLower: string
+    items: DictionaryWordEntry[]
+  },
+  maxSize = 60,
+): void {
+  const beforeTail = entry.beforeWord.slice(-180)
+  const afterHead = entry.afterWord.slice(0, 80)
+  const key = `${entry.modelKey}|${entry.lang}|${beforeTail}<<|>>${afterHead}|${entry.typedLower}`
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, {
+    modelKey: entry.modelKey,
+    lang: entry.lang,
+    beforeTail,
+    afterHead,
+    typedLower: entry.typedLower,
+    items: entry.items,
+  })
+  while (cache.size > maxSize) {
+    const firstKey = cache.keys().next().value
+    if (firstKey !== undefined) cache.delete(firstKey)
+    else break
+  }
+}
+
+export function lookupClientInlineAiCache(
+  cache: Map<string, ClientInlineAiCacheEntry>,
+  query: { modelKey: string; prefix: string; suffix: string },
+): { kind: 'exact' | 'continuation' | 'exhausted'; completion: string } | null {
+  const prefixNorm = query.prefix.replace(/\r\n/g, '\n')
+  const suffixHead = query.suffix.replace(/\r\n/g, '\n').slice(0, 80)
+  const prefixTail = prefixNorm.slice(-200)
+  const exactKey = `${query.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  const exact = cache.get(exactKey)
+  if (exact && exact.completion) {
+    return { kind: 'exact', completion: exact.completion }
+  }
+
+  let best: { kind: 'continuation' | 'exhausted'; completion: string; deltaLen: number } | null = null
+  for (const entry of cache.values()) {
+    if (entry.modelKey !== query.modelKey || entry.suffixHead !== suffixHead || !entry.completion) {
+      continue
+    }
+    const maxDelta = Math.min(entry.completion.length, prefixNorm.length)
+    for (let deltaLen = 1; deltaLen <= maxDelta; deltaLen++) {
+      const delta = prefixNorm.slice(prefixNorm.length - deltaLen)
+      if (!entry.completion.startsWith(delta)) continue
+      const basePrefix = prefixNorm.slice(0, prefixNorm.length - deltaLen)
+      if (basePrefix.slice(-200) === entry.prefixTail) {
+        const remaining = entry.completion.slice(deltaLen)
+        const kind = remaining.length > 0 ? 'continuation' : 'exhausted'
+        if (!best || deltaLen > best.deltaLen) {
+          best = { kind, completion: remaining, deltaLen }
+        }
+      }
+    }
+  }
+  return best ? { kind: best.kind, completion: best.completion } : null
+}
+
+export function storeClientInlineAiCache(
+  cache: Map<string, ClientInlineAiCacheEntry>,
+  entry: { modelKey: string; prefix: string; suffix: string; completion: string },
+  maxSize = 80,
+): void {
+  if (!entry.completion) return
+  const prefixTail = entry.prefix.replace(/\r\n/g, '\n').slice(-200)
+  const suffixHead = entry.suffix.replace(/\r\n/g, '\n').slice(0, 80)
+  const key = `${entry.modelKey}|${prefixTail}<<|>>${suffixHead}`
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, {
+    modelKey: entry.modelKey,
+    prefixTail,
+    suffixHead,
+    completion: entry.completion,
+  })
+  while (cache.size > maxSize) {
+    const firstKey = cache.keys().next().value
+    if (firstKey !== undefined) cache.delete(firstKey)
+    else break
+  }
+}
+
 export function shouldAutoTriggerAiCompletion(input: AiTriggerCheckInput): boolean {
   if (input.immediate) {
     return input.prefix.trim().length > 0
@@ -756,7 +902,9 @@ export function LatexCodeEditor({
   syncKeybinding = 'ctrl-click',
   wordCompletionEnabled = true,
   wordCompletionSource = 'dictionary',
+  wordCompletionAiModelKey = '',
   aiCompletionEnabled = false,
+  aiCompletionModelKey = '',
   aiCompletionDebounceMs = 250,
   diagnostics,
   completions,
@@ -799,14 +947,16 @@ export function LatexCodeEditor({
   const langRef = useRef(lang)
   const wordCompEnabledRef = useRef(wordCompletionEnabled)
   const wordCompSourceRef = useRef(wordCompletionSource)
+  const wordAiModelKeyRef = useRef(wordCompletionAiModelKey)
   const wordDictCacheRef = useRef<Map<string, DictionaryWordEntry[]>>(new Map())
-  const wordAiCacheRef = useRef<Map<string, DictionaryWordEntry[]>>(new Map())
+  const wordAiCacheRef = useRef<Map<string, ClientWordAiCacheEntry>>(new Map())
   const activeCompletionKindRef = useRef<'latex' | 'word' | null>(null)
   const aiEnabledRef = useRef(aiCompletionEnabled)
+  const aiModelKeyRef = useRef(aiCompletionModelKey)
   const aiDebounceRef = useRef(aiCompletionDebounceMs)
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const aiAbortRef = useRef<AbortController | null>(null)
-  const aiCacheRef = useRef<Map<string, string>>(new Map())
+  const aiCacheRef = useRef<Map<string, ClientInlineAiCacheEntry>>(new Map())
   const aiTimerSeqRef = useRef(0)
   const aiFlightSeqRef = useRef(0)
   const aiErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -826,7 +976,6 @@ export function LatexCodeEditor({
   const wrapCompartment = useRef(new Compartment())
   const themeCompartment = useRef(new Compartment())
   const phrasesCompartment = useRef(new Compartment())
-  const lintGutterCompartment = useRef(new Compartment())
   const onViewStateChangeRef = useRef(onViewStateChange)
   const initialViewStateRef = useRef(initialViewState)
   const viewStateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -873,7 +1022,9 @@ export function LatexCodeEditor({
   langRef.current = lang
   wordCompEnabledRef.current = wordCompletionEnabled
   wordCompSourceRef.current = wordCompletionSource
+  wordAiModelKeyRef.current = wordCompletionAiModelKey
   aiEnabledRef.current = aiCompletionEnabled
+  aiModelKeyRef.current = aiCompletionModelKey
   aiDebounceRef.current = aiCompletionDebounceMs
   annotationsRef.current = annotations
   attentionRef.current = attentionHighlight
@@ -1082,17 +1233,30 @@ export function LatexCodeEditor({
           const source = wordCompSourceRef.current
           const curLang = langRef.current
           const ac = new AbortController()
-          context.addEventListener('abort', () => ac.abort())
+          // For AI mode, abort stale in-flight requests immediately on further typing so
+          // CodeMirror restarts cleanly for the latest prefix instead of blocking or discarding results.
+          context.addEventListener('abort', () => ac.abort(), source === 'ai' ? { onDocChange: true } : undefined)
 
           if (source === 'ai') {
-            const aroundStart = Math.max(0, wordFrom - 220)
-            const aroundEnd = Math.min(context.state.doc.length, context.pos + 100)
-            const ctxSnippet = `${context.state.sliceDoc(aroundStart, wordFrom)}[${typed}]${context.state.sliceDoc(context.pos, aroundEnd)}`
-            const aiCacheKey = `${typed.toLowerCase()}::${ctxSnippet.slice(-80)}`
-            let items = wordAiCacheRef.current.get(aiCacheKey)
+            const aroundStart = Math.max(0, wordFrom - 200)
+            const aroundEnd = Math.min(context.state.doc.length, context.pos + 80)
+            const beforeWord = context.state.sliceDoc(aroundStart, wordFrom)
+            const afterWord = context.state.sliceDoc(context.pos, aroundEnd)
+            const ctxSnippet = `${beforeWord}[${typed}]${afterWord}`
+            const typedLower = typed.toLowerCase()
+            const modelKey = wordAiModelKeyRef.current || aiModelKeyRef.current || ''
+
+            const cachedHit = lookupClientWordAiCache(wordAiCacheRef.current, {
+              modelKey,
+              lang: curLang,
+              beforeWord,
+              afterWord,
+              typedLower,
+            })
+            let items: DictionaryWordEntry[] | undefined = cachedHit?.items
             if (!items) {
               await new Promise<void>(resolve => {
-                const t = setTimeout(resolve, context.explicit ? 0 : 220)
+                const t = setTimeout(resolve, context.explicit ? 0 : 180)
                 ac.signal.addEventListener('abort', () => {
                   clearTimeout(t)
                   resolve()
@@ -1105,6 +1269,8 @@ export function LatexCodeEditor({
                     workspace: workspaceRef.current,
                     prefix: typed,
                     context: ctxSnippet,
+                    beforeContext: beforeWord,
+                    afterContext: afterWord,
                     lang: curLang,
                     limit: 7,
                   },
@@ -1113,11 +1279,14 @@ export function LatexCodeEditor({
                 if (ac.signal.aborted || context.aborted) return null
                 items = res.items ?? []
                 if (items.length > 0) {
-                  wordAiCacheRef.current.set(aiCacheKey, items)
-                  if (wordAiCacheRef.current.size > 40) {
-                    const firstKey = wordAiCacheRef.current.keys().next().value
-                    if (firstKey !== undefined) wordAiCacheRef.current.delete(firstKey)
-                  }
+                  storeClientWordAiCache(wordAiCacheRef.current, {
+                    modelKey,
+                    lang: curLang,
+                    beforeWord,
+                    afterWord,
+                    typedLower,
+                    items,
+                  })
                 }
               } catch {
                 return null
@@ -1273,15 +1442,28 @@ export function LatexCodeEditor({
         return
       }
 
-      // Instant 0ms LRU cache hit
-      const cacheKey = `${prefix.slice(-160)}<<|>>${suffix.slice(0, 80)}`
-      const cached = aiCacheRef.current.get(cacheKey)
+      // Instant 0ms context cache hit (exact match, prefix continuation, or exact-match suppression)
+      const activeModelKey = aiModelKeyRef.current || ''
+      const cached = lookupClientInlineAiCache(aiCacheRef.current, {
+        modelKey: activeModelKey,
+        prefix,
+        suffix,
+      })
       if (cached) {
-        view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: cached }) })
-        setAiStatus('active')
-        setAiErrorMsg(null)
-        updateAiAnchorFromView(view, snapPos, false)
-        return
+        if (cached.kind === 'exhausted' && !immediate) {
+          if (aiStatusRef.current !== 'idle') {
+            setAiStatus('idle')
+            setAiAnchor(null)
+          }
+          return
+        }
+        if (cached.completion) {
+          view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: cached.completion }) })
+          setAiStatus('active')
+          setAiErrorMsg(null)
+          updateAiAnchorFromView(view, snapPos, false)
+          return
+        }
       }
 
       const baseDelay = Math.max(120, Math.min(1800, aiDebounceRef.current || 220))
@@ -1321,14 +1503,27 @@ export function LatexCodeEditor({
         ) {
           return
         }
-        const fireCacheKey = `${firePrefix.slice(-160)}<<|>>${fireSuffix.slice(0, 80)}`
-        const fireCached = aiCacheRef.current.get(fireCacheKey)
+        const fireModelKey = aiModelKeyRef.current || ''
+        const fireCached = lookupClientInlineAiCache(aiCacheRef.current, {
+          modelKey: fireModelKey,
+          prefix: firePrefix,
+          suffix: fireSuffix,
+        })
         if (fireCached) {
-          activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: fireCached }) })
-          setAiStatus('active')
-          setAiErrorMsg(null)
-          updateAiAnchorFromView(activeView, firePos, false)
-          return
+          if (fireCached.kind === 'exhausted' && !immediate) {
+            if (aiStatusRef.current !== 'idle') {
+              setAiStatus('idle')
+              setAiAnchor(null)
+            }
+            return
+          }
+          if (fireCached.completion) {
+            activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: fireCached.completion }) })
+            setAiStatus('active')
+            setAiErrorMsg(null)
+            updateAiAnchorFromView(activeView, firePos, false)
+            return
+          }
         }
 
         if (aiAbortRef.current) {
@@ -1351,6 +1546,7 @@ export function LatexCodeEditor({
               suffix: fireSuffix,
               line: fireLine.number,
               column: firePos - fireLine.from,
+              immediate,
             },
             frame => {
               if (ac.signal.aborted || aiFlightSeqRef.current !== flightSeq) return
@@ -1371,6 +1567,11 @@ export function LatexCodeEditor({
                   setAiErrorMsg(null)
                   setAiAnchor(null)
                 }, 4000)
+                return
+              }
+              if (frame.matchedExact) {
+                setAiStatus('idle')
+                setAiAnchor(null)
                 return
               }
               if (!frame.completion) {
@@ -1415,12 +1616,12 @@ export function LatexCodeEditor({
               }
 
               if (frame.done && latestCompletion) {
-                const cache = aiCacheRef.current
-                cache.set(fireCacheKey, latestCompletion)
-                if (cache.size > 32) {
-                  const firstKey = cache.keys().next().value
-                  if (firstKey !== undefined) cache.delete(firstKey)
-                }
+                storeClientInlineAiCache(aiCacheRef.current, {
+                  modelKey: fireModelKey,
+                  prefix: firePrefix,
+                  suffix: fireSuffix,
+                  completion: latestCompletion,
+                })
               }
             },
             ac.signal,
@@ -1470,7 +1671,7 @@ export function LatexCodeEditor({
           icons: true,
           defaultKeymap: true,
         }),
-        lintGutterCompartment.current.of([]),
+        lintGutter(),
         todoHighlightPlugin,
         attentionField,
         annotationsField,
@@ -1751,12 +1952,18 @@ export function LatexCodeEditor({
             let insertedLength = 0
             let deletedLength = 0
             let changeCount = 0
+            let firstChangeFromA = -1
+            let firstChangeToA = -1
             update.changes.iterChanges((fA, tA, _fB, _tB, ins) => {
               changeCount++
               deletedLength += Math.max(0, tA - fA)
               const s = ins.toString()
               insertedLength += s.length
-              if (changeCount === 1) insertedText = s
+              if (changeCount === 1) {
+                insertedText = s
+                firstChangeFromA = fA
+                firstChangeToA = tA
+              }
             })
             const isDeleteOrUndo = update.transactions.some(
               tr =>
@@ -1782,11 +1989,34 @@ export function LatexCodeEditor({
               }
             }
 
-            // If speculative prefix-match kept ghost text alive, keep status active & track cursor!
+            // If user typed characters matching active ghost prediction (partially or completely),
+            // NEVER trigger a redundant AI re-prediction until user types genuinely new content!
+            const prevGhost = update.startState.field(ghostTextField, false)
             const currentGhost = update.state.field(ghostTextField, false)
+            const matchedPrevGhost = Boolean(
+              prevGhost &&
+              prevGhost.text &&
+              changeCount === 1 &&
+              deletedLength === 0 &&
+              firstChangeFromA === prevGhost.pos &&
+              firstChangeToA === prevGhost.pos &&
+              insertedText.length > 0 &&
+              prevGhost.text.startsWith(insertedText),
+            )
+
             if (currentGhost && currentGhost.text) {
+              if (aiTimerRef.current) {
+                clearTimeout(aiTimerRef.current)
+                aiTimerRef.current = null
+                aiTimerSeqRef.current++
+              }
               setAiStatus('active')
               updateAiAnchorFromView(update.view, currentGhost.pos)
+            } else if (matchedPrevGhost) {
+              // User just finished typing the exact end of the AI prediction — wait for new input!
+              cancelPendingAiCompletion(false)
+              setAiStatus('idle')
+              setAiAnchor(null)
             } else if (isDeleteOrUndo || (insertedLength === 0 && deletedLength > 0)) {
               cancelPendingAiCompletion(false)
             } else {
@@ -2008,9 +2238,6 @@ export function LatexCodeEditor({
       })
     }
     view.dispatch(setDiagnostics(view.state, items))
-    view.dispatch({
-      effects: lintGutterCompartment.current.reconfigure(items.length > 0 ? lintGutter() : []),
-    })
   }, [diagnostics, filePath])
 
   useEffect(() => {
@@ -2735,6 +2962,21 @@ function buildEditorTheme(fontSize: number, fontFamily = '') {
     },
     '.cm-gutter-lint': {
       width: '12px',
+      minWidth: '12px',
+      maxWidth: '12px',
+      flexShrink: '0',
+    },
+    '.cm-gutter-lint .cm-gutterElement': {
+      width: '12px',
+      minWidth: '12px',
+      padding: '0',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    '.cm-gutter-lint .cm-lint-marker': {
+      width: '10px',
+      height: '10px',
     },
     '.cm-activeLine': {
       backgroundColor: 'var(--lw-hover)',

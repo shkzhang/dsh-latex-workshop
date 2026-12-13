@@ -120,7 +120,7 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
       })
       for await (const chunk of stream) {
         if (opts.signal?.aborted) break
-        if (chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+        if (chunk && (chunk.type === 'text-delta' || chunk.type === 'text') && typeof chunk.text === 'string') {
           text += chunk.text
         } else if (chunk && typeof chunk.delta === 'string') {
           text += chunk.delta
@@ -177,7 +177,7 @@ function createDshLlmBridge(ctx: Context): DshLlmBridge {
       for await (const chunk of stream) {
         if (opts.signal?.aborted) break
         const delta =
-          chunk && chunk.type === 'text-delta' && typeof chunk.text === 'string'
+          chunk && (chunk.type === 'text-delta' || chunk.type === 'text') && typeof chunk.text === 'string'
             ? chunk.text
             : chunk && typeof chunk.delta === 'string'
               ? chunk.delta
@@ -207,7 +207,7 @@ export function apply(ctx: Context): void {
   setCustomToolPath(configStore.getGlobalConfig()['latex.env.path'])
   const previewServer = new PreviewServer(PLUGIN_ROOT)
   const completionCatalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
-  const dictionaryService = new WordDictionaryService(process.env.DSH_HOME)
+  const dictionaryService = new WordDictionaryService(process.env.DSH_HOME, path.join(PLUGIN_ROOT, 'assets', 'data'))
   const dshLlm = createDshLlmBridge(ctx)
 
   // Optional DSH LLM bridge for the `dsh` translation engine

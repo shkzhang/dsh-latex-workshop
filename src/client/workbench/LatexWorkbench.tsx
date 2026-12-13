@@ -1221,7 +1221,9 @@ export function LatexWorkbench({
                 syncKeybinding={editorSyncKeybinding}
                 wordCompletionEnabled={state.config['dsh.completion.dictionary.enabled'] !== false}
                 wordCompletionSource={state.config['dsh.completion.dictionary.source'] ?? 'dictionary'}
+                wordCompletionAiModelKey={`${state.config['dsh.completion.dictionary.ai.provider'] || state.config['dsh.completion.ai.provider'] || ''}::${state.config['dsh.completion.dictionary.ai.model'] || state.config['dsh.completion.ai.model'] || ''}`}
                 aiCompletionEnabled={Boolean(state.config['dsh.completion.ai.enabled'])}
+                aiCompletionModelKey={`${state.config['dsh.completion.ai.provider'] || ''}::${state.config['dsh.completion.ai.model'] || ''}`}
                 aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 250}
                 diagnostics={activeDiags}
                 completions={state.completions}
