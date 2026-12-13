@@ -57,9 +57,11 @@ import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { HighlightStyle, StreamLanguage, bracketMatching, foldGutter, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import {
+  acceptCompletion,
   autocompletion,
   closeBrackets,
   closeBracketsKeymap,
+  closeCompletion,
   completionStatus,
   startCompletion,
   type Completion,
@@ -67,7 +69,13 @@ import {
   type CompletionResult,
 } from '@codemirror/autocomplete'
 import { lintGutter, setDiagnostics, type Diagnostic as CmDiagnostic } from '@codemirror/lint'
-import type { CompletionEntry, LatexAnnotation, LatexDiagnostic } from '../../shared/types.js'
+import type {
+  CompletionEntry,
+  DictionaryWordEntry,
+  LatexAnnotation,
+  LatexDiagnostic,
+  WordCompletionSource,
+} from '../../shared/types.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
 import { ContextMenu, type ContextMenuEntry } from '../workbench/ContextMenu.js'
@@ -90,6 +98,8 @@ export interface LatexCodeEditorProps {
   wordWrap?: boolean
   showToolbar?: boolean
   syncKeybinding?: 'ctrl-click' | 'double-click'
+  wordCompletionEnabled?: boolean
+  wordCompletionSource?: WordCompletionSource
   aiCompletionEnabled?: boolean
   aiCompletionDebounceMs?: number
   diagnostics: LatexDiagnostic[]
@@ -268,6 +278,117 @@ function buildCompletionInfo(detail?: string, doc?: string): (() => Node) | unde
     }
     return card
   }
+}
+
+export function preserveWordCase(typed: string, candidate: string): string {
+  if (!typed || !candidate) return candidate
+  if (typed.length >= 2 && typed === typed.toUpperCase() && /[A-Z]/.test(typed)) {
+    return candidate.toUpperCase()
+  }
+  const first = typed[0]!
+  if (first >= 'A' && first <= 'Z') {
+    return candidate[0]!.toUpperCase() + candidate.slice(1)
+  }
+  return candidate
+}
+
+function summarizeWordDetail(entry: DictionaryWordEntry): string {
+  const raw = (entry.translation || entry.definition || '').split('\n')[0]?.trim() ?? ''
+  if (raw.length <= 36) return raw
+  return `${raw.slice(0, 35)}…`
+}
+
+function buildWordCompletionInfo(displayWord: string, entry: DictionaryWordEntry, lang: PluginLang): () => Node {
+  return () => {
+    const card = document.createElement('div')
+    card.className = 'dsh-lw-comp-info-card dsh-lw-word-info-card'
+
+    const head = document.createElement('div')
+    head.className = 'dsh-lw-comp-info-head dsh-lw-word-info-head'
+    const wordSpan = document.createElement('span')
+    wordSpan.className = 'dsh-lw-word-info-title'
+    wordSpan.textContent = displayWord
+    head.appendChild(wordSpan)
+
+    if (entry.phonetic) {
+      const ph = document.createElement('span')
+      ph.className = 'dsh-lw-word-info-phonetic'
+      ph.textContent = `/${entry.phonetic}/`
+      head.appendChild(ph)
+    }
+
+    if (entry.tag) {
+      const tag = document.createElement('span')
+      tag.className = `dsh-lw-word-info-tag ${entry.tag === 'AI' ? 'ai' : ''}`
+      tag.textContent = entry.tag
+      head.appendChild(tag)
+    }
+    card.appendChild(head)
+
+    const body = document.createElement('div')
+    body.className = 'dsh-lw-comp-info-body'
+    if (entry.translation) {
+      const zhDiv = document.createElement('div')
+      zhDiv.className = 'dsh-lw-word-info-trans'
+      zhDiv.textContent = entry.translation
+      body.appendChild(zhDiv)
+    }
+    if (entry.definition && entry.definition !== entry.translation) {
+      const enDiv = document.createElement('div')
+      enDiv.className = 'dsh-lw-word-info-def'
+      enDiv.textContent = entry.definition
+      body.appendChild(enDiv)
+    }
+    if (!entry.translation && !entry.definition) {
+      const emptyDiv = document.createElement('div')
+      emptyDiv.className = 'dsh-lw-word-info-def'
+      emptyDiv.textContent = lang === 'zh' ? '当前文档已出现词汇' : 'Word from current document'
+      body.appendChild(emptyDiv)
+    }
+    card.appendChild(body)
+    return card
+  }
+}
+
+function isInsideUnclosedInlineMath(lineBeforeCursor: string): boolean {
+  let count = 0
+  for (let i = 0; i < lineBeforeCursor.length; i++) {
+    if (lineBeforeCursor[i] === '$') {
+      let bs = 0
+      for (let j = i - 1; j >= 0 && lineBeforeCursor[j] === '\\'; j--) bs++
+      if (bs % 2 === 0) {
+        if (lineBeforeCursor[i + 1] === '$') {
+          i++
+          continue
+        }
+        count++
+      }
+    }
+  }
+  return count % 2 === 1
+}
+
+function collectDocumentWords(docText: string, prefixLower: string, exclude: Set<string>, limit = 6): DictionaryWordEntry[] {
+  if (prefixLower.length < 2) return []
+  const matches: DictionaryWordEntry[] = []
+  const seen = new Set<string>(exclude)
+  const re = /\b([A-Za-z][A-Za-z'-]{3,28})\b/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(docText)) !== null) {
+    const word = m[1]!
+    const lower = word.toLowerCase()
+    if (lower === prefixLower || seen.has(lower) || !lower.startsWith(prefixLower)) continue
+    if (m.index > 0 && docText[m.index - 1] === '\\') continue
+    seen.add(lower)
+    matches.push({
+      word,
+      translation: '',
+      tag: 'Doc',
+      rank: 10,
+    })
+    if (matches.length >= limit) break
+  }
+  return matches
 }
 
 function nextWordChunk(text: string): string {
@@ -586,7 +707,7 @@ export function shouldAutoTriggerAiCompletion(input: AiTriggerCheckInput): boole
   if (inserted === 0 && deleted > 0) return false
   // Don't fire immediately after pasting a large block
   if (inserted > 120) return false
-  if (input.prefix.trim().length < 4) return false
+  if (input.prefix.trim().length < 2) return false
 
   // Don't race with LaTeX command or \ref/\cite/\input autocomplete
   if (
@@ -595,11 +716,6 @@ export function shouldAutoTriggerAiCompletion(input: AiTriggerCheckInput): boole
       input.beforeOnLine,
     )
   ) {
-    return false
-  }
-
-  // Only suggest when cursor is at end-of-line or right before whitespace / closing punctuation
-  if (/^[A-Za-z0-9_\u4e00-\u9fff]/.test(input.afterOnLine)) {
     return false
   }
 
@@ -638,6 +754,8 @@ export function LatexCodeEditor({
   wordWrap = true,
   showToolbar = true,
   syncKeybinding = 'ctrl-click',
+  wordCompletionEnabled = true,
+  wordCompletionSource = 'dictionary',
   aiCompletionEnabled = false,
   aiCompletionDebounceMs = 250,
   diagnostics,
@@ -678,12 +796,19 @@ export function LatexCodeEditor({
   const syncKeybindingRef = useRef(syncKeybinding)
   const workspaceRef = useRef(workspace)
   const filePathRef = useRef(filePath)
+  const langRef = useRef(lang)
+  const wordCompEnabledRef = useRef(wordCompletionEnabled)
+  const wordCompSourceRef = useRef(wordCompletionSource)
+  const wordDictCacheRef = useRef<Map<string, DictionaryWordEntry[]>>(new Map())
+  const wordAiCacheRef = useRef<Map<string, DictionaryWordEntry[]>>(new Map())
+  const activeCompletionKindRef = useRef<'latex' | 'word' | null>(null)
   const aiEnabledRef = useRef(aiCompletionEnabled)
   const aiDebounceRef = useRef(aiCompletionDebounceMs)
   const aiTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const aiAbortRef = useRef<AbortController | null>(null)
   const aiCacheRef = useRef<Map<string, string>>(new Map())
-  const aiReqIdRef = useRef(0)
+  const aiTimerSeqRef = useRef(0)
+  const aiFlightSeqRef = useRef(0)
   const aiErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const requestAiCompletionRef = useRef<(view: EditorView, immediate?: boolean) => void>(() => {})
   const [aiStatus, setAiStatus] = useState<'idle' | 'loading' | 'active' | 'error'>('idle')
@@ -745,6 +870,9 @@ export function LatexCodeEditor({
   syncKeybindingRef.current = syncKeybinding
   workspaceRef.current = workspace
   filePathRef.current = filePath
+  langRef.current = lang
+  wordCompEnabledRef.current = wordCompletionEnabled
+  wordCompSourceRef.current = wordCompletionSource
   aiEnabledRef.current = aiCompletionEnabled
   aiDebounceRef.current = aiCompletionDebounceMs
   annotationsRef.current = annotations
@@ -780,12 +908,13 @@ export function LatexCodeEditor({
     const container = hostRef.current
     if (!container) return
 
-    const completionSource = (context: CompletionContext): CompletionResult | null => {
+    const completionSource = async (context: CompletionContext): Promise<CompletionResult | null> => {
       const comps = completionsRef.current
       const before = context.state.sliceDoc(Math.max(0, context.pos - 100), context.pos)
 
       const citeMatch = /\\(?:[a-z]*cite[a-z]*)(?:\[[^\]]*\])*\{([^}]*)$/.exec(before)
       if (citeMatch) {
+        activeCompletionKindRef.current = 'latex'
         const part = citeMatch[1].split(',').pop() ?? ''
         return {
           from: context.pos - part.length,
@@ -801,6 +930,7 @@ export function LatexCodeEditor({
 
       const refMatch = /\\(?:eq|page|auto|c|C|name|v)?ref\*?\{([^}]*)$/.exec(before)
       if (refMatch) {
+        activeCompletionKindRef.current = 'latex'
         const part = refMatch[1].split(',').pop() ?? ''
         return {
           from: context.pos - part.length,
@@ -816,6 +946,7 @@ export function LatexCodeEditor({
 
       const envMatch = /\\(begin|end)\{([^}]*)$/.exec(before)
       if (envMatch) {
+        activeCompletionKindRef.current = 'latex'
         const isBegin = envMatch[1] === 'begin'
         return {
           from: context.pos - envMatch[2].length,
@@ -865,6 +996,7 @@ export function LatexCodeEditor({
 
       const pkgMatch = /\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{([^}]*)$/.exec(before)
       if (pkgMatch) {
+        activeCompletionKindRef.current = 'latex'
         const part = pkgMatch[1].split(',').pop() ?? ''
         return {
           from: context.pos - part.length,
@@ -880,6 +1012,7 @@ export function LatexCodeEditor({
 
       const fileMatch = /\\(input|include|subfile|includegraphics|bibliography|addbibresource)(?:\[[^\]]*\])?\{([^}]*)$/.exec(before)
       if (fileMatch) {
+        activeCompletionKindRef.current = 'latex'
         const cmd = fileMatch[1]
         const typed = fileMatch[2]
         const part = (cmd === 'bibliography' ? typed.split(',').pop() : typed) ?? ''
@@ -912,6 +1045,7 @@ export function LatexCodeEditor({
       // Trigger immediately on bare `\` (0 or more chars after `\`), matching VS Code LaTeX-Workshop!
       const cmdMatch = /\\([a-zA-Z@*]*)$/.exec(before)
       if (cmdMatch) {
+        activeCompletionKindRef.current = 'latex'
         return {
           from: context.pos - cmdMatch[1].length - 1,
           validFor: /^\\[a-zA-Z@*]*$/,
@@ -928,10 +1062,133 @@ export function LatexCodeEditor({
         }
       }
 
+      // English Word Completion (Dictionary or AI contextual word candidates with definitions)
+      if (wordCompEnabledRef.current) {
+        const lineObj = context.state.doc.lineAt(context.pos)
+        const lineBefore = lineObj.text.slice(0, context.pos - lineObj.from)
+        if (/\\(?:label|documentclass|bibliographystyle|pagestyle|thispagestyle|newcommand|renewcommand|definecolor|color|textcolor|hypersetup)\{[^}]*$/.test(before)) {
+          return null
+        }
+        if (!context.explicit && isInsideUnclosedInlineMath(lineBefore)) {
+          return null
+        }
+        const wordMatch = /(?:^|[^\\A-Za-z])([A-Za-z]{2,28})$/.exec(lineBefore)
+        if (wordMatch) {
+          const typed = wordMatch[1]!
+          if (!context.explicit && typed.length < 3) {
+            return null
+          }
+          const wordFrom = context.pos - typed.length
+          const source = wordCompSourceRef.current
+          const curLang = langRef.current
+          const ac = new AbortController()
+          context.addEventListener('abort', () => ac.abort())
+
+          if (source === 'ai') {
+            const aroundStart = Math.max(0, wordFrom - 220)
+            const aroundEnd = Math.min(context.state.doc.length, context.pos + 100)
+            const ctxSnippet = `${context.state.sliceDoc(aroundStart, wordFrom)}[${typed}]${context.state.sliceDoc(context.pos, aroundEnd)}`
+            const aiCacheKey = `${typed.toLowerCase()}::${ctxSnippet.slice(-80)}`
+            let items = wordAiCacheRef.current.get(aiCacheKey)
+            if (!items) {
+              await new Promise<void>(resolve => {
+                const t = setTimeout(resolve, context.explicit ? 0 : 220)
+                ac.signal.addEventListener('abort', () => {
+                  clearTimeout(t)
+                  resolve()
+                }, { once: true })
+              })
+              if (ac.signal.aborted || context.aborted) return null
+              try {
+                const res = await latexApi.dictionaryAiSuggest(
+                  {
+                    workspace: workspaceRef.current,
+                    prefix: typed,
+                    context: ctxSnippet,
+                    lang: curLang,
+                    limit: 7,
+                  },
+                  ac.signal,
+                )
+                if (ac.signal.aborted || context.aborted) return null
+                items = res.items ?? []
+                if (items.length > 0) {
+                  wordAiCacheRef.current.set(aiCacheKey, items)
+                  if (wordAiCacheRef.current.size > 40) {
+                    const firstKey = wordAiCacheRef.current.keys().next().value
+                    if (firstKey !== undefined) wordAiCacheRef.current.delete(firstKey)
+                  }
+                }
+              } catch {
+                return null
+              }
+            }
+            if (!items || items.length === 0) return null
+            activeCompletionKindRef.current = 'word'
+            return {
+              from: wordFrom,
+              filter: false,
+              options: items.map((entry, idx): Completion => {
+                const displayWord = preserveWordCase(typed, entry.word)
+                return {
+                  label: displayWord,
+                  detail: summarizeWordDetail(entry),
+                  info: buildWordCompletionInfo(displayWord, entry, curLang),
+                  type: 'aiword',
+                  boost: 90 - idx * 5,
+                  apply: displayWord,
+                }
+              }),
+            }
+          }
+
+          const lower = typed.toLowerCase()
+          let items = wordDictCacheRef.current.get(lower)
+          if (!items) {
+            try {
+              const res = await latexApi.dictionaryLookup(lower, 24, ac.signal)
+              if (ac.signal.aborted || context.aborted) return null
+              items = res.items ?? []
+              wordDictCacheRef.current.set(lower, items)
+              if (wordDictCacheRef.current.size > 120) {
+                const firstKey = wordDictCacheRef.current.keys().next().value
+                if (firstKey !== undefined) wordDictCacheRef.current.delete(firstKey)
+              }
+            } catch {
+              return null
+            }
+          }
+
+          const seenLower = new Set(items.map(i => i.word.toLowerCase()))
+          const docWords = collectDocumentWords(context.state.doc.toString(), lower, seenLower, 5)
+          const combined = [...items, ...docWords]
+          if (combined.length === 0) return null
+
+          activeCompletionKindRef.current = 'word'
+          return {
+            from: wordFrom,
+            options: combined.map((entry, idx): Completion => {
+              const displayWord = preserveWordCase(typed, entry.word)
+              const detailText = entry.translation || entry.definition
+                ? summarizeWordDetail(entry)
+                : (curLang === 'zh' ? '文中词汇' : 'In doc')
+              return {
+                label: displayWord,
+                detail: detailText,
+                info: buildWordCompletionInfo(displayWord, entry, curLang),
+                type: 'word',
+                boost: entry.tag === 'Doc' ? -10 - idx : 60 - idx,
+                apply: displayWord,
+              }
+            }),
+          }
+        }
+      }
+
       return null
     }
 
-    const updateAiAnchorFromView = (v: EditorView, targetPos?: number): void => {
+    const updateAiAnchorFromView = (v: EditorView, targetPos?: number, compact = false): void => {
       const hostEl = hostRef.current
       if (!hostEl) return
       const pos = Math.max(0, Math.min(v.state.doc.length, targetPos ?? v.state.selection.main.head))
@@ -941,12 +1198,13 @@ export function LatexCodeEditor({
       const relTop = coords.top - hostRect.top
       const relBottom = coords.bottom - hostRect.top
       const relLeft = coords.left - hostRect.left
-      const pillHeight = 26
+      const pillHeight = compact ? 22 : 26
+      const pillEstWidth = compact ? 28 : 236
       const showBelow = relTop < pillHeight + 8
       const top = showBelow
         ? Math.min(hostRect.height - pillHeight - 4, relBottom + 5)
         : Math.max(4, relTop - pillHeight - 5)
-      const maxLeft = Math.max(8, hostRect.width - 236)
+      const maxLeft = Math.max(8, hostRect.width - pillEstWidth)
       const left = Math.max(8, Math.min(maxLeft, relLeft))
       setAiAnchor({ top: Math.round(top), left: Math.round(left), below: showBelow })
     }
@@ -960,7 +1218,8 @@ export function LatexCodeEditor({
         aiAbortRef.current.abort()
         aiAbortRef.current = null
       }
-      aiReqIdRef.current++
+      aiTimerSeqRef.current++
+      aiFlightSeqRef.current++
       if (clearGhost && view) {
         const curGhost = view.state.field(ghostTextField, false)
         if (curGhost) {
@@ -986,7 +1245,8 @@ export function LatexCodeEditor({
       if (!aiEnabledRef.current || !workspaceRef.current) return
       const sel = view.state.selection.main
       if (!sel.empty) return
-      if (!immediate && completionStatus(view.state) !== null) return
+      const isLatexPopupOpen = completionStatus(view.state) !== null && activeCompletionKindRef.current === 'latex'
+      if (!immediate && isLatexPopupOpen) return
 
       const snapPos = sel.from
       const docLen = view.state.doc.length
@@ -1020,28 +1280,27 @@ export function LatexCodeEditor({
         view.dispatch({ effects: setGhostTextEffect.of({ pos: snapPos, text: cached }) })
         setAiStatus('active')
         setAiErrorMsg(null)
-        updateAiAnchorFromView(view, snapPos)
+        updateAiAnchorFromView(view, snapPos, false)
         return
       }
 
       const baseDelay = Math.max(120, Math.min(1800, aiDebounceRef.current || 220))
       const insertedTxt = editMeta?.insertedText ?? ''
       const isNaturalBoundary = /[\s.,;:}\]$。，；：\n]$/.test(insertedTxt)
-      const delay = immediate ? 0 : (isNaturalBoundary ? Math.max(120, Math.round(baseDelay * 0.8)) : baseDelay)
+      const delay = immediate ? 0 : (isNaturalBoundary ? Math.max(120, Math.round(baseDelay * 0.75)) : baseDelay)
       const wsPath = workspaceRef.current
       const fPath = filePathRef.current
-      const lineNum = line.number
-      const colNum = snapPos - line.from
-      const reqId = ++aiReqIdRef.current
+      const timerSeq = ++aiTimerSeqRef.current
 
       aiTimerRef.current = setTimeout(() => {
         aiTimerRef.current = null
         const activeView = viewRef.current
-        if (!activeView || !aiEnabledRef.current || aiReqIdRef.current !== reqId) return
+        if (!activeView || !aiEnabledRef.current || aiTimerSeqRef.current !== timerSeq) return
         if (!activeView.state.selection.main.empty) return
-        if (!immediate && completionStatus(activeView.state) !== null) return
+        if (!immediate && completionStatus(activeView.state) !== null && activeCompletionKindRef.current === 'latex') {
+          return
+        }
 
-        // Re-snapshot live cursor right when firing (handles fast typing gracefully)
         const firePos = activeView.state.selection.main.head
         const fireDocLen = activeView.state.doc.length
         const fireLine = activeView.state.doc.lineAt(firePos)
@@ -1068,18 +1327,19 @@ export function LatexCodeEditor({
           activeView.dispatch({ effects: setGhostTextEffect.of({ pos: firePos, text: fireCached }) })
           setAiStatus('active')
           setAiErrorMsg(null)
-          updateAiAnchorFromView(activeView, firePos)
+          updateAiAnchorFromView(activeView, firePos, false)
           return
         }
 
         if (aiAbortRef.current) {
           aiAbortRef.current.abort()
         }
+        const flightSeq = ++aiFlightSeqRef.current
         const ac = new AbortController()
         aiAbortRef.current = ac
         setAiStatus('loading')
         setAiErrorMsg(null)
-        updateAiAnchorFromView(activeView, firePos)
+        updateAiAnchorFromView(activeView, firePos, true)
 
         let latestCompletion = ''
         void latexApi
@@ -1089,11 +1349,11 @@ export function LatexCodeEditor({
               file: fPath,
               prefix: firePrefix,
               suffix: fireSuffix,
-              line: lineNum,
-              column: colNum,
+              line: fireLine.number,
+              column: firePos - fireLine.from,
             },
             frame => {
-              if (ac.signal.aborted || aiReqIdRef.current !== reqId) return
+              if (ac.signal.aborted || aiFlightSeqRef.current !== flightSeq) return
               const curView = viewRef.current
               if (!curView) return
               if (frame.disabled) {
@@ -1104,7 +1364,7 @@ export function LatexCodeEditor({
               if (frame.error) {
                 setAiStatus('error')
                 setAiErrorMsg(frame.error)
-                updateAiAnchorFromView(curView, firePos)
+                updateAiAnchorFromView(curView, firePos, false)
                 if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
                 aiErrorTimerRef.current = setTimeout(() => {
                   setAiStatus('idle')
@@ -1122,8 +1382,6 @@ export function LatexCodeEditor({
               }
               latestCompletion = frame.completion
 
-              // Even if the user kept typing matching characters while tokens were streaming,
-              // reconcile against the live cursor position seamlessly!
               const curSel = curView.state.selection.main
               if (!curSel.empty) return
               let displayPos = firePos
@@ -1133,6 +1391,11 @@ export function LatexCodeEditor({
                 if (frame.completion.startsWith(typedSinceFire)) {
                   displayPos = curSel.head
                   displayText = frame.completion.slice(typedSinceFire.length)
+                  if (aiTimerRef.current) {
+                    clearTimeout(aiTimerRef.current)
+                    aiTimerRef.current = null
+                    aiTimerSeqRef.current++
+                  }
                 } else {
                   return
                 }
@@ -1145,7 +1408,7 @@ export function LatexCodeEditor({
                   effects: setGhostTextEffect.of({ pos: displayPos, text: displayText }),
                 })
                 setAiStatus('active')
-                updateAiAnchorFromView(curView, displayPos)
+                updateAiAnchorFromView(curView, displayPos, false)
               } else if (frame.done) {
                 setAiStatus('idle')
                 setAiAnchor(null)
@@ -1163,17 +1426,17 @@ export function LatexCodeEditor({
             ac.signal,
           )
           .then(() => {
-            if (!ac.signal.aborted && aiReqIdRef.current === reqId && !latestCompletion) {
+            if (!ac.signal.aborted && aiFlightSeqRef.current === flightSeq && !latestCompletion) {
               setAiStatus('idle')
               setAiAnchor(null)
             }
           })
           .catch(err => {
-            if (ac.signal.aborted || aiReqIdRef.current !== reqId) return
+            if (ac.signal.aborted || aiFlightSeqRef.current !== flightSeq) return
             setAiStatus('error')
             setAiErrorMsg(err instanceof Error ? err.message : String(err))
             const curView = viewRef.current
-            if (curView) updateAiAnchorFromView(curView, firePos)
+            if (curView) updateAiAnchorFromView(curView, firePos, false)
             if (aiErrorTimerRef.current) clearTimeout(aiErrorTimerRef.current)
             aiErrorTimerRef.current = setTimeout(() => {
               setAiStatus('idle')
@@ -1220,23 +1483,32 @@ export function LatexCodeEditor({
             {
               key: 'Tab',
               run: view => {
-                if (completionStatus(view.state) !== null) return false
+                const compOpen = completionStatus(view.state) !== null
+                if (compOpen && activeCompletionKindRef.current === 'latex') {
+                  return acceptCompletion(view)
+                }
                 const ghost = view.state.field(ghostTextField, false)
-                if (!ghost || !ghost.text) return false
-                view.dispatch({
-                  changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
-                  selection: { anchor: ghost.pos + ghost.text.length },
-                  effects: setGhostTextEffect.of(null),
-                })
-                setAiStatus('idle')
-                setAiAnchor(null)
-                return true
+                if (ghost && ghost.text) {
+                  if (compOpen) closeCompletion(view)
+                  view.dispatch({
+                    changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
+                    selection: { anchor: ghost.pos + ghost.text.length },
+                    effects: setGhostTextEffect.of(null),
+                  })
+                  setAiStatus('idle')
+                  setAiAnchor(null)
+                  return true
+                }
+                if (compOpen) {
+                  return acceptCompletion(view)
+                }
+                return false
               },
             },
             {
               key: 'Mod-ArrowRight',
               run: view => {
-                if (completionStatus(view.state) !== null) return false
+                if (completionStatus(view.state) !== null && activeCompletionKindRef.current === 'latex') return false
                 const ghost = view.state.field(ghostTextField, false)
                 if (!ghost || !ghost.text) return false
                 const word = nextWordChunk(ghost.text)
@@ -1248,7 +1520,7 @@ export function LatexCodeEditor({
                 })
                 setAiStatus(rest ? 'active' : 'idle')
                 if (rest) {
-                  updateAiAnchorFromView(view, ghost.pos + word.length)
+                  updateAiAnchorFromView(view, ghost.pos + word.length, false)
                 } else {
                   setAiAnchor(null)
                 }
@@ -1538,8 +1810,11 @@ export function LatexCodeEditor({
               updateAiAnchorFromView(update.view, currentGhost.pos)
             }
           }
+          if (completionStatus(update.state) === null) {
+            activeCompletionKindRef.current = null
+          }
           if ((update.viewportChanged || update.geometryChanged) && aiStatusRef.current !== 'idle') {
-            updateAiAnchorFromView(update.view)
+            updateAiAnchorFromView(update.view, undefined, aiStatusRef.current === 'loading')
           }
           if (update.selectionSet || update.docChanged || update.viewportChanged) {
             refreshSelectionPopup(update.view)
@@ -1619,7 +1894,7 @@ export function LatexCodeEditor({
 
     const onEditorScroll = (): void => {
       if (aiStatusRef.current !== 'idle') {
-        updateAiAnchorFromView(view)
+        updateAiAnchorFromView(view, undefined, aiStatusRef.current === 'loading')
       }
     }
     view.scrollDOM.addEventListener('scroll', onEditorScroll, { passive: true })
@@ -2198,48 +2473,55 @@ export function LatexCodeEditor({
 
       {aiCompletionEnabled && aiStatus !== 'idle' ? (
         <div
-          className={`dsh-lw-ai-ghost-pill ${aiStatus} ${aiAnchor ? 'anchored' : ''} ${aiAnchor?.below ? 'below' : 'above'}`}
+          className={`dsh-lw-ai-ghost-pill ${aiStatus} ${aiStatus === 'loading' ? 'icon-only' : ''} ${aiAnchor ? 'anchored' : ''} ${aiAnchor?.below ? 'below' : 'above'}`}
           style={aiAnchor ? { top: aiAnchor.top, left: aiAnchor.left } : undefined}
-          title={aiErrorMsg ?? undefined}
+          title={
+            aiStatus === 'loading'
+              ? (lang === 'zh' ? 'AI 补全生成中…' : 'AI suggesting…')
+              : (aiErrorMsg ?? undefined)
+          }
           onMouseDown={ev => ev.preventDefault()}
         >
-          <Sparkles size={11} className={aiStatus === 'loading' ? 'dsh-lw-ai-sparkle-pulse' : undefined} />
           {aiStatus === 'loading' ? (
-            <span className="dsh-lw-ai-loading-text">
-              {lang === 'zh' ? 'AI 补全中' : 'AI suggesting'}
-              <span className="dsh-lw-ai-dots" aria-hidden="true">
-                <i /><i /><i />
-              </span>
+            <span className="dsh-lw-ai-icon-loader" aria-hidden="true">
+              <Sparkles size={12} className="dsh-lw-ai-sparkle-pulse" />
             </span>
           ) : aiStatus === 'active' ? (
-            <span className="dsh-lw-ai-accept-row">
-              <button
-                type="button"
-                className="dsh-lw-ai-kbd-btn"
-                onClick={() => {
-                  const v = viewRef.current
-                  if (!v) return
-                  const ghost = v.state.field(ghostTextField, false)
-                  if (!ghost || !ghost.text) return
-                  v.dispatch({
-                    changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
-                    selection: { anchor: ghost.pos + ghost.text.length },
-                    effects: setGhostTextEffect.of(null),
-                  })
-                  setAiStatus('idle')
-                  setAiAnchor(null)
-                  v.focus()
-                }}
-              >
-                <kbd>Tab</kbd> {lang === 'zh' ? '接受' : 'Accept'}
-              </button>
-              <span className="dsh-lw-ai-sep">·</span>
-              <span><kbd>⌘→</kbd> {lang === 'zh' ? '逐词' : 'Word'}</span>
-              <span className="dsh-lw-ai-sep">·</span>
-              <span><kbd>Esc</kbd></span>
-            </span>
+            <>
+              <Sparkles size={11} />
+              <span className="dsh-lw-ai-accept-row">
+                <button
+                  type="button"
+                  className="dsh-lw-ai-kbd-btn"
+                  onClick={() => {
+                    const v = viewRef.current
+                    if (!v) return
+                    const ghost = v.state.field(ghostTextField, false)
+                    if (!ghost || !ghost.text) return
+                    if (completionStatus(v.state) !== null) closeCompletion(v)
+                    v.dispatch({
+                      changes: { from: ghost.pos, to: ghost.pos, insert: ghost.text },
+                      selection: { anchor: ghost.pos + ghost.text.length },
+                      effects: setGhostTextEffect.of(null),
+                    })
+                    setAiStatus('idle')
+                    setAiAnchor(null)
+                    v.focus()
+                  }}
+                >
+                  <kbd>Tab</kbd> {lang === 'zh' ? '接受' : 'Accept'}
+                </button>
+                <span className="dsh-lw-ai-sep">·</span>
+                <span><kbd>⌘→</kbd> {lang === 'zh' ? '逐词' : 'Word'}</span>
+                <span className="dsh-lw-ai-sep">·</span>
+                <span><kbd>Esc</kbd></span>
+              </span>
+            </>
           ) : (
-            <span>{lang === 'zh' ? `AI 补全异常: ${aiErrorMsg ?? ''}` : `AI error: ${aiErrorMsg ?? ''}`}</span>
+            <>
+              <Sparkles size={11} />
+              <span>{lang === 'zh' ? `AI 补全异常: ${aiErrorMsg ?? ''}` : `AI error: ${aiErrorMsg ?? ''}`}</span>
+            </>
           )}
         </div>
       ) : null}

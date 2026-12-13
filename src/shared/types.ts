@@ -143,6 +143,8 @@ export interface LatexWorkshopConfig {
   'dsh.editor.synctex.keybinding': 'follow' | 'ctrl-click' | 'double-click'
   'dsh.composer.autoHideOnSend': boolean
   'dsh.agentTools.enabled': boolean
+  'dsh.completion.dictionary.enabled': boolean
+  'dsh.completion.dictionary.source': WordCompletionSource
   'dsh.completion.ai.enabled': boolean
   'dsh.completion.ai.provider': string
   'dsh.completion.ai.model': string
@@ -286,6 +288,8 @@ export interface ToolEnvCheck {
   category: 'tex' | 'html' | 'sync' | 'lint' | 'format' | 'media'
 }
 
+export type WordCompletionSource = 'dictionary' | 'ai'
+
 export interface CompletionEntry {
   label: string
   insertText: string
@@ -295,6 +299,33 @@ export interface CompletionEntry {
   packageName?: string
   triggerSuggest?: boolean
   boost?: number
+}
+
+export interface DictionaryWordEntry {
+  word: string
+  phonetic?: string
+  translation: string
+  definition?: string
+  tag?: string
+  rank?: number
+}
+
+export interface DictionaryStatus {
+  installed: boolean
+  source: 'builtin' | 'ecdict'
+  wordCount: number
+  builtinCount: number
+  diskBytes: number
+  updatedAt?: number
+  downloading: boolean
+  phase: 'idle' | 'downloading' | 'indexing' | 'ready' | 'error'
+  downloadedBytes: number
+  totalBytes: number
+  parsedCount: number
+  error?: string
+  license: string
+  sourceName: string
+  sourceUrl: string
 }
 
 export interface TranslationRequestPayload {

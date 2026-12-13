@@ -9,9 +9,11 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Check,
   Code2,
+  Download,
   Eye,
   Hammer,
   Languages,
+  Loader2,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -21,6 +23,7 @@ import {
 import { DEFAULT_CONFIG, PRESET_PROFILES } from '../../shared/defaults.js'
 import type {
   AutoBuildMode,
+  DictionaryStatus,
   DshModelGroup,
   EditorAutoSaveMode,
   LatexRecipeConfig,
@@ -29,6 +32,7 @@ import type {
   SidebarOpenMode,
   ToolEnvCheck,
   TranslationEngineName,
+  WordCompletionSource,
 } from '../../shared/types.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
@@ -135,6 +139,8 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
   const [dshModels, setDshModels] = useState<DshModelGroup[]>([])
   const [dshModelsAvailable, setDshModelsAvailable] = useState(true)
   const [modelsLoading, setModelsLoading] = useState(false)
+  const [dictStatus, setDictStatus] = useState<DictionaryStatus | null>(null)
+  const [dictBusy, setDictBusy] = useState(false)
 
   const [testingPrimary, setTestingPrimary] = useState(false)
   const [primaryTestRes, setPrimaryTestRes] = useState<string | null>(null)
@@ -157,12 +163,54 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
       .catch(() => setLoading(false))
     void refreshEnv()
     void refreshDshModels(false)
+    void refreshDictionaryStatus()
     return () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
       if (autoSaveDebounceRef.current) clearTimeout(autoSaveDebounceRef.current)
       if (keyAutoSaveRef.current) clearTimeout(keyAutoSaveRef.current)
     }
   }, [])
+
+  useEffect(() => {
+    if (!dictStatus?.downloading) return
+    const timer = setInterval(() => {
+      void latexApi.dictionaryStatus()
+        .then(st => setDictStatus(st))
+        .catch(() => {})
+    }, 650)
+    return () => clearInterval(timer)
+  }, [dictStatus?.downloading])
+
+  const refreshDictionaryStatus = async (): Promise<void> => {
+    try {
+      const st = await latexApi.dictionaryStatus()
+      setDictStatus(st)
+    } catch { /* ignore */ }
+  }
+
+  const handleDownloadDictionary = async (): Promise<void> => {
+    setDictBusy(true)
+    try {
+      const st = await latexApi.dictionaryDownload()
+      setDictStatus(st)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setDictBusy(false)
+    }
+  }
+
+  const handleDeleteDictionary = async (): Promise<void> => {
+    setDictBusy(true)
+    try {
+      const st = await latexApi.dictionaryDelete()
+      setDictStatus(st)
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setDictBusy(false)
+    }
+  }
 
   const refreshEnv = async (): Promise<void> => {
     setEnvLoading(true)
@@ -1024,6 +1072,125 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           <SettingRow
+            label={isZh ? '英语单词补全与释义提示' : 'English Word Completion & Definitions'}
+            desc={isZh ? '默认启用：输入英文单词时以语法补全同款弹窗展示候选词、音标与中英文释义（支持本地词典或 AI 上下文纠错补全）。' : 'Enabled by default: shows word candidates with IPA phonetics and definitions in the autocomplete popup (local dictionary or AI contextual mode).'}
+            badge={config['dsh.completion.dictionary.enabled'] !== false
+              ? ((config['dsh.completion.dictionary.source'] ?? 'dictionary') === 'ai'
+                ? 'AI'
+                : (dictStatus?.installed ? 'ECDICT' : (isZh ? '内置学术词库' : 'Built-in')))
+              : undefined}
+          >
+            <ToggleSwitch
+              checked={config['dsh.completion.dictionary.enabled'] !== false}
+              onChange={v => setAndSave('dsh.completion.dictionary.enabled', v)}
+              label="English word completion"
+            />
+          </SettingRow>
+
+          {config['dsh.completion.dictionary.enabled'] !== false ? (
+            <>
+              <SettingRow
+                label={isZh ? '单词补全来源' : 'Word Completion Source'}
+                desc={isZh
+                  ? '「词典」模式零延迟离线检索本地词库与文档词汇；「AI」模式结合上下文智能联想并自动容错拼写错误。'
+                  : 'Dictionary mode performs instant offline prefix lookup; AI mode suggests context-aware and typo-tolerant words.'}
+              >
+                <SegmentedPills<WordCompletionSource>
+                  value={config['dsh.completion.dictionary.source'] ?? 'dictionary'}
+                  options={[
+                    { value: 'dictionary', label: isZh ? '词典' : 'Dictionary' },
+                    { value: 'ai', label: 'AI' },
+                  ]}
+                  onChange={v => setAndSave('dsh.completion.dictionary.source', v)}
+                />
+              </SettingRow>
+
+              {(config['dsh.completion.dictionary.source'] ?? 'dictionary') === 'dictionary' ? (
+                <SettingRow
+                  label={isZh ? '开源英汉词典扩展包（ECDICT）' : 'Open-Source Dictionary Pack (ECDICT)'}
+                  desc={isZh
+                    ? '内置核心学术词库开箱即用；可选一键下载 MIT 开源 ECDICT 完整英汉词典（6万+常用/四六级/雅思/托福/GRE/牛津词条，带音标与释义）。'
+                    : 'Built-in academic core dictionary works out of the box. Optionally download open-source ECDICT (MIT, 60k+ words with IPA & definitions).'}
+                >
+                  <div className="dsh-lw-dict-card">
+                    <div className="dsh-lw-dict-meta">
+                      <span style={{ fontWeight: 600 }}>
+                        {dictStatus?.installed
+                          ? (isZh
+                            ? `已安装 ECDICT（${dictStatus.wordCount.toLocaleString()} 词 · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB）`
+                            : `ECDICT installed (${dictStatus.wordCount.toLocaleString()} words · ${(dictStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB)`)
+                          : (isZh
+                            ? `当前使用内置学术词库（${dictStatus?.builtinCount ?? 230} 词）`
+                            : `Using built-in academic dictionary (${dictStatus?.builtinCount ?? 230} words)`)}
+                      </span>
+                      <span style={{ fontSize: 10.5, color: 'var(--lw-fg-tertiary)' }}>MIT</span>
+                    </div>
+
+                    {dictStatus?.downloading ? (
+                      <>
+                        <div className="dsh-lw-dict-progress-track">
+                          <div
+                            className={`dsh-lw-dict-progress-bar ${dictStatus.totalBytes > 0 ? '' : 'indeterminate'}`}
+                            style={
+                              dictStatus.totalBytes > 0
+                                ? { width: `${Math.min(100, Math.round((dictStatus.downloadedBytes / dictStatus.totalBytes) * 100))}%` }
+                                : undefined
+                            }
+                          />
+                        </div>
+                        <div className="dsh-lw-dict-sub">
+                          {dictStatus.phase === 'indexing'
+                            ? (isZh
+                              ? `正在构建本地词典索引（已解析 ${dictStatus.parsedCount.toLocaleString()} 词）…`
+                              : `Building local index (${dictStatus.parsedCount.toLocaleString()} words)…`)
+                            : (isZh
+                              ? `正在下载 ECDICT：已接收 ${(dictStatus.downloadedBytes / (1024 * 1024)).toFixed(1)} MB · 已解析 ${dictStatus.parsedCount.toLocaleString()} 词…`
+                              : `Downloading ECDICT: ${(dictStatus.downloadedBytes / (1024 * 1024)).toFixed(1)} MB · ${dictStatus.parsedCount.toLocaleString()} words…`)}
+                        </div>
+                      </>
+                    ) : null}
+
+                    {dictStatus?.error && !dictStatus.downloading ? (
+                      <div style={{ fontSize: 11.5, color: '#dc2626' }}>
+                        {isZh ? `下载失败：${dictStatus.error}` : `Download failed: ${dictStatus.error}`}
+                      </div>
+                    ) : null}
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="dsh-lw-btn primary"
+                        disabled={dictBusy || Boolean(dictStatus?.downloading)}
+                        onClick={() => { void handleDownloadDictionary() }}
+                      >
+                        {dictStatus?.downloading ? <Loader2 size={12} className="dsh-lw-spin" /> : <Download size={12} />}
+                        <span>
+                          {dictStatus?.downloading
+                            ? (isZh ? '下载中…' : 'Downloading…')
+                            : dictStatus?.installed
+                              ? (isZh ? '重新下载更新' : 'Redownload')
+                              : (isZh ? '下载开源词典 (ECDICT)' : 'Download ECDICT')}
+                        </span>
+                      </button>
+                      {dictStatus?.installed && !dictStatus.downloading ? (
+                        <button
+                          type="button"
+                          className="dsh-lw-btn subtle"
+                          disabled={dictBusy}
+                          onClick={() => { void handleDeleteDictionary() }}
+                        >
+                          <Trash2 size={12} />
+                          <span>{isZh ? '移除扩展词典' : 'Remove'}</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                </SettingRow>
+              ) : null}
+            </>
+          ) : null}
+
+          <SettingRow
             label={isZh ? 'AI 上下文智能补全（Tab 虚影）' : 'AI Contextual Inline Completion (Tab Ghost Text)'}
             desc={isZh ? '类似 VS Code / Cursor 的 Tab 虚影补全：默认关闭，开启后在输入停顿时调用所选 DSH 模型预测后续 LaTeX 内容，按 Tab 接受、Esc 取消。' : 'Cursor/VS Code-style inline ghost-text suggestions powered by a DSH model (disabled by default). Press Tab to accept, Esc to dismiss.'}
             badge={config['dsh.completion.ai.enabled'] ? (isZh ? '已开启' : 'ON') : undefined}
@@ -1035,13 +1202,15 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
             />
           </SettingRow>
 
-          {config['dsh.completion.ai.enabled'] ? (
+          {(config['dsh.completion.ai.enabled'] ||
+            (config['dsh.completion.dictionary.enabled'] !== false &&
+              (config['dsh.completion.dictionary.source'] ?? 'dictionary') === 'ai')) ? (
             <>
               <SettingRow
                 label={isZh ? 'AI 补全模型（DSH 已配置模型）' : 'AI Completion Model (DSH)'}
                 desc={isZh
-                  ? '直接复用 DeepSeek Harness 已配置的模型供应商与模型列表；留空则自动选用首个可用模型。'
-                  : 'Select a provider & model configured in DeepSeek Harness, or leave as default.'}
+                  ? '供 AI 虚影补全与「AI 单词补全」共同使用；直接复用 DeepSeek Harness 已配置的模型列表，留空则自动选用首个可用模型。'
+                  : 'Shared by AI inline ghost completion and AI word completion. Leave empty to use the first available DSH model.'}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <select
@@ -1109,21 +1278,23 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
                 </div>
               </SettingRow>
 
-              <SettingRow
-                label={isZh ? 'AI 补全触发延迟' : 'AI Completion Trigger Delay'}
-                desc={isZh ? '输入停顿多久后触发一次虚影补全请求（延迟越短响应越快，但请求次数更多）。' : 'Idle debounce delay before requesting an inline AI suggestion.'}
-              >
-                <SegmentedPills
-                  value={String(config['dsh.completion.ai.debounceMs'] ?? 250)}
-                  options={[
-                    { value: '180', label: '180ms' },
-                    { value: '250', label: '250ms' },
-                    { value: '450', label: '450ms' },
-                    { value: '700', label: '700ms' },
-                  ]}
-                  onChange={v => setAndSave('dsh.completion.ai.debounceMs', Number(v))}
-                />
-              </SettingRow>
+              {config['dsh.completion.ai.enabled'] ? (
+                <SettingRow
+                  label={isZh ? 'AI 补全触发延迟' : 'AI Completion Trigger Delay'}
+                  desc={isZh ? '输入停顿多久后触发一次虚影补全请求（延迟越短响应越快，但请求次数更多）。' : 'Idle debounce delay before requesting an inline AI suggestion.'}
+                >
+                  <SegmentedPills
+                    value={String(config['dsh.completion.ai.debounceMs'] ?? 250)}
+                    options={[
+                      { value: '180', label: '180ms' },
+                      { value: '250', label: '250ms' },
+                      { value: '450', label: '450ms' },
+                      { value: '700', label: '700ms' },
+                    ]}
+                    onChange={v => setAndSave('dsh.completion.ai.debounceMs', Number(v))}
+                  />
+                </SettingRow>
+              ) : null}
             </>
           ) : null}
 

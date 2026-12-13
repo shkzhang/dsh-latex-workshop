@@ -173,6 +173,8 @@ export function TexFileTab({
               ? (state.config['view.pdf.synctex.keybinding'] ?? 'ctrl-click')
               : (state.config['dsh.editor.synctex.keybinding'] as 'ctrl-click' | 'double-click')
           }
+          wordCompletionEnabled={state.config['dsh.completion.dictionary.enabled'] !== false}
+          wordCompletionSource={state.config['dsh.completion.dictionary.source'] ?? 'dictionary'}
           aiCompletionEnabled={Boolean(state.config['dsh.completion.ai.enabled'])}
           aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 450}
           annotations={state.annotations.filter(a => a.file === filePath)}

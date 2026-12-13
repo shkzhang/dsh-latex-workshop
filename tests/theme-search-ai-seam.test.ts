@@ -92,14 +92,25 @@ describe('Auto preview theme, unified search-replace, AI trigger heuristics & se
       }),
     ).toBe(false)
 
-    // Reject mid-word cursor edits
+    // Allow typing new words like "Howev" even right before existing text on the same line
     expect(
       shouldAutoTriggerAiCompletion({
         insertedLength: 1,
         deletedLength: 0,
-        prefix: 'Active percep',
-        beforeOnLine: 'Active percep',
-        afterOnLine: 'tion enables robots.',
+        prefix: 'We study active perception. Howev',
+        beforeOnLine: 'Howev',
+        afterOnLine: 'Demonstrations are a natural source.',
+      }),
+    ).toBe(true)
+
+    // Reject large pastes
+    expect(
+      shouldAutoTriggerAiCompletion({
+        insertedLength: 200,
+        deletedLength: 0,
+        prefix: 'We study active perception. ',
+        beforeOnLine: 'We study active perception. ',
+        afterOnLine: '',
       }),
     ).toBe(false)
 

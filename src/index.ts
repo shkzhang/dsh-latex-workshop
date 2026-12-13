@@ -8,6 +8,7 @@ import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { CompletionCatalog } from './engine/completion/catalog.js'
+import { WordDictionaryService } from './engine/completion/dictionary.js'
 import { setCustomToolPath } from './engine/proc-env.js'
 import { TranslationService, parseJsonStringArray } from './engine/translate/translation.js'
 import { WorkspaceManager } from './engine/workspace-manager.js'
@@ -206,6 +207,7 @@ export function apply(ctx: Context): void {
   setCustomToolPath(configStore.getGlobalConfig()['latex.env.path'])
   const previewServer = new PreviewServer(PLUGIN_ROOT)
   const completionCatalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
+  const dictionaryService = new WordDictionaryService(process.env.DSH_HOME)
   const dshLlm = createDshLlmBridge(ctx)
 
   // Optional DSH LLM bridge for the `dsh` translation engine
@@ -259,6 +261,7 @@ export function apply(ctx: Context): void {
         previewServer,
         translationService,
         completionCatalog,
+        dictionaryService,
         dshLlm,
       })
       broadcastFn = mounted.broadcast

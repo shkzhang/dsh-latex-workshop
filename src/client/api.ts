@@ -11,6 +11,8 @@ import type {
   AnnotationStatus,
   CheckCitesResult,
   CompletionEntry,
+  DictionaryStatus,
+  DictionaryWordEntry,
   DshModelGroup,
   HtmlSyncAnchor,
   HtmlSyncSourceResult,
@@ -416,6 +418,45 @@ export const latexApi = {
     const qs = refresh ? '?refresh=1' : ''
     return fetchJson<{ providers: DshModelGroup[]; available: boolean; error?: string }>(`${API_ROUTES.dshModels}${qs}`)
   },
+  dictionaryStatus: () => fetchJson<DictionaryStatus>(API_ROUTES.dictionaryStatus),
+  dictionaryDownload: (url?: string) =>
+    fetchJson<DictionaryStatus>(API_ROUTES.dictionaryDownload, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(url ? { url } : {}),
+    }),
+  dictionaryDelete: () =>
+    fetchJson<DictionaryStatus>(API_ROUTES.dictionaryDelete, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
+  dictionaryLookup: (q: string, limit = 25, signal?: AbortSignal) => {
+    const qs = new URLSearchParams({ q, limit: String(limit) })
+    return fetchJson<{ items: DictionaryWordEntry[]; source: 'ecdict' | 'builtin' }>(
+      `${API_ROUTES.dictionaryLookup}?${qs.toString()}`,
+      { signal },
+    )
+  },
+  dictionaryAiSuggest: (
+    payload: {
+      workspace?: string
+      prefix: string
+      context: string
+      lang?: string
+      limit?: number
+    },
+    signal?: AbortSignal,
+  ) =>
+    fetchJson<{ items: DictionaryWordEntry[]; source: 'ai'; provider?: string; model?: string; error?: string; unavailable?: boolean }>(
+      API_ROUTES.dictionaryAiSuggest,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      },
+    ),
   aiComplete: (
     payload: {
       workspace: string

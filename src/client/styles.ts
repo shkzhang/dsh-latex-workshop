@@ -2638,6 +2638,37 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 }
 .dsh-lw-editor-wrap .cm-completionIcon-text:after { content: "/"; font-size: 11px; }
 
+/* English dictionary word completion icon */
+.dsh-lw-editor-wrap .cm-completionIcon-word {
+  color: #059669;
+  background: rgba(16, 185, 129, 0.14);
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-completionIcon-word {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.2);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-word:after {
+  content: "Aa";
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* AI contextual word completion icon */
+.dsh-lw-editor-wrap .cm-completionIcon-aiword {
+  color: #7c3aed;
+  background: rgba(124, 58, 237, 0.14);
+}
+[data-ds-dark-theme] .dsh-lw-editor-wrap .cm-completionIcon-aiword {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.22);
+}
+.dsh-lw-editor-wrap .cm-completionIcon-aiword:after {
+  content: "✦";
+  font-size: 11px;
+}
+
 /* Side documentation card (matching VS Code IntelliSense detail popup) */
 .dsh-lw-editor-wrap .cm-completionInfo {
   border: 0.5px solid var(--lw-border-strong) !important;
@@ -2666,6 +2697,57 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   border-bottom: 0.5px solid var(--lw-border);
   white-space: pre-wrap;
   word-break: break-word;
+}
+.dsh-lw-word-info-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dsh-lw-word-info-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--lw-fg);
+}
+.dsh-lw-word-info-phonetic {
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: 11.5px;
+  color: var(--lw-fg-secondary);
+}
+.dsh-lw-word-info-tag {
+  margin-left: auto;
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+[data-ds-dark-theme] .dsh-lw-word-info-tag {
+  color: #6ee7b7;
+}
+.dsh-lw-word-info-tag.ai {
+  background: rgba(124, 58, 237, 0.14);
+  color: #7c3aed;
+}
+[data-ds-dark-theme] .dsh-lw-word-info-tag.ai {
+  color: #c4b5fd;
+}
+.dsh-lw-word-info-trans {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--lw-fg);
+  white-space: pre-wrap;
+}
+.dsh-lw-word-info-def {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 0.5px dashed var(--lw-border);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--lw-fg-secondary);
+  white-space: pre-wrap;
 }
 .dsh-lw-comp-info-body {
   padding: 8px 11px;
@@ -2722,9 +2804,81 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   right: auto;
   bottom: auto;
 }
+.dsh-lw-ai-ghost-pill.icon-only {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 999px;
+  gap: 0;
+  pointer-events: none;
+}
+.dsh-lw-ai-icon-loader {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+}
+.dsh-lw-ai-icon-loader::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid transparent;
+  border-top-color: var(--lw-accent);
+  border-right-color: color-mix(in srgb, var(--lw-accent) 45%, transparent);
+  animation: dshLwSpin 0.85s linear infinite;
+}
 .dsh-lw-ai-ghost-pill.loading {
   color: var(--lw-accent);
   border-color: color-mix(in srgb, var(--lw-accent) 48%, transparent);
+}
+.dsh-lw-dict-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 440px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer1);
+}
+.dsh-lw-dict-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--lw-fg);
+}
+.dsh-lw-dict-sub {
+  font-size: 11px;
+  color: var(--lw-fg-secondary);
+  line-height: 1.45;
+}
+.dsh-lw-dict-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--lw-bg-layer2);
+  overflow: hidden;
+}
+.dsh-lw-dict-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--lw-accent);
+  transition: width 0.25s ease;
+}
+.dsh-lw-dict-progress-bar.indeterminate {
+  width: 45%;
+  animation: dshLwDictSlide 1.1s ease-in-out infinite;
+}
+@keyframes dshLwDictSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
 }
 .dsh-lw-ai-ghost-pill.error {
   color: #dc2626;

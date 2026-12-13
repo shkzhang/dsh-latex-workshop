@@ -1219,6 +1219,8 @@ export function LatexWorkbench({
                 wordWrap={state.config['dsh.editor.wordWrap']}
                 showToolbar={true}
                 syncKeybinding={editorSyncKeybinding}
+                wordCompletionEnabled={state.config['dsh.completion.dictionary.enabled'] !== false}
+                wordCompletionSource={state.config['dsh.completion.dictionary.source'] ?? 'dictionary'}
                 aiCompletionEnabled={Boolean(state.config['dsh.completion.ai.enabled'])}
                 aiCompletionDebounceMs={state.config['dsh.completion.ai.debounceMs'] ?? 250}
                 diagnostics={activeDiags}

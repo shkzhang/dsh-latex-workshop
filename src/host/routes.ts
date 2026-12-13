@@ -43,6 +43,7 @@ import {
 } from '../engine/extras/tools.js'
 import { scanProjectTodos, searchProjectFiles } from '../engine/search.js'
 import type { CompletionCatalog } from '../engine/completion/catalog.js'
+import { WordDictionaryService, parseAiWordSuggestions } from '../engine/completion/dictionary.js'
 import type { WorkspaceManager } from '../engine/workspace-manager.js'
 import type { LatexConfigStore } from './config-store.js'
 import type { PreviewServer } from './preview-server.js'
@@ -86,6 +87,7 @@ export interface HostRouteDeps {
   previewServer: PreviewServer
   translationService: TranslationService
   completionCatalog: CompletionCatalog
+  dictionaryService?: WordDictionaryService
   dshLlm?: DshLlmBridge
 }
 
@@ -94,6 +96,10 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   dispose: () => void
 } {
   const disposers: Array<() => void> = []
+  const resolvedDeps: HostRouteDeps & { dictionaryService: WordDictionaryService } = {
+    ...deps,
+    dictionaryService: deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME),
+  }
   const wss = new WebSocketServer({ noServer: true })
   const clients = new Map<WebSocket, { workspace?: string }>()
 
@@ -175,7 +181,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     path: ROUTE_PREFIX,
     handler: async (req, res) => {
       try {
-        await handleHttp(req, res, deps, broadcast)
+        await handleHttp(req, res, resolvedDeps, broadcast)
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         sendJson(res, 500, { error: message })
@@ -617,6 +623,106 @@ async function handleHttp(
     }
   }
 
+  // English Word Dictionary: status, open-source ECDICT download/delete, fast prefix lookup & AI word suggest
+  if (pathname === API_ROUTES.dictionaryStatus && method === 'GET') {
+    const dict = deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME)
+    return sendJson(res, 200, dict.getStatus())
+  }
+
+  if (pathname === API_ROUTES.dictionaryDownload && method === 'POST') {
+    const body = await readJsonBody<{ url?: string; wait?: boolean }>(req)
+    const dict = deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME)
+    const status = body.wait
+      ? await dict.downloadAndIndexNow(body.url)
+      : dict.startDownload(body.url)
+    return sendJson(res, 200, status)
+  }
+
+  if (pathname === API_ROUTES.dictionaryDelete && method === 'POST') {
+    const dict = deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME)
+    return sendJson(res, 200, dict.deleteDownloaded())
+  }
+
+  if (pathname === API_ROUTES.dictionaryLookup && method === 'GET') {
+    const q = url.searchParams.get('q') ?? ''
+    const limitRaw = Number.parseInt(url.searchParams.get('limit') ?? '25', 10)
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 25
+    const dict = deps.dictionaryService ?? new WordDictionaryService(process.env.DSH_HOME)
+    return sendJson(res, 200, dict.lookup(q, limit))
+  }
+
+  if (pathname === API_ROUTES.dictionaryAiSuggest && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace?: string
+      prefix?: string
+      context?: string
+      lang?: string
+      limit?: number
+    }>(req)
+    const typed = (body.prefix ?? '').trim()
+    if (typed.length < 2) {
+      return sendJson(res, 200, { items: [], source: 'ai' })
+    }
+    const cfg = deps.configStore.getConfig(body.workspace)
+    if (!deps.dshLlm) {
+      return sendJson(res, 200, { items: [], source: 'ai', unavailable: true })
+    }
+    const maxItems = Math.max(3, Math.min(10, body.limit ?? 7))
+    const contextSnippet = (body.context ?? '').slice(-320).trim()
+    const isEn = body.lang === 'en'
+    const system = isEn
+      ? [
+          'You are a fast academic writing word-completion assistant.',
+          'Given surrounding context and the partial or possibly misspelled letters the author is typing, provide 5-8 best candidate English words with concise meanings.',
+          'Output ONLY a strict JSON array with no markdown fences or extra text:',
+          '[{"word":"however","phonetic":"haʊˈevə(r)","translation":"adv. nevertheless; on the other hand","definition":"used to introduce a contrasting statement"}]',
+        ].join('\n')
+      : [
+          '你是一个学术写作单词补全助手，你需要协助作者快速写作。',
+          '你的任务是根据上下文给出用户正在输入的单词备选补全（用户可能只输入了单词的一部分，也可能有拼写错误或字母颠倒），请提供 5-8 个最贴合语境的备选英文单词并附上简明音标与中英文释义。',
+          '严格只输出 JSON 数组，不要输出任何额外解释或代码块标记，格式如下：',
+          '[{"word":"however","phonetic":"haʊˈevə(r)","translation":"adv. 然而；但是","definition":"used to introduce a contrasting statement"}]',
+        ].join('\n')
+    const userText = [
+      `用户输入附近的上下文【${contextSnippet || '(无)'}】`,
+      `用户正在输入的字母【${typed}】`,
+    ].join('\n')
+
+    const ac = new AbortController()
+    const onClose = () => ac.abort()
+    req.on('close', onClose)
+    const timer = setTimeout(() => ac.abort(), 12000)
+    try {
+      const resp = await deps.dshLlm.runPrompt({
+        provider: cfg['dsh.completion.ai.provider'] || undefined,
+        model: cfg['dsh.completion.ai.model'] || undefined,
+        system,
+        userText,
+        maxTokens: 320,
+        signal: ac.signal,
+      })
+      const items = parseAiWordSuggestions(resp.text, maxItems)
+      return sendJson(res, 200, {
+        items,
+        source: 'ai',
+        provider: resp.provider,
+        model: resp.model,
+      })
+    } catch (err) {
+      if (ac.signal.aborted) {
+        return sendJson(res, 200, { items: [], source: 'ai', aborted: true })
+      }
+      return sendJson(res, 200, {
+        items: [],
+        source: 'ai',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      clearTimeout(timer)
+      req.off('close', onClose)
+    }
+  }
+
   // AI-driven contextual LaTeX inline ghost-text completion (Fill-in-the-Middle, supports streaming NDJSON)
   if (pathname === API_ROUTES.aiComplete && method === 'POST') {
     const body = await readJsonBody<{
@@ -691,7 +797,7 @@ async function handleHttp(
           rawAcc += chunk.delta
           if (chunk.provider) usedProvider = chunk.provider
           if (chunk.model) usedModel = chunk.model
-          const cleaned = sanitizeAiCompletion(rawAcc, prefix, suffix)
+          const cleaned = sanitizeAiCompletion(rawAcc, prefix, suffix, true)
           if (cleaned && cleaned !== lastSent) {
             lastSent = cleaned
             res.write(`${JSON.stringify({ completion: cleaned, provider: usedProvider, model: usedModel, done: false })}\n`)
@@ -702,7 +808,7 @@ async function handleHttp(
             break
           }
         }
-        const finalClean = sanitizeAiCompletion(rawAcc, prefix, suffix)
+        const finalClean = sanitizeAiCompletion(rawAcc, prefix, suffix, false)
         if (!res.writableEnded) {
           res.write(`${JSON.stringify({ completion: finalClean, provider: usedProvider, model: usedModel, done: true })}\n`)
           res.end()
@@ -1124,7 +1230,12 @@ async function handleHttp(
   sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` })
 }
 
-export function sanitizeAiCompletion(raw: string, prefix: string, suffix: string): string {
+export function sanitizeAiCompletion(
+  raw: string,
+  prefix: string,
+  suffix: string,
+  isStreaming = false,
+): string {
   if (!raw) return ''
   let text = raw.replace(/\r\n/g, '\n')
   // Strip accidental markdown code fences
@@ -1136,6 +1247,21 @@ export function sanitizeAiCompletion(raw: string, prefix: string, suffix: string
   text = text.replace(/<<<(?:BEFORE_CURSOR|CURSOR|AFTER_CURSOR)>>>/g, '')
   // Trim trailing whitespace-only lines
   text = text.replace(/\n+$/, '')
+
+  // Guard mid-word streaming echo (e.g., prefix ends with "Howev", first chunk is "How"):
+  // wait for subsequent chunks instead of flickering "HowevHow".
+  const trailingWordMatch = /([A-Za-z]{2,32})$/.exec(prefix)
+  if (trailingWordMatch) {
+    const trailingWord = trailingWordMatch[1]!
+    const textLower = text.toLowerCase()
+    const wordLower = trailingWord.toLowerCase()
+    if (isStreaming && text.length < trailingWord.length && wordLower.startsWith(textLower)) {
+      return ''
+    }
+    if (textLower.startsWith(wordLower)) {
+      text = text.slice(trailingWord.length)
+    }
+  }
 
   // Remove accidental overlap with end of prefix (up to 80 chars)
   const prefixTail = prefix.slice(-80)
