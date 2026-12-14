@@ -1,0 +1,53 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>DSH LaTeX Workshop</title>
+
+  <!-- Background -->
+  <rect width="512" height="512" rx="72" fill="#0B1020"/>
+
+  <!-- Left tile: LaTeX Source & Math -->
+  <rect x="68" y="84" width="182" height="190" rx="38" fill="url(#lw_left_grad)"/>
+
+  <!-- Right tile: Live PDF / HTML Preview -->
+  <rect x="262" y="84" width="182" height="190" rx="38" fill="url(#lw_right_grad)"/>
+
+  <!-- Bottom center overlapping tile: AI + Sync -->
+  <rect x="166" y="240" width="180" height="176" rx="36" fill="#EEF2FF" stroke="#161E31" stroke-width="11"/>
+
+  <!-- Left glyph: crisp Sigma (Σ) for LaTeX / Math -->
+  <path d="M196 138H126L164 179L126 220H196" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M196 138V152M196 206V220" stroke="#FFFFFF" stroke-width="16" stroke-linecap="round"/>
+
+  <!-- Right glyph: crisp typeset PDF page preview lines -->
+  <rect x="304" y="132" width="98" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.96"/>
+  <rect x="304" y="164" width="76" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.72"/>
+  <rect x="304" y="190" width="94" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.72"/>
+  <rect x="304" y="216" width="58" height="12" rx="6" fill="#FFFFFF" fill-opacity="0.54"/>
+
+  <!-- Bottom center glyph: 4-point AI Sparkle + subtle corner star -->
+  <path d="M256 276C260 307 268 315 299 319C268 323 260 331 256 362C252 331 244 323 213 319C244 315 252 307 256 276Z" fill="url(#lw_spark_grad)"/>
+  <circle cx="304" cy="282" r="9" fill="#6366F1"/>
+  <circle cx="212" cy="358" r="6.5" fill="#10B981"/>
+
+  <!-- Subtle bottom tile depth -->
+  <rect x="166" y="240" width="180" height="176" rx="36" fill="url(#lw_shadow)" opacity="0.1"/>
+
+  <defs>
+    <linearGradient id="lw_left_grad" x1="68" y1="84" x2="250" y2="274" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6FA0FF"/>
+      <stop offset="1" stop-color="#4F6EF7"/>
+    </linearGradient>
+    <linearGradient id="lw_right_grad" x1="262" y1="84" x2="444" y2="274" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#34D399"/>
+      <stop offset="1" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="lw_spark_grad" x1="213" y1="276" x2="299" y2="362" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+    <radialGradient id="lw_shadow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse"
+      gradientTransform="translate(256 328) rotate(90) scale(100)">
+      <stop stop-color="#000000"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+</svg>

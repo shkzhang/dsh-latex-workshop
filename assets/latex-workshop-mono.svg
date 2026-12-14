@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <title>DSH LaTeX Workshop</title>
+  <g stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7.5 13H4.6a2 2 0 0 1-2-2V5.6a2 2 0 0 1 2-2h4.4a2 2 0 0 1 2 2V11"/>
+    <path d="M16.5 13h2.9a2 2 0 0 0 2-2V5.6a2 2 0 0 0-2-2H15a2 2 0 0 0-2 2V11"/>
+    <path d="M8.5 6.4H5.3L7.2 8.3L5.3 10.2H8.5" stroke-width="1.35"/>
+    <path d="M15.4 6.8h3.4M15.4 9.6h2.4" stroke-width="1.35"/>
+    <rect x="7.4" y="11" width="9.2" height="9.2" rx="2.1"/>
+    <path d="M12 13.1c.25 1.7.75 2.2 2.4 2.45-1.65.25-2.15.75-2.4 2.45-.25-1.7-.75-2.2-2.4-2.45 1.65-.25 2.15-.75 2.4-2.45Z" fill="currentColor" stroke="none"/>
+  </g>
+</svg>

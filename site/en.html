@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080a10">
+  <meta name="description" content="AI-native LaTeX Workshop plugin for DeepSeek Harness — Overleaf-style multi-file workbench, fast TeX Live & Pandoc builds, PDF.js & HTML5 3-pane preview, 3-way SyncTeX, bilingual math translation, bundled ECDICT + AI Tab completion, review annotations, whole-paper history diff, and 18 Agent tools.">
+  <meta property="og:title" content="DSH LaTeX Workshop — Write papers where AI lives.">
+  <meta property="og:description" content="Complete multi-file LaTeX editing, live PDF/HTML preview, math-safe translation, AI completion, and 18 Agent tools inside DeepSeek Harness.">
+  <meta property="og:image" content="./media/workbench-hero-dark.png">
+  <title>DSH LaTeX Workshop — Write papers where AI lives.</title>
+  <link rel="icon" href="./logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./showcase.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="./en.html">
+        <img src="./logo.svg" width="30" height="30" alt="">
+        <span>DSH LaTeX Workshop</span>
+      </a>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="#features">Highlights</a>
+        <a href="#demo">Tour</a>
+        <a href="#spotlight">Spotlight</a>
+        <a href="#setup">Quick Start</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="topbar-star" href="https://github.com/shkzhang/dsh-latex-workshop" target="_blank" rel="noopener" aria-label="Star on GitHub">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.4l2.92 5.92 6.53.95-4.72 4.6 1.11 6.5L12 17.3l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.4z"/></svg>
+          <span>Star</span>
+        </a>
+        <a class="lang-btn" href="./index.html" lang="zh-CN">简体中文</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero shell">
+      <div class="pill"><span class="pill-dot" aria-hidden="true"></span>DeepSeek Harness Plugin · AI-Native Academic Writing &amp; LaTeX Publishing</div>
+      <h1>Write papers,<br><span class="grad">where AI lives.</span></h1>
+      <p class="hero-lead">Bring an Overleaf-style multi-file workbench, fast local TeX Live &amp; Pandoc builds, live PDF.js + bilingual HTML preview, virtual argument hints, bundled ECDICT + AI Tab completion, review annotations, whole-paper history diff, and 18 native Agent tools into one DeepSeek Harness surface.</p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="#setup">Quick Start</a>
+        <a class="btn btn-ghost" href="#demo">Explore Showcase</a>
+      </div>
+
+      <!-- Interactive 8-Module Capability Indicator -->
+      <div class="work-widget" id="work-widget" aria-label="Interactive 8-module workflow preview">
+        <div class="work-top">
+          <span class="work-title"><span class="pill-dot" aria-hidden="true"></span>8 Integrated Modules · Click any module or motion style to preview</span>
+          <div class="work-motions" role="group" aria-label="Switch motion">
+            <button type="button" class="motion-btn" data-motion="bounce" aria-pressed="false">Bounce</button>
+            <button type="button" class="motion-btn" data-motion="spin" aria-pressed="true">Spin</button>
+            <button type="button" class="motion-btn" data-motion="breathe" aria-pressed="false">Breathe</button>
+          </div>
+        </div>
+        <div class="work-center">
+          <div class="work-pill">
+            <span class="work-mark" id="work-mark" data-motion="spin" aria-hidden="true"></span>
+            <span class="work-shimmer" id="work-status">latexmk incremental PDF built</span>
+            <span class="work-timer" id="work-timer">496ms</span>
+          </div>
+        </div>
+        <div class="work-dock" id="work-dock"></div>
+      </div>
+
+      <!-- Interactive Stage Showcase Tabs -->
+      <div class="stage-wrap" id="demo">
+        <div class="stage-tabs" role="tablist" aria-label="Live interface showcase">
+          <button type="button" class="stage-tab" role="tab" aria-selected="true" aria-controls="panel-tour" data-caption="Full visual tour across dark/light workbench, 3-pane bilingual HTML+PDF preview, ECDICT & AI ghost completion, whole-paper history diff, and Settings Center.">Animated Tour</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-dark" data-caption="Dark Full-Canvas Workbench: stable paper file tree, numbered outline, CodeMirror 6 editor with TODO/NOTE badges, and adaptive dark PDF.js preview.">Dark Workbench</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-light" data-caption="Light Academic Mode: automatically follows DeepSeek Harness appearance for crisp daytime manuscript editing.">Light Mode</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-3pane" data-caption="3-Pane LaTeX + Bilingual HTML + PDF: viewport-first math-preserving translation rendered with native KaTeX.">3-Pane Bilingual</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-comp" data-caption="Smart Completion &amp; Annotations: bundled 58k-word ECDICT definitions, AI Tab ghost suggestions, and bidirectional AI/author review notes.">Completion &amp; Notes</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-diff" data-caption="Whole-Paper History &amp; LCS Diff: stored cleanly outside your paper repo in ~/.dsh with changed-file filtering, labels, and one-click restore.">Whole-Paper Diff</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-settings" data-caption="6-Tab Visual Settings Center: academic presets, live TeX/Pandoc toolchain health checks, bundled ECDICT, and independent AI model controls.">Settings Center</button>
+        </div>
+
+        <div class="window-frame">
+          <div class="window-bar">
+            <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>DeepSeek Harness Desktop · DSH LaTeX Workshop</span>
+            <span>main.tex</span>
+          </div>
+          <div class="window-body">
+            <div class="stage-panel" id="panel-tour" role="tabpanel">
+              <img src="./media/demo-tour.gif" alt="DSH LaTeX Workshop animated feature tour">
+            </div>
+            <div class="stage-panel" id="panel-dark" role="tabpanel" hidden>
+              <img src="./media/workbench-hero-dark.png" alt="DSH LaTeX Workshop dark workbench" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-light" role="tabpanel" hidden>
+              <img src="./media/workbench-hero-light.png" alt="DSH LaTeX Workshop light workbench" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-3pane" role="tabpanel" hidden>
+              <img src="./media/focus-3pane-translate.png" alt="3-pane LaTeX, bilingual HTML, and PDF preview" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-comp" role="tabpanel" hidden>
+              <img src="./media/focus-completion-notes.png" alt="Bundled ECDICT word completion, AI ghost text, and review annotations" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-diff" role="tabpanel" hidden>
+              <img src="./media/focus-history-diff.png" alt="Whole-paper history and line-by-line LCS diff modal" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-settings" role="tabpanel" hidden>
+              <img src="./media/focus-settings-general.png" alt="6-tab visual Settings Center and live toolchain health check" data-zoomable loading="lazy">
+            </div>
+          </div>
+        </div>
+        <p class="stage-caption" id="stage-caption">Full visual tour across dark/light workbench, 3-pane bilingual HTML+PDF preview, ECDICT &amp; AI ghost completion, whole-paper history diff, and Settings Center.</p>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="shell">
+        <div class="section-head center">
+          <p class="eyebrow">Four Core Pillars</p>
+          <h2>From first draft to camera-ready, all in one flow.</h2>
+          <p class="section-sub">Combining local TeX speed and privacy, Overleaf-grade ergonomics, and deep DeepSeek Harness Agent collaboration.</p>
+        </div>
+        <div class="pillar-grid">
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">01</span>
+              <h3>Overleaf-Style Workbench + Native Files Integration</h3>
+            </div>
+            <p>Full-canvas <code>LaTeX</code> tab right beside Chat, plus automatic takeover of <code>.tex / .bib / .cls / .sty</code> in DSH's Files tree. Stable file tree, numbered outline, project search, TODO scanner, and persisted layout/scroll state.</p>
+            <div class="pillar-tags"><span>LaTeX / HTML / PDF 3-Pane</span><span>Resizable Splitters</span><span>Shared Store, Zero Duplication</span></div>
+          </article>
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">02</span>
+              <h3>3-Way SyncTeX &amp; Math-Safe Bilingual Translation</h3>
+            </div>
+            <p>Jump bidirectionally across LaTeX, HTML, and PDF with <code>Ctrl/Cmd+Click</code> or double-click. Built-in Google, Microsoft Azure, AI, and DSH LLM translation engines with automatic fallback and native KaTeX rendering.</p>
+            <div class="pillar-tags"><span>LaTeX ↔ HTML ↔ PDF</span><span>Viewport-First Translation</span><span>Auto Theme Tracking</span></div>
+          </article>
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">03</span>
+              <h3>3-Tier Completion: Virtual Hints + ECDICT + AI Tab</h3>
+            </div>
+            <p>Non-intrusive gray argument hints with <code>Tab / Shift+Tab</code> navigation; bundled 3.6 MB 58k-word ECDICT ranked by corpus frequency + personal Frecency (plus optional AI mode); streamed AI Tab ghost text with figure caption/label awareness and 0ms context cache.</p>
+            <div class="pillar-tags"><span>Virtual Argument Hints</span><span>Bundled 58k ECDICT</span><span>AI Tab Context Cache</span></div>
+          </article>
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">04</span>
+              <h3>Deep Agent Synergy: 18 Tools, Annotations &amp; Diff</h3>
+            </div>
+            <p>Exposes 18 structured Agent tools (build, diagnostics, cite check, word count, navigate highlight, review notes, and checkpoints). Quote text from any view into Chat or Side Chat, and inspect whole-paper LCS diffs without polluting Git.</p>
+            <div class="pillar-tags"><span>18 Native Agent Tools</span><span>AI + Author Notes</span><span>Whole-Paper LCS Diff</span></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="spotlight">
+      <div class="shell">
+        <div class="section-head">
+          <p class="eyebrow">Visual Spotlight</p>
+          <h2>Every interaction crafted for real academic writing.</h2>
+        </div>
+
+        <div class="spotlights">
+          <div class="spotlight">
+            <div class="spot-copy">
+              <p class="eyebrow">01 / Multi-File Workbench &amp; Adaptive Live Preview</p>
+              <h3>Stable project tree, numbered outline, and scroll-preserving PDF.js.</h3>
+              <p>The sidebar file tree stays anchored to your paper root regardless of active sub-files, with drag-to-move, file uploads, and one-click <code>\includegraphics</code> insertion alongside auto-themed PDF.js 5.4.</p>
+              <ul class="spot-points">
+                <li>Fixed-width diagnostic lint gutter eliminates text wrapping jitter during compilation</li>
+                <li>Inline color-coded <code>% TODO / FIXME / NOTE</code> &amp; <code>\todo{}</code> badges with sidebar jump</li>
+                <li>Floating bottom-right AI status orb with auto-hiding composer on send</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/workbench-hero-dark.png" alt="DSH LaTeX Workshop dark multi-file workbench" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spotlight reverse">
+            <div class="spot-copy">
+              <p class="eyebrow">02 / 3-Pane Split &amp; Math-Preserving Bilingual Translation</p>
+              <h3>LaTeX source, bilingual HTML, and publication PDF side by side.</h3>
+              <p>Compile Pandoc HTML5 and TeX Live PDF in parallel. Toggle translation for viewport-first bilingual paragraphs with KaTeX formula preservation, or select/click any PDF passage for a pinnable SyncTeX-backed translation popover.</p>
+              <ul class="spot-points">
+                <li>4 translation engines (Google, Microsoft, OpenAI-compatible AI, DSH LLM) with automatic fallback</li>
+                <li>Protects inline <code>$...$</code>, display math, and <code>\cite{}</code> placeholders verbatim</li>
+                <li>Trigger SyncTeX in any active pane to synchronize all other open views simultaneously</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/focus-3pane-translate.png" alt="3-pane LaTeX, bilingual HTML, and PDF preview" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spotlight">
+            <div class="spot-copy">
+              <p class="eyebrow">03 / ECDICT Frequency Dictionary, AI Ghost Text &amp; Review Notes</p>
+              <h3>Completion built for papers, paired with live AI review annotations.</h3>
+              <p>Bundled 58,199-word core ECDICT works offline out of the box with IPA phonetics, definitions, corpus frequency sorting, and 7-day Frecency boosts for your recent vocabulary — seamlessly paired with streamed AI Tab ghost text and bidirectional review annotations.</p>
+              <ul class="spot-points">
+                <li>Virtual italic <code>[options]</code> / <code>name</code> hints never leak into saved <code>.tex</code> files</li>
+                <li>Dual-layer context caching &amp; zero re-prediction while typing matches active ghost text</li>
+                <li>Hover gutter indicators for note previews; resolved notes automatically clear highlights</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/focus-completion-notes.png" alt="ECDICT word completion, AI ghost text, and review annotations" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spotlight reverse">
+            <div class="spot-copy">
+              <p class="eyebrow">04 / Whole-Paper History Snapshots &amp; LCS Diff</p>
+              <h3>A time machine for your manuscript that keeps Git spotless.</h3>
+              <p>All history snapshots live independently under <code>~/.dsh/dsh-latex-workshop/history/</code> with smart throttling. Filter changed files, inspect color-coded LCS diffs, label submission milestones, and restore a single file or the entire paper with one click.</p>
+              <ul class="spot-points">
+                <li>Tracks whole-paper snapshots across <code>.tex</code>, <code>.bib</code>, and figure assets</li>
+                <li>Switch cleanly between “This Change” and “Compare to Current” diff modes</li>
+                <li>Agents can proactively call <code>latex_checkpoint</code> before large structural edits</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/focus-history-diff.png" alt="Whole-paper version history and LCS diff viewer" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spot-duo">
+            <article class="spot-duo-card">
+              <img src="./media/focus-settings-general.png" alt="6-tab Settings Center with academic presets and toolchain health check" data-zoomable loading="lazy">
+              <h3>One-Click Presets &amp; Toolchain Health Check</h3>
+              <p>Switch between XeLaTeX CJK, PDFLaTeX CCF/arXiv, HTML+PDF Parallel, and LuaLaTeX presets while checking all 16 local TeX &amp; Pandoc binaries live.</p>
+            </article>
+            <article class="spot-duo-card">
+              <img src="./media/focus-settings-ai.png" alt="Editor settings with bundled ECDICT and dedicated AI model pickers" data-zoomable loading="lazy">
+              <h3>Bundled ECDICT &amp; Dedicated AI Models</h3>
+              <p>Offline 58k-word core dictionary ready out of the box with optional full extended download, plus independent DSH model pickers for Word AI and Tab AI.</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="setup">
+      <div class="shell">
+        <div class="section-head center">
+          <p class="eyebrow">Quick Start</p>
+          <h2>Start writing in three steps.</h2>
+          <p class="section-sub">One command to install, automatic discovery of local TeX Live &amp; Pandoc, zero boilerplate.</p>
+        </div>
+
+        <div class="setup-steps">
+          <div class="step-card">
+            <span class="step-num">01</span>
+            <h3>Install the Plugin</h3>
+            <p>Install via DSH CLI, or open <strong>Desktop → Plugins → Add plugin</strong> and enter <code>dsh-latex-workshop</code>.</p>
+            <div class="cmd-box">dsh plugin add dsh-latex-workshop</div>
+          </div>
+          <div class="step-card">
+            <span class="step-num">02</span>
+            <h3>Verify TeX Toolchain</h3>
+            <p>Make sure TeX Live / MacTeX / MiKTeX (and optionally Pandoc) is installed, then verify in <strong>Settings → LaTeX Workshop → General</strong>.</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">03</span>
+            <h3>Open Your Paper &amp; Write</h3>
+            <p>Open any paper workspace in DeepSeek Harness and click the top <code>LaTeX</code> tab or any <code>.tex</code> file in the Files sidebar.</p>
+          </div>
+        </div>
+
+        <div class="paths">
+          <article class="path-card">
+            <span class="path-tag">macOS / Linux / Windows · Local Speed</span>
+            <h3>Install TeX Live &amp; Pandoc</h3>
+            <p>On macOS, run <code>brew install --cask mactex-no-gui &amp;&amp; brew install pandoc</code>; on Linux install <code>texlive-full</code> and <code>pandoc</code>; on Windows install TeX Live or MiKTeX. For custom paths, set <code>latex.env.path</code> right in Settings.</p>
+          </article>
+          <article class="path-card alt">
+            <span class="path-tag">AI Collaboration · 18 Native Tools</span>
+            <h3>Ask Your Agent to Build, Fix &amp; Review</h3>
+            <p>Skip copy-pasting compiler logs — ask DeepSeek Harness to “compile and fix all errors”, “review Section 2 and attach line annotations”, or “check unused citations and run word count”. The Agent calls native tools directly and highlights lines in your editor.</p>
+            <a class="path-link" href="https://github.com/shkzhang/dsh-latex-workshop/blob/main/docs/README.md" target="_blank" rel="noopener">Read Full English Reference ↗</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="star-cta-section" aria-labelledby="star-cta-title">
+      <div class="shell">
+        <div class="star-stage-card">
+          <div class="star-copy">
+            <div class="star-copy-head">
+              <img src="./logo.svg" width="20" height="20" alt="">
+              <span>GitHub Open Source · MIT</span>
+            </div>
+            <h2 id="star-cta-title">Enjoying DSH LaTeX Workshop? Give us a Star!</h2>
+            <p>If this AI-native LaTeX workbench accelerates your writing, bilingual reading, and revisions, please star the repo on GitHub — every star helps more researchers discover the project.</p>
+          </div>
+
+          <div class="star-anim-scene" id="star-anim-scene" data-phase="idle">
+            <div class="star-repo-bar">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+              <span>shkzhang / dsh-latex-workshop</span>
+            </div>
+
+            <div class="star-btn-wrap">
+              <span class="star-ring" aria-hidden="true"></span>
+              <span class="star-sparks" aria-hidden="true">
+                <i style="--ang:0deg"></i>
+                <i style="--ang:45deg"></i>
+                <i style="--ang:90deg"></i>
+                <i style="--ang:135deg"></i>
+                <i style="--ang:180deg"></i>
+                <i style="--ang:225deg"></i>
+                <i style="--ang:270deg"></i>
+                <i style="--ang:315deg"></i>
+              </span>
+              <span class="star-plus-one" aria-hidden="true">+1 ⭐</span>
+
+              <a class="star-btn-live" href="https://github.com/shkzhang/dsh-latex-workshop" target="_blank" rel="noopener">
+                <svg class="star-icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                  <path class="star-icon-outline" d="M12 2.6l2.88 5.84 6.45.94-4.66 4.54 1.1 6.42L12 17.3l-5.77 3.04 1.1-6.42-4.66-4.54 6.45-.94L12 2.6z"/>
+                  <path class="star-icon-solid" d="M12 2.2l3.02 6.12 6.75.98-4.88 4.76 1.15 6.72L12 17.6l-6.04 3.18 1.15-6.72-4.88-4.76 6.75-.98L12 2.2z"/>
+                </svg>
+                <span class="star-label-unstarred">Star on GitHub</span>
+                <span class="star-label-starred">Starred</span>
+                <span class="star-count-pill">★</span>
+              </a>
+
+              <svg class="star-cursor" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+                <path d="M6 3.5L22.5 13.2L15.1 15.1L18.4 22.8L14.9 24.3L11.6 16.6L6 21.2V3.5Z" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <p class="star-hint">Click the button above to open the GitHub repository ↗</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="notice" aria-labelledby="notice-title">
+      <div class="shell">
+        <div class="notice-box">
+          <h3 id="notice-title">Open-Source Attributions &amp; Notice</h3>
+          <p>DSH LaTeX Workshop is an independent open-source community plugin for DeepSeek Harness inspired by LaTeX-Workshop and Overleaf. It bundles assets and libraries from Mozilla PDF.js (Apache-2.0), KaTeX (MIT), CodeMirror 6 (MIT), ECDICT (MIT), and LaTeX-Workshop completion metadata (MIT). See <code>THIRD_PARTY_NOTICES.md</code> for full license notices.</p>
+          <p>Local compilation, HTML conversion, and optional translation providers run on your machine or configured endpoints. This project is an independent community effort and is not officially affiliated with upstream tool or service vendors.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="shell footer-inner">
+      <div class="footer-brand">
+        <img src="./logo.svg" width="22" height="22" alt="">
+        <span>DSH LaTeX Workshop</span>
+        <span style="color:var(--subtle);font-weight:400;">· MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="./index.html" lang="zh-CN">简体中文</a>
+        <!-- repository-links -->
+      </div>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Zoom preview">
+    <img src="" alt="">
+  </div>
+</body>
+</html>

@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#080a10">
+  <meta name="description" content="为 DeepSeek Harness 打造的 AI 原生全功能 LaTeX 学术写作工作台：本地高速编译、PDF.js/HTML5 三栏预览、三向 SyncTeX、公式保护双语翻译、ECDICT 与 AI Tab 补全、双向审稿备注、整篇论文 Diff 与 18 个 Agent 工具。">
+  <meta property="og:title" content="DSH LaTeX Workshop — 写论文，在 AI 的主场。">
+  <meta property="og:description" content="在 DeepSeek Harness 中一体化完成多文件 LaTeX 编辑、实时编译、双语对照翻译、AI 智能补全与 Agent 协同审稿。">
+  <meta property="og:image" content="./media/workbench-hero-dark.png">
+  <title>DSH LaTeX Workshop — 写论文，在 AI 的主场。</title>
+  <link rel="icon" href="./logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./showcase.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="./index.html">
+        <img src="./logo.svg" width="30" height="30" alt="">
+        <span>DSH LaTeX Workshop</span>
+      </a>
+      <nav class="nav" aria-label="主导航">
+        <a href="#features">四大特色</a>
+        <a href="#demo">界面巡礼</a>
+        <a href="#spotlight">核心亮点</a>
+        <a href="#setup">极简上手</a>
+      </nav>
+      <div class="topbar-actions">
+        <a class="topbar-star" href="https://github.com/shkzhang/dsh-latex-workshop" target="_blank" rel="noopener" aria-label="在 GitHub 上点亮 Star">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.4l2.92 5.92 6.53.95-4.72 4.6 1.11 6.5L12 17.3l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.4z"/></svg>
+          <span>Star</span>
+        </a>
+        <a class="lang-btn" href="./en.html" lang="en">English</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero shell">
+      <div class="pill"><span class="pill-dot" aria-hidden="true"></span>DeepSeek Harness 插件 · AI 原生学术写作与 LaTeX 出版工作台</div>
+      <h1>写论文，<br><span class="grad">在 AI 的主场。</span></h1>
+      <p class="hero-lead">把 Overleaf 式多文件工作台、TeX Live / Pandoc 高速编译、PDF.js + HTML 双语分屏预览、虚拟参数提示与 AI Tab 补全、双向审稿备注、整篇论文历史 Diff 与 18 个 Agent 工具装进同一个 DeepSeek Harness 界面。</p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="#setup">极简上手</a>
+        <a class="btn btn-ghost" href="#demo">浏览真机界面</a>
+      </div>
+
+      <!-- Interactive 8-Module Capability Indicator -->
+      <div class="work-widget" id="work-widget" aria-label="8 大核心能力矩阵实时预览">
+        <div class="work-top">
+          <span class="work-title"><span class="pill-dot" aria-hidden="true"></span>8 大核心模块协同工作 · 点击任意模块或动效切换预览</span>
+          <div class="work-motions" role="group" aria-label="切换工作动效">
+            <button type="button" class="motion-btn" data-motion="bounce" aria-pressed="false">跳动 Bounce</button>
+            <button type="button" class="motion-btn" data-motion="spin" aria-pressed="true">旋转 Spin</button>
+            <button type="button" class="motion-btn" data-motion="breathe" aria-pressed="false">呼吸 Breathe</button>
+          </div>
+        </div>
+        <div class="work-center">
+          <div class="work-pill">
+            <span class="work-mark" id="work-mark" data-motion="spin" aria-hidden="true"></span>
+            <span class="work-shimmer" id="work-status">latexmk 增量编译 PDF 完成</span>
+            <span class="work-timer" id="work-timer">496ms</span>
+          </div>
+        </div>
+        <div class="work-dock" id="work-dock"></div>
+      </div>
+
+      <!-- Interactive Stage Showcase Tabs -->
+      <div class="stage-wrap" id="demo">
+        <div class="stage-tabs" role="tablist" aria-label="真机界面展示">
+          <button type="button" class="stage-tab" role="tab" aria-selected="true" aria-controls="panel-tour" data-caption="完整功能巡礼：深浅主题双栏工作台、三栏 HTML 双语对照预览、ECDICT 释义与 AI 虚影补全、整篇论文 Diff 与可视化设置中心。">全景动图巡礼</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-dark" data-caption="暗色全屏工作台：稳定论文目录树、分层大纲、CodeMirror 6 编辑器、TODO/NOTE 徽标与自适应暗色 PDF.js 实时预览。">暗色工作台</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-light" data-caption="亮色学术模式：自动跟随 DeepSeek Harness 外观切换，清晰柔和的学术排版阅读体验。">亮色模式</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-3pane" data-caption="LaTeX + HTML 双语对照 + PDF 三栏同屏：视口优先公式保护翻译，KaTeX 精准还原行内与行间公式。">三栏双语预览</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-comp" data-caption="智能补全与双向备注：内置 5.8 万词 ECDICT 音标释义卡 + AI Tab 虚影预测 + 左侧作者/AI 双向审稿批注。">智能补全与备注</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-diff" data-caption="整篇论文历史与 LCS 差异审阅：独立存储于 ~/.dsh 不污染论文 Git，支持变动文件筛选、命名标签与一键恢复。">整篇论文 Diff</button>
+          <button type="button" class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-settings" data-caption="6 大标签页可视化设置中心：一键学术预设、本机 TeX/Pandoc 工具链体检、ECDICT 与独立 AI 补全模型配置。">可视化设置中心</button>
+        </div>
+
+        <div class="window-frame">
+          <div class="window-bar">
+            <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>DeepSeek Harness Desktop · DSH LaTeX Workshop</span>
+            <span>main.tex</span>
+          </div>
+          <div class="window-body">
+            <div class="stage-panel" id="panel-tour" role="tabpanel">
+              <img src="./media/demo-tour.gif" alt="DSH LaTeX Workshop 全景功能巡礼动图">
+            </div>
+            <div class="stage-panel" id="panel-dark" role="tabpanel" hidden>
+              <img src="./media/workbench-hero-dark.png" alt="DSH LaTeX Workshop 暗色全屏工作台" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-light" role="tabpanel" hidden>
+              <img src="./media/workbench-hero-light.png" alt="DSH LaTeX Workshop 亮色工作台" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-3pane" role="tabpanel" hidden>
+              <img src="./media/focus-3pane-translate.png" alt="LaTeX + HTML 双语翻译 + PDF 三栏分屏预览" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-comp" role="tabpanel" hidden>
+              <img src="./media/focus-completion-notes.png" alt="内置 ECDICT 单词补全、AI Tab 虚影与双向审稿备注" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-diff" role="tabpanel" hidden>
+              <img src="./media/focus-history-diff.png" alt="整篇论文版本历史与行级 LCS Diff 审阅" data-zoomable loading="lazy">
+            </div>
+            <div class="stage-panel" id="panel-settings" role="tabpanel" hidden>
+              <img src="./media/focus-settings-general.png" alt="6 标签页可视化设置中心与本机工具链体检" data-zoomable loading="lazy">
+            </div>
+          </div>
+        </div>
+        <p class="stage-caption" id="stage-caption">完整功能巡礼：深浅主题双栏工作台、三栏 HTML 双语对照预览、ECDICT 释义与 AI 虚影补全、整篇论文 Diff 与可视化设置中心。</p>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="shell">
+        <div class="section-head center">
+          <p class="eyebrow">四大核心特色</p>
+          <h2>从初稿到顶会终稿，全链路顺滑掌控。</h2>
+          <p class="section-sub">把本地 TeX 的极速与隐私、Overleaf 的顺手排版、以及 DeepSeek Harness 智能体的深度协作融为一体。</p>
+        </div>
+        <div class="pillar-grid">
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">01</span>
+              <h3>Overleaf 式多文件工作台 + 原生双入口</h3>
+            </div>
+            <p>会话顶栏直达全屏 <code>LaTeX</code> 画布，同时自动接管 DSH 右侧「文件」树中的全部 <code>.tex / .bib / .cls / .sty</code>。目录树、大纲、全局搜索与 TODO 待办一应俱全，布局、页码与光标自动持久化。</p>
+            <div class="pillar-tags"><span>LaTeX / HTML / PDF 三栏</span><span>拖拽调宽与折叠</span><span>零重复资源占用</span></div>
+          </article>
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">02</span>
+              <h3>三向 SyncTeX 与公式保护双语翻译</h3>
+            </div>
+            <p>支持 <code>Ctrl/Cmd+Click</code> 或双击手势在 LaTeX、HTML 与 PDF 三视图间实时双向定位；内置 Google / Microsoft / AI / DSH LLM 四大翻译引擎与自动回退，KaTeX 精准渲染公式不破坏语法。</p>
+            <div class="pillar-tags"><span>LaTeX ↔ HTML ↔ PDF</span><span>视口优先翻译</span><span>自动主题自适应</span></div>
+          </article>
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">03</span>
+              <h3>三层智能补全：虚拟参数 + ECDICT + AI Tab</h3>
+            </div>
+            <p>LaTeX 命令参数采用不落盘的虚拟灰色占位符与 <code>Tab / Shift+Tab</code> 导航；内置 3.6 MB 5.8 万词频版 ECDICT（含个人 Frecency 提升）与可选 AI 纠错；支持 AI Tab 流式虚影、图注/标签感知与零重触发缓存。</p>
+            <div class="pillar-tags"><span>虚拟参数提示</span><span>内置 5.8 万词 ECDICT</span><span>AI Tab 上下文缓存</span></div>
+          </article>
+          <article class="pillar">
+            <div class="pillar-head">
+              <span class="pillar-num">04</span>
+              <h3>AI 深度协同：18 工具、双向备注与论文 Diff</h3>
+            </div>
+            <p>向 DSH 智能体暴露 18 个结构化工具（编译、诊断、查引用、字数、高亮跳转、备注与检查点）；三视图选中文字一键引用到主对话或侧边聊天；整篇论文历史快照独立存储，不污染 Git 仓库。</p>
+            <div class="pillar-tags"><span>18 个原生 Agent 工具</span><span>AI / 作者双向批注</span><span>整篇论文 LCS Diff</span></div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="spotlight">
+      <div class="shell">
+        <div class="section-head">
+          <p class="eyebrow">核心界面聚焦</p>
+          <h2>每一处细节，都为真实科研写作打磨。</h2>
+        </div>
+
+        <div class="spotlights">
+          <div class="spotlight">
+            <div class="spot-copy">
+              <p class="eyebrow">01 / 多文件工作台与自适应实时预览</p>
+              <h3>稳定论文目录、分层大纲与保位置 PDF.js 热更新。</h3>
+              <p>无论切换哪个子章节文件，左侧目录树始终稳定锚定论文根目录；支持拖拽移动、上传图片与一键插入 <code>\includegraphics</code>，内置 PDF.js 5.4 与 <code>auto</code> 主题无缝跟随系统深浅色。</p>
+              <ul class="spot-points">
+                <li>固定宽度的左侧诊断槽，编译过程中绝不引起正文宽度抖动</li>
+                <li><code>% TODO / FIXME / NOTE</code> 与 <code>\todo{}</code> 编辑器内高亮徽标与侧栏快速跳转</li>
+                <li>右下角悬浮球实时展示对话 Agent 运行进度，发消息自动收起输入框</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/workbench-hero-dark.png" alt="DSH LaTeX Workshop 暗色多文件工作台" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spotlight reverse">
+            <div class="spot-copy">
+              <p class="eyebrow">02 / 三栏同屏与公式保护双语翻译</p>
+              <h3>源码、双语对照 HTML 与出版级 PDF，一屏尽览。</h3>
+              <p>并行编译 Pandoc HTML5 与 TeX Live PDF，点击顶栏翻译按钮即可按当前视野优先流式生成中文对照译文，同时在 PDF 上划词或点击也可弹出带 KaTeX 公式渲染的可固定翻译浮窗。</p>
+              <ul class="spot-points">
+                <li>支持 Google、Microsoft Azure、OpenAI 兼容 AI 与 DSH LLM 四引擎及自动回退</li>
+                <li>自动保护行内 <code>$...$</code>、行间公式与 <code>\cite{}</code> 引用占位符</li>
+                <li>三视图任意一处双击或 Cmd/Ctrl+Click，自动同步其余两个预览视图</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/focus-3pane-translate.png" alt="LaTeX + HTML 双语翻译 + PDF 三栏同屏预览" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spotlight">
+            <div class="spot-copy">
+              <p class="eyebrow">03 / ECDICT 词频词典、AI Tab 虚影与双向备注</p>
+              <h3>更懂英文论文写作的补全，以及 AI 审稿批注联动。</h3>
+              <p>插件直接内置 58,199 词核心词频版 ECDICT（仅 3.6 MB，无需联网即可显示音标、考纲标签与双语释义），并记录你近期高频使用的单词自动置顶；配合 AI Tab 虚影补全与左侧 AI/作者双向审稿批注，写作与修改一气呵成。</p>
+              <ul class="spot-points">
+                <li>虚拟灰色参数占位符（<code>[options]</code> / <code>name</code>）不落盘，填完自动生成或消除方括号</li>
+                <li>AI Tab 补全支持双层上下文缓存、续打零重触发与 <code>figure</code> 图注标签自动建议</li>
+                <li>点击正文备注高亮区自动联动左侧备注列表定位，标记完成后自动取消高亮</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/focus-completion-notes.png" alt="内置 ECDICT 词典补全、AI Tab 虚影与双向审稿备注" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spotlight reverse">
+            <div class="spot-copy">
+              <p class="eyebrow">04 / 整篇论文历史快照与 LCS Diff</p>
+              <h3>不污染 Git 仓库的整篇论文时空机。</h3>
+              <p>所有快照独立存放在 <code>~/.dsh/dsh-latex-workshop/history/</code>，智能节流避免自动保存刷屏；打开历史弹窗即可筛选变动文件、逐行检视红绿 LCS 差异，并支持单文件或整篇论文一键带备份恢复。</p>
+              <ul class="spot-points">
+                <li>整篇论文级别快照，同时覆盖 <code>.tex</code>、<code>.bib</code> 与图片/PDF 图表</li>
+                <li>支持「本次变更」与「对比当前」双模式，手动创建重要投稿节点标签</li>
+                <li>AI Agent 大改前也可调用 <code>latex_checkpoint</code> 自动留存安全检查点</li>
+              </ul>
+            </div>
+            <div class="spot-media">
+              <img src="./media/focus-history-diff.png" alt="整篇论文版本历史与红绿行级 LCS Diff" data-zoomable loading="lazy">
+            </div>
+          </div>
+
+          <div class="spot-duo">
+            <article class="spot-duo-card">
+              <img src="./media/focus-settings-general.png" alt="6 标签页可视化设置中心：工作流预设与本机工具链体检" data-zoomable loading="lazy">
+              <h3>一键学术预设与本机工具链体检</h3>
+              <p>内置 XeLaTeX 中文、PDFLaTeX 顶会、HTML+PDF 并行与 LuaLaTeX 四大预设，实时检测本机 16 项 TeX / Pandoc 工具可用性。</p>
+            </article>
+            <article class="spot-duo-card">
+              <img src="./media/focus-settings-ai.png" alt="编辑器设置：内置 5.8 万词 ECDICT 与独立 AI 补全模型配置" data-zoomable loading="lazy">
+              <h3>内置 ECDICT 与独立 AI 模型配置</h3>
+              <p>开箱即用 58,199 词核心词频词典，按需下载全量扩展词典（含冷僻/专业词）；单词 AI 与 Tab 虚影各自独立配置 DSH 模型。</p>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="setup">
+      <div class="shell">
+        <div class="section-head center">
+          <p class="eyebrow">极简上手</p>
+          <h2>三步开启你的 AI 论文写作工作台。</h2>
+          <p class="section-sub">一条命令完成安装，自动发现本机 TeX Live 与 Pandoc 环境，零繁琐配置。</p>
+        </div>
+
+        <div class="setup-steps">
+          <div class="step-card">
+            <span class="step-num">01</span>
+            <h3>安装插件</h3>
+            <p>使用 DSH 命令一键安装，或在 <strong>Desktop → 插件 → 添加插件</strong> 中输入 <code>dsh-latex-workshop</code>。</p>
+            <div class="cmd-box">dsh plugin add dsh-latex-workshop</div>
+          </div>
+          <div class="step-card">
+            <span class="step-num">02</span>
+            <h3>确认 TeX 工具链</h3>
+            <p>确保已安装 TeX Live / MacTeX / MiKTeX（以及可选的 Pandoc），在 <strong>设置 → LaTeX 工作坊 → 通用</strong> 中一键检测。</p>
+          </div>
+          <div class="step-card">
+            <span class="step-num">03</span>
+            <h3>打开论文目录开写</h3>
+            <p>在 DeepSeek Harness 中打开你的论文工作区，点击顶栏 <code>LaTeX</code> 标签页或右侧「文件」树中的任意 <code>.tex</code> 文件即刻开始。</p>
+          </div>
+        </div>
+
+        <div class="paths">
+          <article class="path-card">
+            <span class="path-tag">macOS / Linux / Windows · 本地高速编译</span>
+            <h3>安装 TeX Live 与 Pandoc</h3>
+            <p>macOS 推荐使用 Homebrew 安装 <code>brew install --cask mactex-no-gui && brew install pandoc</code>；Linux 可安装 <code>texlive-full</code> 与 <code>pandoc</code>；Windows 可安装 TeX Live 或 MiKTeX。如工具位于非标准路径，直接在设置页填入自定义 <code>PATH</code> 即可生效。</p>
+          </article>
+          <article class="path-card alt">
+            <span class="path-tag">AI 协同写作 · 18 个原生工具</span>
+            <h3>在对话里直接让 Agent 帮你改论文、修报错</h3>
+            <p>无需手动复制编译日志或章节段落——直接对 DeepSeek Harness 说「编译论文并修复所有报错」「审阅第 2 节并添加修改备注」「检查未引用文献并统计字数」，Agent 会直接调用原生工具并在编辑器中精准高亮定位。</p>
+            <a class="path-link" href="https://github.com/shkzhang/dsh-latex-workshop/blob/main/docs/README.zh.md" target="_blank" rel="noopener">阅读完整中文技术参考 ↗</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="star-cta-section" aria-labelledby="star-cta-title">
+      <div class="shell">
+        <div class="star-stage-card">
+          <div class="star-copy">
+            <div class="star-copy-head">
+              <img src="./logo.svg" width="20" height="20" alt="">
+              <span>GitHub Open Source · MIT</span>
+            </div>
+            <h2 id="star-cta-title">喜欢 DSH LaTeX Workshop？点亮一颗 Star 支持我们！</h2>
+            <p>如果这个 AI 原生 LaTeX 工作台让你的论文写作、双语阅读与修稿更高效，欢迎去 GitHub 点个 Star——你的每一次点亮都能让更多研究者发现这个项目，也是我们持续迭代的最大动力。</p>
+          </div>
+
+          <div class="star-anim-scene" id="star-anim-scene" data-phase="idle">
+            <div class="star-repo-bar">
+              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+              <span>shkzhang / dsh-latex-workshop</span>
+            </div>
+
+            <div class="star-btn-wrap">
+              <span class="star-ring" aria-hidden="true"></span>
+              <span class="star-sparks" aria-hidden="true">
+                <i style="--ang:0deg"></i>
+                <i style="--ang:45deg"></i>
+                <i style="--ang:90deg"></i>
+                <i style="--ang:135deg"></i>
+                <i style="--ang:180deg"></i>
+                <i style="--ang:225deg"></i>
+                <i style="--ang:270deg"></i>
+                <i style="--ang:315deg"></i>
+              </span>
+              <span class="star-plus-one" aria-hidden="true">+1 ⭐</span>
+
+              <a class="star-btn-live" href="https://github.com/shkzhang/dsh-latex-workshop" target="_blank" rel="noopener">
+                <svg class="star-icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+                  <path class="star-icon-outline" d="M12 2.6l2.88 5.84 6.45.94-4.66 4.54 1.1 6.42L12 17.3l-5.77 3.04 1.1-6.42-4.66-4.54 6.45-.94L12 2.6z"/>
+                  <path class="star-icon-solid" d="M12 2.2l3.02 6.12 6.75.98-4.88 4.76 1.15 6.72L12 17.6l-6.04 3.18 1.15-6.72-4.88-4.76 6.75-.98L12 2.2z"/>
+                </svg>
+                <span class="star-label-unstarred">点亮 Star</span>
+                <span class="star-label-starred">已点亮 Starred</span>
+                <span class="star-count-pill">★</span>
+              </a>
+
+              <svg class="star-cursor" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+                <path d="M6 3.5L22.5 13.2L15.1 15.1L18.4 22.8L14.9 24.3L11.6 16.6L6 21.2V3.5Z" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.8" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <p class="star-hint">点击上方按钮直达 GitHub 仓库主页 ↗</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="notice" aria-labelledby="notice-title">
+      <div class="shell">
+        <div class="notice-box">
+          <h3 id="notice-title">开源致谢与说明</h3>
+          <p>DSH LaTeX Workshop 是一个独立的开源 DeepSeek Harness 社区插件，灵感源自 LaTeX-Workshop 与 Overleaf，集成了 Mozilla PDF.js（Apache-2.0）、KaTeX（MIT）、CodeMirror 6（MIT）、ECDICT（MIT）及 LaTeX-Workshop 补全元数据（MIT）。完整第三方许可声明详见仓库内的 <code>THIRD_PARTY_NOTICES.md</code>。</p>
+          <p>本地编译、HTML 转换与可选第三方翻译服务均运行于用户本机或用户自行配置的接口；本项目为独立社区项目，与相关上游或第三方服务提供商不存在官方隶属关系。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="shell footer-inner">
+      <div class="footer-brand">
+        <img src="./logo.svg" width="22" height="22" alt="">
+        <span>DSH LaTeX Workshop</span>
+        <span style="color:var(--subtle);font-weight:400;">· MIT 开源许可</span>
+      </div>
+      <div class="footer-links">
+        <a href="./en.html" lang="en">English</a>
+        <!-- repository-links -->
+      </div>
+    </div>
+  </footer>
+
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="放大预览">
+    <img src="" alt="">
+  </div>
+</body>
+</html>

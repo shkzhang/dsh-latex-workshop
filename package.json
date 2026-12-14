@@ -1,7 +1,20 @@
 {
   "name": "dsh-latex-workshop",
   "version": "0.1.0",
-  "description": "Full-featured LaTeX Workshop Plus plugin for DeepSeek Harness — PDF/HTML/Pandoc compilation, live PDF.js & HTML preview, SyncTeX, bilingual HTML/PDF translation, multi-file CodeMirror 6 editor with Files-tree integration, and visual settings.",
+  "icon": "./assets/latex-workshop-color.svg",
+  "description": "AI-native LaTeX Workshop plugin for DeepSeek Harness — Overleaf-style multi-file editor, live PDF.js & HTML preview, 3-way SyncTeX, bilingual translation, ECDICT + AI completion, review annotations, whole-paper history diff, and 18 Agent tools.",
+  "author": "shkzhang",
+  "homepage": "https://shkzhang.github.io/dsh-latex-workshop/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shkzhang/dsh-latex-workshop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/shkzhang/dsh-latex-workshop/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
@@ -21,9 +34,19 @@
     "lib/client.js",
     "lib/client.js.map",
     "lib/types/**/*.d.ts",
-    "assets/**",
+    "assets/latex-workshop-color.svg",
+    "assets/latex-workshop-mono.svg",
+    "assets/data/**",
+    "assets/katex/**",
+    "assets/pdfjs/**",
+    "assets/viewer/**",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "README.en.md",
+    "docs/README.md",
+    "docs/README.zh.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "meta": {
     "title": {
@@ -63,7 +86,10 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && tsdown",
+    "prepare": "pnpm run build",
     "test": "vitest run",
+    "check": "pnpm run typecheck && pnpm run test && pnpm run build",
+    "release": "node scripts/release.mjs",
     "clean": "rm -rf lib"
   },
   "engines": {
