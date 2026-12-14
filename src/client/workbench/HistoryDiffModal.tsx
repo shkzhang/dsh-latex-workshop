@@ -16,6 +16,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileDiff,
+  Filter,
   HardDrive,
   Layers,
   RotateCcw,
@@ -32,6 +33,14 @@ import type {
   LatexHistoryStorageStats,
 } from '../../shared/types.js'
 import { API_ROUTES, isImagePreviewPath, isPdfPath } from '../../shared/routes.js'
+import {
+  collectHistoryFilterFiles,
+  findPreviousComparableEntry,
+  getFileRevisionMatch,
+  isInitialProjectBaseline,
+  normalizeHistoryRelPath,
+  type HistoryFileRevisionMatch,
+} from '../../shared/history-filter.js'
 import { latexApi } from '../api.js'
 import type { PluginLang } from '../i18n.js'
 import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
@@ -40,6 +49,7 @@ export interface HistoryDiffModalProps {
   workspace: string
   activeFile: string | null
   lang: PluginLang
+  initialFileFilter?: string | null
   onClose: () => void
   onRestored: (filePath: string) => void
   onOpenInlineDiff?: (entry: LatexHistoryEntry) => void
@@ -48,20 +58,6 @@ export interface HistoryDiffModalProps {
 type TimelineTab = 'all' | 'labels'
 type DiffCompareMode = 'prev' | 'current'
 type FileTreeFilter = 'changed' | 'all'
-
-function isInitialProjectBaseline(entry: LatexHistoryEntry, allEntries: LatexHistoryEntry[]): boolean {
-  if (entry.scope !== 'project') return false
-  const idx = allEntries.findIndex(e => e.id === entry.id)
-  if (idx < 0) return false
-  for (let i = idx + 1; i < allEntries.length; i++) {
-    if (allEntries[i]!.scope === 'project') return false
-  }
-  const totalFiles = entry.files ? Object.keys(entry.files).length : 0
-  const changed = entry.changedFiles ?? []
-  if (changed.length === 0) return true
-  // Gracefully recognize legacy persisted baseline snapshots created before baseline semantics were fixed
-  return totalFiles > 0 && changed.length === totalFiles && changed.every(c => c.status === 'added')
-}
 
 interface InlineHighlightRange {
   prefix: string
@@ -251,6 +247,7 @@ export function HistoryDiffModal({
   workspace,
   activeFile,
   lang,
+  initialFileFilter,
   onClose,
   onRestored,
   onOpenInlineDiff,
@@ -260,8 +257,15 @@ export function HistoryDiffModal({
   const [stats, setStats] = useState<LatexHistoryStorageStats | null>(null)
   const [loading, setLoading] = useState(true)
   const [timelineTab, setTimelineTab] = useState<TimelineTab>('all')
+  const [timelineFileFilter, setTimelineFileFilter] = useState<string | null>(() => {
+    const norm = initialFileFilter ? normalizeHistoryRelPath(initialFileFilter) : ''
+    return norm || null
+  })
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [selectedFileRel, setSelectedFileRel] = useState<string | null>(null)
+  const [selectedFileRel, setSelectedFileRel] = useState<string | null>(() => {
+    const norm = initialFileFilter ? normalizeHistoryRelPath(initialFileFilter) : ''
+    return norm || null
+  })
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
   const [compareMode, setCompareMode] = useState<DiffCompareMode>('prev')
   const [fileTreeFilter, setFileTreeFilter] = useState<FileTreeFilter>('changed')
@@ -312,13 +316,85 @@ export function HistoryDiffModal({
     [entries, selectedId],
   )
 
+  const filterFileOptions = useMemo(
+    () => collectHistoryFilterFiles(entries),
+    [entries],
+  )
+
+  // Resolve currently active editor file to a relative paper path for one-click "Current file" filtering
+  const activeFileRel = useMemo<string | null>(() => {
+    if (!activeFile) return null
+    const normActive = activeFile.replace(/\\/g, '/')
+    const paperBase = (selectedEntry?.paperDir || entries.find(e => e.paperDir)?.paperDir || workspace)
+      .replace(/\\/g, '/')
+      .replace(/\/+$/, '')
+    if (paperBase && normActive.startsWith(`${paperBase}/`)) {
+      const rel = normalizeHistoryRelPath(normActive.slice(paperBase.length + 1))
+      if (filterFileOptions.some(o => o.relativePath === rel)) return rel
+    }
+    const wsBase = workspace.replace(/\\/g, '/').replace(/\/+$/, '')
+    if (wsBase && normActive.startsWith(`${wsBase}/`)) {
+      const rel = normalizeHistoryRelPath(normActive.slice(wsBase.length + 1))
+      if (filterFileOptions.some(o => o.relativePath === rel)) return rel
+    }
+    return null
+  }, [activeFile, selectedEntry?.paperDir, entries, workspace, filterFileOptions])
+
+  const timelineFileMatches = useMemo(() => {
+    const map = new Map<string, HistoryFileRevisionMatch>()
+    if (!timelineFileFilter) return map
+    for (const entry of entries) {
+      const m = getFileRevisionMatch(entry, entries, timelineFileFilter)
+      if (m) map.set(entry.id, m)
+    }
+    return map
+  }, [entries, timelineFileFilter])
+
+  // Filtered entries for the right timeline rail (supports Labels tab + per-file filter)
+  const timelineEntries = useMemo(() => {
+    return entries.filter(e => {
+      if (timelineTab === 'labels' && !(e.source === 'checkpoint' || Boolean(e.label))) {
+        return false
+      }
+      if (timelineFileFilter && !timelineFileMatches.has(e.id)) {
+        return false
+      }
+      return true
+    })
+  }, [entries, timelineTab, timelineFileFilter, timelineFileMatches])
+
+  // Keep selected revision aligned with the active timeline filter so diff always reflects a visible revision
+  useEffect(() => {
+    if (timelineEntries.length === 0) return
+    if (!selectedId || !timelineEntries.some(e => e.id === selectedId)) {
+      setSelectedId(timelineEntries[0]!.id)
+    }
+  }, [timelineEntries, selectedId])
+
+  const applyTimelineFileFilter = (nextRel: string | null): void => {
+    const norm = nextRel ? normalizeHistoryRelPath(nextRel) : ''
+    const resolved = norm || null
+    setTimelineFileFilter(resolved)
+    if (resolved) {
+      userPickedFileRef.current = true
+      setSelectedFileRel(resolved)
+    } else {
+      userPickedFileRef.current = false
+    }
+  }
+
   // Pick a sensible default file when switching revisions
   useEffect(() => {
-    userPickedFileRef.current = false
     if (!selectedEntry) {
       setSelectedFileRel(null)
       return
     }
+    if (timelineFileFilter) {
+      userPickedFileRef.current = true
+      setSelectedFileRel(timelineFileFilter)
+      return
+    }
+    userPickedFileRef.current = false
     if (selectedEntry.scope === 'project') {
       const baseline = isInitialProjectBaseline(selectedEntry, entries)
       const manifestKeys = Object.keys(selectedEntry.files ?? {})
@@ -337,25 +413,13 @@ export function HistoryDiffModal({
     } else {
       setSelectedFileRel(selectedEntry.relativePath)
     }
-  }, [selectedEntry?.id])
+  }, [selectedEntry?.id, timelineFileFilter])
 
-  // Find immediate older revision for Overleaf-style "what changed in THIS revision" diff
-  const previousComparableEntry = useMemo(() => {
-    if (!selectedEntry) return null
-    const idx = entries.findIndex(e => e.id === selectedEntry.id)
-    if (idx < 0) return null
-    if (selectedEntry.scope === 'project') {
-      for (let i = idx + 1; i < entries.length; i++) {
-        const cand = entries[i]!
-        if (cand.scope === 'project') return cand
-      }
-      return null
-    }
-    for (let i = idx + 1; i < entries.length; i++) {
-      if (entries[i]!.file === selectedEntry.file) return entries[i]!
-    }
-    return null
-  }, [entries, selectedEntry])
+  // Find immediate older comparable revision (honors per-file timeline filter when active)
+  const previousComparableEntry = useMemo(
+    () => findPreviousComparableEntry(selectedEntry, entries, timelineFileFilter),
+    [entries, selectedEntry, timelineFileFilter],
+  )
 
   const effectiveCompareMode: DiffCompareMode = compareMode === 'prev' && previousComparableEntry
     ? 'prev'
@@ -388,6 +452,7 @@ export function HistoryDiffModal({
         // so users never have to click through unchanged files one by one.
         if (
           selectedEntry.scope === 'project' &&
+          !timelineFileFilter &&
           !userPickedFileRef.current &&
           res.compareChangedFiles &&
           res.compareChangedFiles.length > 0
@@ -507,16 +572,6 @@ export function HistoryDiffModal({
       return changed ? next : prev
     })
   }, [historyTree])
-
-  // Filtered entries for the right timeline rail
-  const timelineEntries = useMemo(() => {
-    return entries.filter(e => {
-      if (timelineTab === 'labels') {
-        return e.source === 'checkpoint' || Boolean(e.label)
-      }
-      return true
-    })
-  }, [entries, timelineTab])
 
   const groupedTimeline = useMemo(() => {
     const groups: Array<{ day: string; items: LatexHistoryEntry[] }> = []
@@ -902,6 +957,7 @@ export function HistoryDiffModal({
                 <HistoryDirectoryTree
                   nodes={historyTree}
                   selectedRel={selectedFileRel}
+                  timelineFileFilter={timelineFileFilter}
                   expandedDirs={expandedDirs}
                   isZh={isZh}
                   onToggleDir={dirPath => setExpandedDirs(prev => ({ ...prev, [dirPath]: !(prev[dirPath] ?? true) }))}
@@ -913,6 +969,9 @@ export function HistoryDiffModal({
                       setSelectedId(item.latestId)
                       setSelectedFileRel(item.relativePath)
                     }
+                  }}
+                  onToggleFileFilter={rel => {
+                    applyTimelineFileFilter(timelineFileFilter === rel ? null : rel)
                   }}
                 />
               )}
@@ -1104,14 +1163,79 @@ export function HistoryDiffModal({
               </button>
             </div>
 
+            {/* Per-file timeline filter bar */}
+            {filterFileOptions.length > 0 ? (
+              <div className="dsh-lw-ov-file-filter-row">
+                <Filter size={12} style={{ color: timelineFileFilter ? 'var(--lw-accent)' : 'var(--lw-fg-tertiary)', flexShrink: 0 }} />
+                <select
+                  className="dsh-lw-ov-file-select"
+                  aria-label={isZh ? '按文件筛选历史版本' : 'Filter revisions by file'}
+                  value={timelineFileFilter ?? ''}
+                  onChange={ev => applyTimelineFileFilter(ev.target.value || null)}
+                  title={isZh ? '按单个文件筛选右侧历史版本时间线' : 'Filter timeline revisions to a single file'}
+                >
+                  <option value="">
+                    {isZh ? `全部文件（整篇论文 · ${entries.length}）` : `All files (whole paper · ${entries.length})`}
+                  </option>
+                  {filterFileOptions.map(opt => (
+                    <option key={opt.relativePath} value={opt.relativePath}>
+                      {opt.relativePath} ({opt.revisionCount}){opt.relativePath === activeFileRel ? (isZh ? ' · 当前' : ' · current') : ''}
+                    </option>
+                  ))}
+                </select>
+                {timelineFileFilter ? (
+                  <button
+                    type="button"
+                    className="dsh-lw-ov-file-filter-clear"
+                    onClick={() => applyTimelineFileFilter(null)}
+                    title={isZh ? '清除文件筛选，恢复查看整篇论文历史' : 'Clear file filter'}
+                  >
+                    <X size={11} />
+                  </button>
+                ) : activeFileRel ? (
+                  <button
+                    type="button"
+                    className="dsh-lw-ov-file-filter-quick"
+                    onClick={() => applyTimelineFileFilter(activeFileRel)}
+                    title={isZh ? `仅查看当前编辑文件「${activeFileRel}」的历史版本` : `Filter timeline to active file "${activeFileRel}"`}
+                  >
+                    {isZh ? '当前文件' : 'Current'}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {timelineFileFilter ? (
+              <div className="dsh-lw-ov-file-filter-banner">
+                <DshFileTypeIcon path={timelineFileFilter} size={13} />
+                <span className="dsh-lw-ov-file-filter-name" title={timelineFileFilter}>
+                  {timelineFileFilter}
+                </span>
+                <span className="dsh-lw-ov-file-filter-count">
+                  {isZh ? `${timelineEntries.length} 版` : `${timelineEntries.length} rev`}
+                </span>
+                <button
+                  type="button"
+                  className="dsh-lw-ov-file-filter-reset"
+                  onClick={() => applyTimelineFileFilter(null)}
+                >
+                  {isZh ? '显示全部' : 'Show all'}
+                </button>
+              </div>
+            ) : null}
+
             <div className="dsh-lw-ov-timeline-list">
               {loading ? (
                 <div className="dsh-lw-history-empty">{isZh ? '正在加载历史…' : 'Loading history…'}</div>
               ) : groupedTimeline.length === 0 ? (
                 <div className="dsh-lw-history-empty">
-                  {timelineTab === 'labels'
-                    ? (isZh ? '尚无命名标签。可在下方为整篇论文打标签，或点击任意版本旁的标签图标命名。' : 'No labels yet. Create one below or tag any revision.')
-                    : (isZh ? '暂无历史快照。编辑达到阈值、新增章节、上传图片、AI 修改或手动打标签时会自动生成整篇论文快照。' : 'No snapshots yet.')}
+                  {timelineFileFilter
+                    ? (timelineTab === 'labels'
+                      ? (isZh ? `文件「${timelineFileFilter}」暂无已命名标签版本。` : `No labeled revisions for "${timelineFileFilter}".`)
+                      : (isZh ? `文件「${timelineFileFilter}」暂无历史变更记录。` : `No recorded revisions for "${timelineFileFilter}".`))
+                    : timelineTab === 'labels'
+                      ? (isZh ? '尚无命名标签。可在下方为整篇论文打标签，或点击任意版本旁的标签图标命名。' : 'No labels yet. Create one below or tag any revision.')
+                      : (isZh ? '暂无历史快照。编辑达到阈值、新增章节、上传图片、AI 修改或手动打标签时会自动生成整篇论文快照。' : 'No snapshots yet.')}
                 </div>
               ) : (
                 groupedTimeline.map(group => (
@@ -1125,24 +1249,44 @@ export function HistoryDiffModal({
                       const isBaseline = isInitialProjectBaseline(entry, entries)
                       const changedCount = isBaseline ? 0 : (entry.changedFiles?.length ?? 0)
                       const totalFilesCount = entry.files ? Object.keys(entry.files).length : 0
+                      const fileMatch = timelineFileFilter ? timelineFileMatches.get(entry.id) : undefined
+                      const fileChange = fileMatch?.change
                       return (
                         <div
                           key={entry.id}
                           role="button"
                           tabIndex={0}
                           className={`dsh-lw-ov-rev-card ${isSel ? 'active' : ''}`}
-                          onClick={() => setSelectedId(entry.id)}
+                          onClick={() => {
+                            setSelectedId(entry.id)
+                            if (timelineFileFilter) {
+                              userPickedFileRef.current = true
+                              setSelectedFileRel(timelineFileFilter)
+                            }
+                          }}
                           onKeyDown={ev => {
                             if (ev.key === 'Enter' || ev.key === ' ') {
                               ev.preventDefault()
                               setSelectedId(entry.id)
+                              if (timelineFileFilter) {
+                                userPickedFileRef.current = true
+                                setSelectedFileRel(timelineFileFilter)
+                              }
                             }
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                               <strong style={{ fontSize: 12 }}>{formatDateTime(entry.timestamp, isZh)}</strong>
-                              {isProject ? (
+                              {timelineFileFilter && fileChange ? (
+                                <span className={`dsh-lw-ov-status-pill ${fileChange.status}`}>
+                                  {fileChange.status === 'added'
+                                    ? (isZh ? '新增' : 'Added')
+                                    : fileChange.status === 'deleted'
+                                      ? (isZh ? '删除' : 'Del')
+                                      : (isZh ? '已修改' : 'Edited')}
+                                </span>
+                              ) : isProject ? (
                                 <span
                                   className="dsh-lw-ov-scope-pill"
                                   title={isZh ? `整篇论文快照（共收录 ${totalFilesCount} 个源码与图片文件）` : `Whole-paper snapshot (${totalFilesCount} files)`}
@@ -1185,13 +1329,21 @@ export function HistoryDiffModal({
 
                           <div style={{ fontSize: 11.5, color: 'var(--lw-fg-secondary)' }}>
                             {actionLabel(entry.source, isZh)}
-                            {isBaseline
-                              ? ` · ${isZh ? `整篇基线（共 ${totalFilesCount} 个文件）` : `Baseline (${totalFilesCount} files)`}`
-                              : isProject && changedCount > 0
-                                ? ` · ${isZh ? `${changedCount} 个文件变更` : `${changedCount} file${changedCount === 1 ? '' : 's'} changed`}`
-                                : ''}
+                            {timelineFileFilter
+                              ? (fileMatch?.reason === 'baseline'
+                                ? ` · ${isZh ? '初始基线' : 'Initial baseline'}`
+                                : fileMatch?.reason === 'checkpoint'
+                                  ? ` · ${isZh ? '里程碑快照' : 'Milestone snapshot'}`
+                                  : fileChange?.binary
+                                    ? ` · ${isZh ? '资源文件变更' : 'Asset updated'}`
+                                    : '')
+                              : isBaseline
+                                ? ` · ${isZh ? `整篇基线（共 ${totalFilesCount} 个文件）` : `Baseline (${totalFilesCount} files)`}`
+                                : isProject && changedCount > 0
+                                  ? ` · ${isZh ? `${changedCount} 个文件变更` : `${changedCount} file${changedCount === 1 ? '' : 's'} changed`}`
+                                  : ''}
                           </div>
-                          {!isBaseline ? (
+                          {!isBaseline && (!timelineFileFilter || Boolean(fileChange)) ? (
                             <div style={{
                               display: 'flex',
                               alignItems: 'center',
@@ -1201,16 +1353,30 @@ export function HistoryDiffModal({
                               color: 'var(--lw-fg-tertiary)',
                             }}>
                               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {isProject && entry.changedFiles && entry.changedFiles.length > 0
-                                  ? entry.changedFiles.map(c => c.relativePath.split('/').pop()).slice(0, 2).join(', ')
-                                    + (entry.changedFiles.length > 2 ? ` +${entry.changedFiles.length - 2}` : '')
-                                  : entry.relativePath}
+                                {timelineFileFilter
+                                  ? timelineFileFilter
+                                  : isProject && entry.changedFiles && entry.changedFiles.length > 0
+                                    ? entry.changedFiles.map(c => c.relativePath.split('/').pop()).slice(0, 2).join(', ')
+                                      + (entry.changedFiles.length > 2 ? ` +${entry.changedFiles.length - 2}` : '')
+                                    : entry.relativePath}
                               </span>
-                              <span style={{ flexShrink: 0, fontFamily: 'ui-monospace, monospace' }}>
-                                <span style={{ color: '#16a34a' }}>+{entry.added}</span>
-                                {' / '}
-                                <span style={{ color: '#ef4444' }}>-{entry.removed}</span>
-                              </span>
+                              {timelineFileFilter && fileChange ? (
+                                fileChange.binary ? (
+                                  <span style={{ flexShrink: 0 }}>{isZh ? '二进制资源' : 'Binary'}</span>
+                                ) : (fileChange.added !== undefined || fileChange.removed !== undefined) ? (
+                                  <span style={{ flexShrink: 0, fontFamily: 'ui-monospace, monospace' }}>
+                                    <span style={{ color: '#16a34a' }}>+{fileChange.added ?? 0}</span>
+                                    {' / '}
+                                    <span style={{ color: '#ef4444' }}>-{fileChange.removed ?? 0}</span>
+                                  </span>
+                                ) : null
+                              ) : (
+                                <span style={{ flexShrink: 0, fontFamily: 'ui-monospace, monospace' }}>
+                                  <span style={{ color: '#16a34a' }}>+{entry.added}</span>
+                                  {' / '}
+                                  <span style={{ color: '#ef4444' }}>-{entry.removed}</span>
+                                </span>
+                              )}
                             </div>
                           ) : null}
                           <div className="dsh-lw-ov-rev-author">
@@ -1288,17 +1454,21 @@ export function HistoryDiffModal({
 function HistoryDirectoryTree({
   nodes,
   selectedRel,
+  timelineFileFilter,
   expandedDirs,
   isZh,
   onToggleDir,
   onSelectFile,
+  onToggleFileFilter,
 }: {
   nodes: HistoryTreeNode[]
   selectedRel: string | null
+  timelineFileFilter: string | null
   expandedDirs: Record<string, boolean>
   isZh: boolean
   onToggleDir: (dirPath: string) => void
   onSelectFile: (item: HistoryFileItem) => void
+  onToggleFileFilter: (rel: string) => void
 }) {
   return (
     <div className="dsh-lw-tree">
@@ -1325,10 +1495,12 @@ function HistoryDirectoryTree({
                   <HistoryDirectoryTree
                     nodes={node.children}
                     selectedRel={selectedRel}
+                    timelineFileFilter={timelineFileFilter}
                     expandedDirs={expandedDirs}
                     isZh={isZh}
                     onToggleDir={onToggleDir}
                     onSelectFile={onSelectFile}
+                    onToggleFileFilter={onToggleFileFilter}
                   />
                 </div>
               ) : null}
@@ -1338,26 +1510,44 @@ function HistoryDirectoryTree({
 
         const item = node.item!
         const isActive = selectedRel === item.relativePath
+        const isFiltered = timelineFileFilter === item.relativePath
         return (
-          <button
-            key={`hfile:${item.relativePath}`}
-            type="button"
-            className={`dsh-lw-tree-row file ${isActive ? 'active' : ''}`}
-            onClick={() => onSelectFile(item)}
-            title={item.relativePath}
-          >
-            <DshFileTypeIcon path={item.absPath} size={15} />
-            <span className="dsh-lw-tree-name">{node.name}</span>
-            {item.status ? (
-              <span className={`dsh-lw-ov-status-pill ${item.status}`}>
-                {item.status === 'added'
-                  ? (isZh ? '新增' : 'Added')
-                  : item.status === 'deleted'
-                    ? (isZh ? '删除' : 'Del')
-                    : (isZh ? '已修改' : 'Edited')}
-              </span>
-            ) : null}
-          </button>
+          <div key={`hfile:${item.relativePath}`} className={`dsh-lw-ov-tree-file-wrap ${isActive ? 'active' : ''} ${isFiltered ? 'filtered' : ''}`}>
+            <button
+              type="button"
+              className={`dsh-lw-tree-row file ${isActive ? 'active' : ''}`}
+              onClick={() => onSelectFile(item)}
+              title={item.relativePath}
+            >
+              <DshFileTypeIcon path={item.absPath} size={15} />
+              <span className="dsh-lw-tree-name">{node.name}</span>
+              {item.status ? (
+                <span className={`dsh-lw-ov-status-pill ${item.status}`}>
+                  {item.status === 'added'
+                    ? (isZh ? '新增' : 'Added')
+                    : item.status === 'deleted'
+                      ? (isZh ? '删除' : 'Del')
+                      : (isZh ? '已修改' : 'Edited')}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              className={`dsh-lw-ov-tree-filter-btn ${isFiltered ? 'active' : ''}`}
+              onClick={ev => {
+                ev.stopPropagation()
+                onToggleFileFilter(item.relativePath)
+              }}
+              title={isFiltered
+                ? (isZh ? '取消按此文件筛选历史版本' : 'Clear timeline filter for this file')
+                : (isZh ? `仅在右侧时间线显示「${item.relativePath}」的历史版本` : `Filter timeline to "${item.relativePath}"`)}
+              aria-label={isFiltered
+                ? (isZh ? '取消按此文件筛选' : 'Clear file filter')
+                : (isZh ? '按此文件筛选历史' : 'Filter history by file')}
+            >
+              <Filter size={11} />
+            </button>
+          </div>
         )
       })}
     </div>

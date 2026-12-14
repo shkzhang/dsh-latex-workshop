@@ -226,6 +226,7 @@ export function LatexWorkbench({
   const [todoLoading, setTodoLoading] = useState(false)
   const [buildMenuOpen, setBuildMenuOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [historyInitialFile, setHistoryInitialFile] = useState<string | null>(null)
   const [noteFilter, setNoteFilter] = useState<'open' | 'resolved' | 'all'>('open')
   const [noteDraft, setNoteDraft] = useState<{
     file: string
@@ -1585,7 +1586,10 @@ export function LatexWorkbench({
           <button
             type="button"
             className={`dsh-lw-act-btn ${historyOpen || Boolean(state.inlineDiff) ? 'active' : ''}`}
-            onClick={() => setHistoryOpen(true)}
+            onClick={() => {
+              setHistoryInitialFile(null)
+              setHistoryOpen(true)
+            }}
             title={isZh ? 'LaTeX 独立版本历史与 Diff 对比' : 'LaTeX History & Diff'}
           >
             <History size={16} />
@@ -2656,7 +2660,11 @@ export function LatexWorkbench({
           workspace={workspace}
           activeFile={activeFile}
           lang={lang}
-          onClose={() => setHistoryOpen(false)}
+          initialFileFilter={historyInitialFile}
+          onClose={() => {
+            setHistoryOpen(false)
+            setHistoryInitialFile(null)
+          }}
           onRestored={restoredFile => {
             if (!isMediaVisiblePath(restoredFile)) {
               void store.reloadFileFromDisk(restoredFile)
@@ -3079,6 +3087,16 @@ export function LatexWorkbench({
             }
           }
           items.push(
+            {
+              type: 'item',
+              id: 'view-file-history',
+              label: isZh ? '查看此文件历史版本' : 'View File History',
+              icon: <History size={13} />,
+              onSelect: () => {
+                setHistoryInitialFile(f.relativePath)
+                setHistoryOpen(true)
+              },
+            },
             { type: 'separator', id: 'sep-file-edit' },
             {
               type: 'item',

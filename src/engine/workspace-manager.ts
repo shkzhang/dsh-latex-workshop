@@ -8,6 +8,7 @@
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { filterHistoryEntriesByFile, normalizeHistoryRelPath } from '../shared/history-filter.js'
 import type {
   AnnotationAuthor,
   AnnotationCategory,
@@ -236,15 +237,15 @@ export class WorkspaceProject {
   }
 
   listHistory(filePath?: string): LatexHistoryEntry[] {
-    if (!filePath) return this.history.list()
+    const all = this.history.list()
+    if (!filePath) return all
     const abs = this.assertInsideWorkspace(filePath)
     const config = this.getConfig(this.workspace)
     const paperDir = this.resolvePaperDir(config)
-    const rel = path.relative(paperDir, abs).split(path.sep).join('/')
-    return this.history.list().filter(e =>
-      e.file === abs ||
-      (e.scope === 'project' && Boolean(e.files?.[rel] || e.changedFiles?.some(c => c.relativePath === rel))),
-    )
+    const rel = normalizeHistoryRelPath(path.relative(paperDir, abs))
+    const byRel = filterHistoryEntriesByFile(all, rel)
+    if (byRel.length > 0) return byRel
+    return all.filter(e => e.file === abs)
   }
 
   getHistoryStats(): LatexHistoryStorageStats {

@@ -8,6 +8,12 @@ import { LatexConfigStore } from '../src/host/config-store.js'
 import { PreviewServer, buildPdfViewerBridgeScript } from '../src/host/preview-server.js'
 import { WorkspaceManager } from '../src/engine/workspace-manager.js'
 import { API_ROUTES, ROUTE_PREFIX, isMediaVisiblePath, isTexFamilyPath } from '../src/shared/routes.js'
+import {
+  collectHistoryFilterFiles,
+  filterHistoryEntriesByFile,
+  findPreviousComparableEntry,
+  getFileRevisionMatch,
+} from '../src/shared/history-filter.js'
 import { LATEX_WORKSHOP_CSS } from '../src/client/styles.js'
 
 const tempDirs: string[] = []
@@ -247,5 +253,80 @@ describe('Whole-paper versioning, file tree ops, PDF CJK/cMap & media auto-open 
     expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-badge-todo')
     expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-badge-fixme')
     expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-todo-badge-note')
+    expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-ov-file-filter-row')
+    expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-ov-file-filter-banner')
+    expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-ov-tree-filter-btn')
+  })
+
+  it('filters whole-paper history accurately by single file, preserves baseline & pure checkpoints, and picks per-file diff base', () => {
+    const dshHome = makeTempDir('dsh-hist-file-filter-home-')
+    const ws = makeTempDir('dsh-hist-file-filter-ws-')
+    process.env.DSH_HOME = dshHome
+
+    const mainTex = path.join(ws, 'main.tex')
+    const secDir = path.join(ws, 'sections')
+    fs.mkdirSync(secDir, { recursive: true })
+    const introTex = path.join(secDir, 'intro.tex')
+    const methodTex = path.join(secDir, 'method.tex')
+
+    fs.writeFileSync(mainTex, '\\documentclass{article}\n\\begin{document}\n\\input{sections/intro}\n\\input{sections/method}\n\\end{document}\n', 'utf-8')
+    fs.writeFileSync(introTex, '\\section{Intro}\nIntro v1.\n', 'utf-8')
+    fs.writeFileSync(methodTex, '\\section{Method}\nMethod v1.\n', 'utf-8')
+
+    const cfgStore = new LatexConfigStore(dshHome)
+    const wm = new WorkspaceManager(w => cfgStore.getConfig(w), () => {})
+    const proj = wm.getOrCreate(ws)
+
+    try {
+      // snap1: initial baseline containing main.tex, intro.tex, method.tex
+      const snap1 = proj.createHistoryCheckpoint(mainTex, 'Baseline')
+
+      // snap2: edit intro.tex ONLY
+      fs.writeFileSync(introTex, '\\section{Intro}\nIntro v2 revised.\n', 'utf-8')
+      const snap2 = proj.createHistoryCheckpoint(introTex, 'Intro Update')
+
+      // snap3: edit method.tex ONLY
+      fs.writeFileSync(methodTex, '\\section{Method}\nMethod v2 with new theorem.\n', 'utf-8')
+      const snap3 = proj.createHistoryCheckpoint(methodTex, 'Method Update')
+
+      // snap4: edit intro.tex ONLY again
+      fs.writeFileSync(introTex, '\\section{Intro}\nIntro v3 final.\n', 'utf-8')
+      const snap4 = proj.createHistoryCheckpoint(introTex, 'Intro Final')
+
+      // snap5: pure milestone label on unchanged paper
+      const snap5 = proj.createHistoryCheckpoint(mainTex, 'Camera Ready')
+
+      const all = proj.listHistory()
+      expect(all.map(e => e.id)).toEqual([snap5.id, snap4.id, snap3.id, snap2.id, snap1.id])
+
+      // Filter by sections/method.tex: should include snap5 (pure milestone), snap3 (method edited), snap1 (baseline)
+      // and EXCLUDE snap4 & snap2 (intro-only edits)
+      const methodHistory = filterHistoryEntriesByFile(all, 'sections/method.tex')
+      expect(methodHistory.map(e => e.id)).toEqual([snap5.id, snap3.id, snap1.id])
+      expect(getFileRevisionMatch(snap3, all, 'sections/method.tex')?.change?.status).toBe('modified')
+      expect(getFileRevisionMatch(snap1, all, 'sections/method.tex')?.reason).toBe('baseline')
+      expect(getFileRevisionMatch(snap5, all, 'sections/method.tex')?.reason).toBe('checkpoint')
+      expect(getFileRevisionMatch(snap2, all, 'sections/method.tex')).toBeNull()
+      expect(getFileRevisionMatch(snap4, all, 'sections/method.tex')).toBeNull()
+
+      // Backend listHistory(file) uses the same exact per-file filter semantics
+      expect(proj.listHistory(methodTex).map(e => e.id)).toEqual([snap5.id, snap3.id, snap1.id])
+      expect(proj.listHistory(introTex).map(e => e.id)).toEqual([snap5.id, snap4.id, snap2.id, snap1.id])
+
+      // Previous comparable revision for snap3 under method.tex filter skips snap2 and lands directly on snap1
+      const prevForMethod = findPreviousComparableEntry(snap3, all, 'sections/method.tex')
+      expect(prevForMethod?.id).toBe(snap1.id)
+
+      // Dropdown file options carry exact revision counts
+      const options = collectHistoryFilterFiles(all)
+      const methodOpt = options.find(o => o.relativePath === 'sections/method.tex')
+      const introOpt = options.find(o => o.relativePath === 'sections/intro.tex')
+      const mainOpt = options.find(o => o.relativePath === 'main.tex')
+      expect(methodOpt?.revisionCount).toBe(3)
+      expect(introOpt?.revisionCount).toBe(4)
+      expect(mainOpt?.revisionCount).toBe(2)
+    } finally {
+      wm.disposeAll()
+    }
   })
 })

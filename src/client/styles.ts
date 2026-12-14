@@ -4348,6 +4348,150 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   background: #16a34a;
   color: #ffffff;
 }
+.dsh-lw-ov-file-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 10px 6px;
+  padding: 3px 6px 3px 8px;
+  border-radius: 7px;
+  background: var(--lw-bg);
+  border: 0.5px solid var(--lw-border);
+  flex-shrink: 0;
+  transition: border-color 0.14s ease;
+}
+.dsh-lw-ov-file-filter-row:focus-within {
+  border-color: var(--lw-accent);
+}
+.dsh-lw-ov-file-select {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--lw-fg);
+  font-family: inherit;
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.dsh-lw-ov-file-filter-quick {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 0.5px solid var(--lw-border-strong);
+  background: var(--lw-bg-layer2);
+  color: var(--lw-fg-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.dsh-lw-ov-file-filter-quick:hover {
+  background: var(--lw-accent-soft);
+  color: var(--lw-accent);
+  border-color: var(--lw-accent);
+}
+.dsh-lw-ov-file-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--lw-fg-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.dsh-lw-ov-file-filter-clear:hover {
+  background: var(--lw-hover);
+  color: var(--lw-fg);
+}
+.dsh-lw-ov-file-filter-banner {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 10px 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--lw-accent-soft);
+  border: 0.5px solid rgba(59, 130, 246, 0.28);
+  font-size: 11px;
+  color: var(--lw-fg);
+  flex-shrink: 0;
+}
+.dsh-lw-ov-file-filter-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.dsh-lw-ov-file-filter-count {
+  font-size: 10.5px;
+  color: var(--lw-accent);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.dsh-lw-ov-file-filter-reset {
+  border: none;
+  background: transparent;
+  color: var(--lw-accent);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 0 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  text-decoration: underline;
+}
+.dsh-lw-ov-tree-file-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 6px;
+}
+.dsh-lw-ov-tree-file-wrap > .dsh-lw-tree-row.file {
+  flex: 1;
+  min-width: 0;
+}
+.dsh-lw-ov-tree-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--lw-fg-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.dsh-lw-ov-tree-file-wrap:hover .dsh-lw-ov-tree-filter-btn,
+.dsh-lw-ov-tree-file-wrap.active .dsh-lw-ov-tree-filter-btn,
+.dsh-lw-ov-tree-file-wrap.filtered .dsh-lw-ov-tree-filter-btn,
+.dsh-lw-ov-tree-filter-btn:focus-visible {
+  opacity: 1;
+}
+.dsh-lw-ov-tree-filter-btn:hover {
+  background: var(--lw-hover);
+  color: var(--lw-accent);
+}
+.dsh-lw-ov-tree-filter-btn.active {
+  background: var(--lw-accent-soft);
+  color: var(--lw-accent);
+}
 .dsh-lw-ov-timeline-list {
   flex: 1;
   overflow-y: auto;
