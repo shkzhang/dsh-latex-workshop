@@ -184,9 +184,10 @@ export async function focusExistingStandaloneWindow(
     const appListLiteral = appCandidates.map(name => `"${escapeAppleScriptString(name)}"`).join(', ')
     const script = [
       `tell application "System Events"`,
-      `  repeat with appName in {${appListLiteral}}`,
-      `    if exists process appName then`,
-      `      tell process appName`,
+      `  repeat with appNameRef in {${appListLiteral}}`,
+      `    set appNameStr to (contents of appNameRef) as text`,
+      `    if exists process appNameStr then`,
+      `      tell process appNameStr`,
       `        repeat with w in windows`,
       `          try`,
       `            if (name of w) contains "${safeNeedle}" then`,

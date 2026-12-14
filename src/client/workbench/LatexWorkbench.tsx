@@ -71,6 +71,7 @@ import type {
   OutlineNode,
   PreviewTheme,
   ProjectFileEntry,
+  SideChatProviderId,
   SyncTexBox,
   TodoCommentItem,
 } from '../../shared/types.js'
@@ -126,9 +127,10 @@ export interface LatexWorkbenchProps {
   lang: PluginLang
   initialFile?: string
   aiStatus?: AiWorkStatus
+  availableSideChats?: SideChatProviderId[]
   onFocusComposer?: () => void
   onQuoteToComposer?: (quote: LatexQuotePayload) => boolean
-  onQuoteToSideChat?: (quote: LatexQuotePayload) => boolean
+  onQuoteToSideChat?: (quote: LatexQuotePayload, provider?: SideChatProviderId) => boolean
   onOpenExternalFile?: (filePath: string, line?: number) => void
   onOpenFullTab?: () => void
 }
@@ -219,6 +221,7 @@ export function LatexWorkbench({
   lang,
   initialFile,
   aiStatus,
+  availableSideChats = [],
   onFocusComposer,
   onQuoteToComposer,
   onQuoteToSideChat,
@@ -227,6 +230,8 @@ export function LatexWorkbench({
 }: LatexWorkbenchProps) {
   const isZh = lang === 'zh'
   const [hostDark, setHostDark] = useState<boolean>(() => detectHostDarkTheme())
+  const [pendingSideChatQuote, setPendingSideChatQuote] = useState<LatexQuotePayload | null>(null)
+  const [rememberSideChatChoice, setRememberSideChatChoice] = useState(false)
   const [resizingRailSplit, setResizingRailSplit] = useState(false)
   const [todoItems, setTodoItems] = useState<TodoCommentItem[]>([])
   const [todoLoading, setTodoLoading] = useState(false)
@@ -864,16 +869,64 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
     }
   }, [store, surface, onQuoteToComposer, isZh])
 
-  const handleQuoteSideChat = useCallback((quote: LatexQuotePayload) => {
+  const dispatchSideChatQuote = useCallback((quote: LatexQuotePayload, provider?: SideChatProviderId) => {
     if (!store) return
     if (onQuoteToSideChat) {
-      onQuoteToSideChat(quote)
-      store.showToast(isZh ? '已引用到侧边聊天' : 'Inserted quote into side chat', 1800)
+      onQuoteToSideChat(quote, provider)
+      const label = provider === 'side-chat'
+        ? (isZh ? '已引用到侧边对话 (Side Chat)' : 'Inserted quote into Side Chat')
+        : provider === 'better-sidebar'
+          ? (isZh ? '已引用到增强侧边栏聊天' : 'Inserted quote into Better Sidebar Chat')
+          : (isZh ? '已引用到侧边聊天' : 'Inserted quote into side chat')
+      store.showToast(label, 1900)
     } else {
       void navigator.clipboard?.writeText(quote.text).catch(() => {})
       store.showToast(isZh ? '已复制引用内容' : 'Copied quote', 1800)
     }
   }, [store, onQuoteToSideChat, isZh])
+
+  const handleQuoteSideChat = useCallback((quote: LatexQuotePayload, explicitProvider?: SideChatProviderId) => {
+    if (!store) return
+    if (explicitProvider) {
+      dispatchSideChatQuote(quote, explicitProvider)
+      return
+    }
+    const hasSideChat = availableSideChats.includes('side-chat')
+    const hasBetterSidebar = availableSideChats.includes('better-sidebar')
+    if (hasSideChat && hasBetterSidebar) {
+      const pref = store.getSnapshot().config['dsh.quote.sideChatTarget'] ?? 'ask'
+      if (pref === 'side-chat' || pref === 'better-sidebar') {
+        dispatchSideChatQuote(quote, pref)
+        return
+      }
+      setRememberSideChatChoice(false)
+      setPendingSideChatQuote(quote)
+      return
+    }
+    if (hasSideChat) {
+      dispatchSideChatQuote(quote, 'side-chat')
+      return
+    }
+    if (hasBetterSidebar) {
+      dispatchSideChatQuote(quote, 'better-sidebar')
+      return
+    }
+    dispatchSideChatQuote(quote, undefined)
+  }, [store, availableSideChats, dispatchSideChatQuote])
+
+  const handlePickSideChatTarget = useCallback((provider: SideChatProviderId) => {
+    const q = pendingSideChatQuote
+    setPendingSideChatQuote(null)
+    if (rememberSideChatChoice && store) {
+      const curCfg = store.getSnapshot().config
+      const nextCfg = { ...curCfg, 'dsh.quote.sideChatTarget': provider }
+      store.applyConfigSnapshot(nextCfg)
+      void latexApi.saveConfig({ 'dsh.quote.sideChatTarget': provider }, 'global').catch(() => {})
+    }
+    if (q) {
+      dispatchSideChatQuote(q, provider)
+    }
+  }, [pendingSideChatQuote, rememberSideChatChoice, store, dispatchSideChatQuote])
 
   const startRailResize = (ev: React.MouseEvent): void => {
     ev.preventDefault()
@@ -1136,6 +1189,7 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
         lang,
         theme: themeStr,
         themeSnapshot,
+        sideChatProviders: availableSideChats,
         origin: rawOrigin || undefined,
       })
       if (res.alreadyOpen) {
@@ -1686,7 +1740,8 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
                 onFormat={() => { void store.formatFile(activeFile) }}
                 onSyncForward={(line, col) => handleLatexSync(activeFile, line, col)}
                 onQuoteSelection={payload => handleQuote(buildEditorQuotePayload(payload))}
-                onQuoteSideChat={payload => handleQuoteSideChat(buildEditorQuotePayload(payload))}
+                availableSideChats={availableSideChats}
+                onQuoteSideChat={(payload, provider) => handleQuoteSideChat(buildEditorQuotePayload(payload), provider)}
                 onAddAnnotation={openNoteFromEditor}
                 onTranslateSelection={handleTranslateEditorSelection}
               />
@@ -3129,6 +3184,75 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
             ) : (
               isZh ? '（无译文结果）' : '(Empty translation)'
             )}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Dual Side-Chat Target Picker (shown only when BOTH dsh-side-chat & dsh-better-sidebar are active and preference is 'ask') */}
+      {pendingSideChatQuote ? (
+        <div
+          className="dsh-lw-sidechat-picker-backdrop"
+          onClick={() => setPendingSideChatQuote(null)}
+          onKeyDown={ev => { if (ev.key === 'Escape') setPendingSideChatQuote(null) }}
+        >
+          <div
+            className="dsh-lw-sidechat-picker-card"
+            role="dialog"
+            aria-label={isZh ? '选择要引用的侧边聊天' : 'Choose Side Chat Target'}
+            onClick={ev => ev.stopPropagation()}
+          >
+            <div className="dsh-lw-sidechat-picker-head">
+              <span>{isZh ? '选择引用目标侧边聊天' : 'Choose Side Chat Target'}</span>
+              <button
+                type="button"
+                className="dsh-lw-btn icon-only"
+                style={{ width: 22, height: 22 }}
+                onClick={() => setPendingSideChatQuote(null)}
+                title={isZh ? '取消' : 'Cancel'}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="dsh-lw-sidechat-picker-preview">
+              {pendingSideChatQuote.displayName}
+              {pendingSideChatQuote.startLine ? `:L${pendingSideChatQuote.startLine}` : ''}
+              {' · '}
+              {pendingSideChatQuote.text.replace(/\s+/g, ' ').trim().slice(0, 72)}
+            </div>
+            <div className="dsh-lw-sidechat-picker-actions">
+              <button
+                type="button"
+                className="dsh-lw-sidechat-picker-opt"
+                onClick={() => handlePickSideChatTarget('side-chat')}
+              >
+                <div className="dsh-lw-sidechat-picker-opt-title">
+                  {isZh ? '侧边对话 (dsh-side-chat)' : 'Side Chat (dsh-side-chat)'}
+                </div>
+                <div className="dsh-lw-sidechat-picker-opt-desc">
+                  {isZh ? '支持原生蓝色引用芯片，自动打开右侧边对话并聚焦' : 'Native inline reference chip, auto-opens & focuses Side Chat'}
+                </div>
+              </button>
+              <button
+                type="button"
+                className="dsh-lw-sidechat-picker-opt"
+                onClick={() => handlePickSideChatTarget('better-sidebar')}
+              >
+                <div className="dsh-lw-sidechat-picker-opt-title">
+                  {isZh ? '增强侧边栏聊天 (dsh-better-sidebar)' : 'Better Sidebar Chat (dsh-better-sidebar)'}
+                </div>
+                <div className="dsh-lw-sidechat-picker-opt-desc">
+                  {isZh ? '自动打开增强侧边栏聊天面板并写入引用块' : 'Auto-opens Better Sidebar chat tab and inserts quote block'}
+                </div>
+              </button>
+            </div>
+            <label className="dsh-lw-sidechat-picker-remember">
+              <input
+                type="checkbox"
+                checked={rememberSideChatChoice}
+                onChange={e => setRememberSideChatChoice(e.target.checked)}
+              />
+              <span>{isZh ? '记住为默认侧边聊天（可在设置中改回每次询问）' : 'Remember as default (changeable in Settings)'}</span>
+            </label>
           </div>
         </div>
       ) : null}

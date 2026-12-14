@@ -327,6 +327,60 @@ export function injectTextIntoReactTextarea(textarea: HTMLTextAreaElement, block
   return true
 }
 
+export interface DshSideChatServiceLike {
+  readonly version?: number
+  readonly pluginId?: string
+  open?(opts?: { parentSessionId?: string; focus?: boolean }): Promise<string | undefined>
+  insertQuote?(opts: {
+    parentSessionId?: string
+    quote: {
+      text: string
+      reference?: {
+        source: string
+        ref: string
+        label: string
+        appearance?: 'session' | 'file' | 'folder'
+        clipboardText: string
+      }
+    }
+    focus?: boolean
+  }): Promise<boolean>
+}
+
+export async function insertLatexQuoteIntoDshSideChat(
+  quote: LatexQuotePayload,
+  dshSideChat: DshSideChatServiceLike | undefined,
+  parentSessionId?: string,
+): Promise<boolean> {
+  const cleaned = quote.text.trim()
+  if (!cleaned || !dshSideChat || typeof dshSideChat.insertQuote !== 'function') return false
+  const record = storeLatexQuote(quote)
+  const block = formatSideChatQuoteBlock(quote)
+  try {
+    const ok = await dshSideChat.insertQuote({
+      parentSessionId,
+      quote: {
+        text: block,
+        ...(triggerRegistered
+          ? {
+              reference: {
+                source: LATEX_QUOTE_SOURCE_NAME,
+                ref: record.ref,
+                label: record.label,
+                appearance: 'session' as const,
+                clipboardText: record.clipboardText,
+              },
+            }
+          : {}),
+      },
+      focus: true,
+    })
+    return Boolean(ok)
+  } catch {
+    return false
+  }
+}
+
 export function insertLatexQuoteIntoSideChat(
   quote: LatexQuotePayload,
   opts?: { openSideChat?: () => void },

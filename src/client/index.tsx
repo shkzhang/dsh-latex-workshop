@@ -8,7 +8,7 @@
  * 4. `settings.section` + `plugins.bundle.config` (7-tab visual Settings Center)
  * 5. `tool.call.toolview` (rich chat result cards for latex_build / latex_diagnostics / latex_wordcount)
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import {
   TEX_FAMILY_PATTERNS,
@@ -16,14 +16,17 @@ import {
   buildSessionFileAddress,
   parseDshFileAddress,
 } from '../shared/routes.js'
-import { connectDshHostBridge, getWorkspaceStore } from './api.js'
+import type { SideChatProviderId } from '../shared/types.js'
+import { connectDshHostBridge, getWorkspaceStore, latexApi } from './api.js'
 import { attachComposerAutoHide, focusActiveComposerElement } from './composer-auto-hide.js'
 import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
 import {
   insertLatexQuoteIntoComposer,
+  insertLatexQuoteIntoDshSideChat,
   insertLatexQuoteIntoSideChat,
   registerLatexQuoteSource,
   type ComposerInputLike,
+  type DshSideChatServiceLike,
   type LatexQuotePayload,
 } from './quote-bridge.js'
 import { SettingsPage, type CredentialsRemoteLike } from './settings/SettingsPage.js'
@@ -88,10 +91,18 @@ interface ConversationServiceLike {
 
 interface BetterSidebarServiceLike {
   openTab?(req: { type: string; [key: string]: unknown }, scope?: { sessionId?: string; cwd?: string }): void
+  isTabEnabled?(type: string): boolean
 }
 
 interface SidebarRightServiceLike {
   openTab?(kind: string, options?: Record<string, unknown>): void
+  openTabIn?(sessionId: string, kind: string, options?: Record<string, unknown>): void
+}
+
+interface SideChatAvailabilityStore {
+  getSnapshot(): SideChatProviderId[]
+  subscribe(listener: () => void): () => void
+  refresh(): SideChatProviderId[]
 }
 
 interface UiWorkspaceServiceLike {
@@ -199,6 +210,9 @@ function focusSessionComposer(
 function focusSideChatInput(): void {
   if (typeof document === 'undefined') return
   const selectors = [
+    '[data-dsh-side-chat] [data-composer-input]',
+    '[data-dsh-side-chat] [contenteditable="true"]',
+    '[data-dsh-side-chat] textarea',
     '[data-better-sidebar] [contenteditable="true"]',
     '[data-better-sidebar] textarea',
     '[data-sidebar-right] [contenteditable="true"]',
@@ -215,13 +229,125 @@ function focusSideChatInput(): void {
   }
 }
 
+function detectSideChatProviders(
+  dshSideChat?: DshSideChatServiceLike,
+  betterSidebar?: BetterSidebarServiceLike,
+): SideChatProviderId[] {
+  const out: SideChatProviderId[] = []
+  if (dshSideChat && typeof dshSideChat.insertQuote === 'function') {
+    out.push('side-chat')
+  }
+  if (betterSidebar && typeof betterSidebar.openTab === 'function' && betterSidebar.isTabEnabled?.('sidechat') !== false) {
+    out.push('better-sidebar')
+  }
+  return out
+}
+
+function createSideChatAvailabilityStore(
+  ctx: Context,
+  getDshSideChat: () => DshSideChatServiceLike | undefined,
+  getBetterSidebar: () => BetterSidebarServiceLike | undefined,
+): SideChatAvailabilityStore & { dispose(): void } {
+  let current: SideChatProviderId[] = detectSideChatProviders(getDshSideChat(), getBetterSidebar())
+  const listeners = new Set<() => void>()
+
+  const syncToHost = (list: SideChatProviderId[]): void => {
+    void latexApi.syncHostCapabilities(list)
+  }
+
+  const refresh = (): SideChatProviderId[] => {
+    const next = detectSideChatProviders(getDshSideChat(), getBetterSidebar())
+    const changed = next.length !== current.length || next.some((v, i) => v !== current[i])
+    if (changed) {
+      current = next
+      for (const l of listeners) {
+        try { l() } catch { /* ignore */ }
+      }
+      syncToHost(current)
+    }
+    return current
+  }
+
+  syncToHost(current)
+
+  // React immediately when either side-chat plugin loads after dsh-latex-workshop
+  const injectFn = ctx.inject as unknown as (services: string[], cb: (owner: Context) => void) => void
+  try {
+    injectFn(['dshSideChat'], owner => {
+      refresh()
+      owner.effect(() => () => { setTimeout(refresh, 0) }, 'dsh-latex-workshop: watch dshSideChat')
+    })
+  } catch { /* ignore */ }
+  try {
+    injectFn(['betterSidebar'], owner => {
+      refresh()
+      owner.effect(() => () => { setTimeout(refresh, 0) }, 'dsh-latex-workshop: watch betterSidebar')
+    })
+  } catch { /* ignore */ }
+
+  const t1 = setTimeout(() => {
+    refresh()
+    syncToHost(current)
+  }, 800)
+  const t2 = setTimeout(() => {
+    refresh()
+    syncToHost(current)
+  }, 3000)
+
+  return {
+    getSnapshot: () => current,
+    subscribe: listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    refresh,
+    dispose: () => {
+      clearTimeout(t1)
+      clearTimeout(t2)
+      listeners.clear()
+    },
+  }
+}
+
 function appendQuoteToSideChat(
   quote: LatexQuotePayload,
-  betterSidebar?: BetterSidebarServiceLike,
-  sidebarRight?: SidebarRightServiceLike,
-  sessionId?: string,
-  cwd?: string,
+  opts: {
+    preferredProvider?: SideChatProviderId
+    dshSideChat?: DshSideChatServiceLike
+    betterSidebar?: BetterSidebarServiceLike
+    sidebarRight?: SidebarRightServiceLike
+    sessionId?: string
+    cwd?: string
+  },
 ): boolean {
+  const { preferredProvider, dshSideChat, betterSidebar, sidebarRight, sessionId, cwd } = opts
+  const available = detectSideChatProviders(dshSideChat, betterSidebar)
+  const resolved: SideChatProviderId | undefined =
+    preferredProvider && available.includes(preferredProvider)
+      ? preferredProvider
+      : available.length === 1
+        ? available[0]
+        : preferredProvider
+          ?? (available.includes('side-chat') ? 'side-chat' : available.includes('better-sidebar') ? 'better-sidebar' : undefined)
+
+  if (resolved === 'side-chat' && dshSideChat && typeof dshSideChat.insertQuote === 'function') {
+    void insertLatexQuoteIntoDshSideChat(quote, dshSideChat, sessionId).then(ok => {
+      if (!ok) {
+        // Graceful fallback to betterSidebar if dsh-side-chat failed to mount
+        if (betterSidebar && typeof betterSidebar.openTab === 'function') {
+          insertLatexQuoteIntoSideChat(quote, {
+            openSideChat: () => {
+              try {
+                betterSidebar.openTab?.({ type: 'sidechat' }, sessionId ? { sessionId, cwd } : undefined)
+              } catch { /* ignore */ }
+            },
+          })
+        }
+      }
+    })
+    return true
+  }
+
   const ok = insertLatexQuoteIntoSideChat(quote, {
     openSideChat: () => {
       try {
@@ -233,7 +359,11 @@ function appendQuoteToSideChat(
         // Fall through to sidebarRight fallback.
       }
       try {
-        sidebarRight?.openTab?.('sidechat')
+        if (sessionId && typeof sidebarRight?.openTabIn === 'function') {
+          sidebarRight.openTabIn(sessionId, 'sidechat')
+        } else {
+          sidebarRight?.openTab?.('sidechat')
+        }
       } catch {
         // Ignore if sidebarRight doesn't recognize sidechat.
       }
@@ -295,6 +425,7 @@ function LatexNavigateBridge(props: {
   useSessions?: SessionHookLike
   sessions?: SessionsServiceLike
   conversation?: ConversationServiceLike
+  getDshSideChat?: () => DshSideChatServiceLike | undefined
   getBetterSidebar?: () => BetterSidebarServiceLike | undefined
   getSidebarRight?: () => SidebarRightServiceLike | undefined
 }) {
@@ -310,18 +441,25 @@ function LatexNavigateBridge(props: {
         activateLatexConversationTab()
       }
     })
-    const unsubQuote = store.subscribeExternalQuote(({ target, quote }) => {
+    const unsubQuote = store.subscribeExternalQuote(({ target, sideChatProvider, quote }) => {
       if (target === 'sidechat') {
-        appendQuoteToSideChat(quote, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)
+        appendQuoteToSideChat(quote, {
+          preferredProvider: sideChatProvider,
+          dshSideChat: props.getDshSideChat?.(),
+          betterSidebar: props.getBetterSidebar?.(),
+          sidebarRight: props.getSidebarRight?.(),
+          sessionId: props.sessionId,
+          cwd,
+        })
       } else {
-        appendQuoteToComposer(quote, props.sessions, props.conversation, props.sessionId)
+        appendQuoteToComposer(quote, props.sessions, props.conversation, props.sessionId, cwd)
       }
     })
     return () => {
       unsubNav()
       unsubQuote()
     }
-  }, [cwd, props.sessionId, props.sessions, props.conversation, props.getBetterSidebar, props.getSidebarRight])
+  }, [cwd, props.sessionId, props.sessions, props.conversation, props.getDshSideChat, props.getBetterSidebar, props.getSidebarRight])
 
   return null
 }
@@ -347,16 +485,28 @@ function usePluginLang(locale?: LocaleServiceLike): PluginLang {
   return lang
 }
 
+const EMPTY_SIDE_CHATS: SideChatProviderId[] = []
+
+function useAvailableSideChats(store?: SideChatAvailabilityStore): SideChatProviderId[] {
+  return useSyncExternalStore(
+    cb => (store ? store.subscribe(cb) : () => {}),
+    () => (store ? store.getSnapshot() : EMPTY_SIDE_CHATS),
+  )
+}
+
 function ConversationLatexTab(props: {
   sessionId?: string
   useSessions?: SessionHookLike
   locale?: LocaleServiceLike
   sessions?: SessionsServiceLike
   conversation?: ConversationServiceLike
+  getDshSideChat?: () => DshSideChatServiceLike | undefined
   getBetterSidebar?: () => BetterSidebarServiceLike | undefined
   getSidebarRight?: () => SidebarRightServiceLike | undefined
+  sideChatStore?: SideChatAvailabilityStore
 }) {
   const lang = usePluginLang(props.locale)
+  const availableSideChats = useAvailableSideChats(props.sideChatStore)
   const cwd = props.useSessions && props.sessionId
     ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
     : undefined
@@ -405,10 +555,18 @@ function ConversationLatexTab(props: {
       surface="tab"
       lang={lang}
       aiStatus={aiStatus}
+      availableSideChats={availableSideChats}
       onFocusComposer={handleFocusComposer}
       onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId, cwd)}
-      onQuoteToSideChat={text =>
-        appendQuoteToSideChat(text, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)}
+      onQuoteToSideChat={(text, provider) =>
+        appendQuoteToSideChat(text, {
+          preferredProvider: provider,
+          dshSideChat: props.getDshSideChat?.(),
+          betterSidebar: props.getBetterSidebar?.(),
+          sidebarRight: props.getSidebarRight?.(),
+          sessionId: props.sessionId,
+          cwd,
+        })}
     />
   )
 }
@@ -420,10 +578,13 @@ function SidebarWorkbenchTab(props: {
   locale?: LocaleServiceLike
   sessions?: SessionsServiceLike
   conversation?: ConversationServiceLike
+  getDshSideChat?: () => DshSideChatServiceLike | undefined
   getBetterSidebar?: () => BetterSidebarServiceLike | undefined
   getSidebarRight?: () => SidebarRightServiceLike | undefined
+  sideChatStore?: SideChatAvailabilityStore
 }) {
   const lang = usePluginLang(props.locale)
+  const availableSideChats = useAvailableSideChats(props.sideChatStore)
   const cwd = props.useSessions && props.sessionId
     ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
     : undefined
@@ -438,9 +599,17 @@ function SidebarWorkbenchTab(props: {
       visible={tabInfo ? Boolean(tabInfo.tab.visible) : true}
       lang={lang}
       aiStatus={aiStatus}
+      availableSideChats={availableSideChats}
       onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId, cwd)}
-      onQuoteToSideChat={text =>
-        appendQuoteToSideChat(text, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)}
+      onQuoteToSideChat={(text, provider) =>
+        appendQuoteToSideChat(text, {
+          preferredProvider: provider,
+          dshSideChat: props.getDshSideChat?.(),
+          betterSidebar: props.getBetterSidebar?.(),
+          sidebarRight: props.getSidebarRight?.(),
+          sessionId: props.sessionId,
+          cwd,
+        })}
       onOpenExternalFile={(filePath, line) => {
         if (!props.sessionId || !tabInfo) return
         const addr = buildSessionFileAddress(props.sessionId, cwd, filePath)
@@ -503,15 +672,23 @@ export function apply(ctx: Context): void {
   const credentials = ctx.get('remote.credentials') as CredentialsRemoteLike | undefined
   const getSessions = () => ctx.get('sessions') as SessionsServiceLike | undefined
   const getConversation = () => ctx.get('conversation') as ConversationServiceLike | undefined
+  const getDshSideChat = () =>
+    (ctx.get('dshSideChat') as DshSideChatServiceLike | undefined)
+    ?? (typeof window !== 'undefined'
+      ? (window as Window & { __DSH_SIDE_CHAT__?: DshSideChatServiceLike }).__DSH_SIDE_CHAT__
+      : undefined)
   const getBetterSidebar = () => ctx.get('betterSidebar') as BetterSidebarServiceLike | undefined
   const getSidebarRight = () => ctx.get('sidebarRight') as SidebarRightServiceLike | undefined
   const getUiWorkspace = () => ctx.get('uiWorkspace') as UiWorkspaceServiceLike | undefined
+
+  const sideChatStore = createSideChatAvailabilityStore(ctx, getDshSideChat, getBetterSidebar)
+  ctx.effect(() => () => { sideChatStore.dispose() }, 'dsh-latex-workshop: sidechat availability monitor')
 
   // Top-level cross-conversation bridge so popped-out standalone windows can ALWAYS
   // switch DSH back to the originating conversation and focus its composer / side-chat
   // even after the user switched DSH to another conversation.
   ctx.effect(() => connectDshHostBridge({
-    onFocusDshSession: ({ workspace, sessionId, target }) => {
+    onFocusDshSession: ({ workspace, sessionId, target, sideChatProvider }) => {
       const uiWorkspace = getUiWorkspace()
       if (sessionId && typeof uiWorkspace?.openSession === 'function') {
         try { uiWorkspace.openSession(sessionId) } catch { /* ignore */ }
@@ -522,21 +699,26 @@ export function apply(ctx: Context): void {
       setTimeout(() => {
         try { window.focus() } catch { /* ignore */ }
         if (target === 'sidechat') {
-          try {
-            const bs = getBetterSidebar()
-            if (typeof bs?.openTab === 'function') {
-              bs.openTab({ type: 'sidechat' }, sessionId ? { sessionId, cwd: workspace } : undefined)
-            } else {
-              getSidebarRight()?.openTab?.('sidechat')
-            }
-          } catch { /* ignore */ }
-          setTimeout(focusSideChatInput, 120)
+          const dsc = getDshSideChat()
+          const bs = getBetterSidebar()
+          if (sideChatProvider === 'side-chat' || (!sideChatProvider && dsc && typeof dsc.open === 'function')) {
+            void dsc?.open?.({ parentSessionId: sessionId, focus: true })
+          } else {
+            try {
+              if (typeof bs?.openTab === 'function') {
+                bs.openTab({ type: 'sidechat' }, sessionId ? { sessionId, cwd: workspace } : undefined)
+              } else {
+                getSidebarRight()?.openTab?.('sidechat')
+              }
+            } catch { /* ignore */ }
+            setTimeout(focusSideChatInput, 120)
+          }
         } else {
           focusSessionComposer(getSessions(), getConversation(), sessionId, workspace)
         }
       }, 90)
     },
-    onExternalQuote: ({ workspace, sessionId, target, quote }) => {
+    onExternalQuote: ({ workspace, sessionId, target, sideChatProvider, quote }) => {
       const uiWorkspace = getUiWorkspace()
       if (sessionId && typeof uiWorkspace?.openSession === 'function') {
         try { uiWorkspace.openSession(sessionId) } catch { /* ignore */ }
@@ -547,7 +729,14 @@ export function apply(ctx: Context): void {
       setTimeout(() => {
         try { window.focus() } catch { /* ignore */ }
         if (target === 'sidechat') {
-          appendQuoteToSideChat(quote, getBetterSidebar(), getSidebarRight(), sessionId, workspace)
+          appendQuoteToSideChat(quote, {
+            preferredProvider: sideChatProvider,
+            dshSideChat: getDshSideChat(),
+            betterSidebar: getBetterSidebar(),
+            sidebarRight: getSidebarRight(),
+            sessionId,
+            cwd: workspace,
+          })
         } else {
           appendQuoteToComposer(quote, getSessions(), getConversation(), sessionId, workspace)
         }
@@ -591,7 +780,13 @@ export function apply(ctx: Context): void {
     name: 'conversation.input.overlay',
     id: 'dsh-latex-navigate-bridge',
     order: 99,
-    inject: () => ({ sessions: getSessions(), conversation: getConversation(), getBetterSidebar, getSidebarRight }),
+    inject: () => ({
+      sessions: getSessions(),
+      conversation: getConversation(),
+      getDshSideChat,
+      getBetterSidebar,
+      getSidebarRight,
+    }),
   }, LatexNavigateBridge)), 'dsh-latex-workshop: navigate bridge')
 
   // 1. Conversation View Tab (`对话 | 轨迹 | 话题 | 画廊 | LaTeX`)
@@ -600,7 +795,15 @@ export function apply(ctx: Context): void {
     id: 'latex',
     order: 25,
     label: () => tText(getLang(locale), 'tabLabel'),
-    inject: () => ({ locale, sessions: getSessions(), conversation: getConversation(), getBetterSidebar, getSidebarRight }),
+    inject: () => ({
+      locale,
+      sessions: getSessions(),
+      conversation: getConversation(),
+      getDshSideChat,
+      getBetterSidebar,
+      getSidebarRight,
+      sideChatStore,
+    }),
   }, ConversationLatexTab)), 'dsh-latex-workshop: conversation.view tab')
 
   // 2. Settings Section (`settings.section` + `plugins.bundle.config`)
@@ -653,7 +856,15 @@ export function apply(ctx: Context): void {
       owner.effect(() => ownerSlots.inject('sidebar.right.pane.tab', () => ownerSlots.register({
         name: 'sidebar.right.pane.tab',
         key: SIDEBAR_WORKBENCH_ID,
-        inject: () => ({ locale, sessions: getSessions(), conversation: getConversation(), getBetterSidebar, getSidebarRight }),
+        inject: () => ({
+          locale,
+          sessions: getSessions(),
+          conversation: getConversation(),
+          getDshSideChat,
+          getBetterSidebar,
+          getSidebarRight,
+          sideChatStore,
+        }),
       }, SidebarWorkbenchTab)), 'dsh-latex-workshop: sidebar workbench body')
 
       // 4b. Multi-File Resource Tab claiming *.tex / *.bib / *.cls / *.sty clicked in DSH 「文件」 tree!

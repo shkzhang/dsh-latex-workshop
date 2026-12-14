@@ -74,6 +74,7 @@ import type {
   DictionaryWordEntry,
   LatexAnnotation,
   LatexDiagnostic,
+  SideChatProviderId,
   WordCompletionSource,
 } from '../../shared/types.js'
 import { INLINE_AFTER, INLINE_BEFORE, inlineCacheKey } from '../../shared/inline-context.js'
@@ -137,8 +138,12 @@ export interface LatexCodeEditorProps {
   onBlur?: () => void
   onFormat?: () => void
   onSyncForward?: (line: number, column: number) => void
+  availableSideChats?: SideChatProviderId[]
   onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
-  onQuoteSideChat?: (payload: { text: string; startLine: number; endLine: number }) => void
+  onQuoteSideChat?: (
+    payload: { text: string; startLine: number; endLine: number },
+    provider?: SideChatProviderId,
+  ) => void
   onAddAnnotation?: (payload: { startLine: number; endLine: number; anchorText: string }) => void
   onTranslateSelection?: (payload: { text: string; startLine: number; endLine: number; from?: number; to?: number }) => void
 }
@@ -1077,6 +1082,7 @@ export function LatexCodeEditor({
   onBlur,
   onFormat,
   onSyncForward,
+  availableSideChats = [],
   onQuoteSelection,
   onQuoteSideChat,
   onAddAnnotation,
@@ -3090,17 +3096,53 @@ export function LatexCodeEditor({
       })
     }
     if (onQuoteSideRef.current) {
-      items.push({
-        type: 'item',
-        id: 'quote-sidechat',
-        label: isZh ? '引用到侧边聊天' : 'Quote to Side Chat',
-        icon: <MessagesSquare size={13} />,
-        disabled: !effectiveText,
-        onSelect: () => {
-          if (!effectiveText) return
-          onQuoteSideRef.current?.({ text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine })
-        },
-      })
+      const hasBothSideChats =
+        availableSideChats.includes('side-chat') && availableSideChats.includes('better-sidebar')
+      if (hasBothSideChats) {
+        items.push({
+          type: 'item',
+          id: 'quote-sidechat-dsh',
+          label: isZh ? '引用到侧边对话 (Side Chat)' : 'Quote to Side Chat',
+          icon: <MessagesSquare size={13} />,
+          disabled: !effectiveText,
+          onSelect: () => {
+            if (!effectiveText) return
+            onQuoteSideRef.current?.(
+              { text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine },
+              'side-chat',
+            )
+          },
+        })
+        items.push({
+          type: 'item',
+          id: 'quote-sidechat-better-sidebar',
+          label: isZh ? '引用到增强侧边栏 (Better Sidebar)' : 'Quote to Better Sidebar',
+          icon: <MessagesSquare size={13} />,
+          disabled: !effectiveText,
+          onSelect: () => {
+            if (!effectiveText) return
+            onQuoteSideRef.current?.(
+              { text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine },
+              'better-sidebar',
+            )
+          },
+        })
+      } else {
+        items.push({
+          type: 'item',
+          id: 'quote-sidechat',
+          label: isZh ? '引用到侧边聊天' : 'Quote to Side Chat',
+          icon: <MessagesSquare size={13} />,
+          disabled: !effectiveText,
+          onSelect: () => {
+            if (!effectiveText) return
+            onQuoteSideRef.current?.(
+              { text: effectiveText, startLine: ctx.startLine, endLine: ctx.endLine },
+              availableSideChats.length === 1 ? availableSideChats[0] : undefined,
+            )
+          },
+        })
+      }
     }
     if (onAnnotateRef.current) {
       items.push({

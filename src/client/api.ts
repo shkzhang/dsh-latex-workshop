@@ -3,7 +3,7 @@
  * Synchronizes multi-file buffers, activeFile, rootFile, paperDir, independent LaTeX/HTML/PDF
  * pane visibility toggles, collapsible bottom composer state, and SyncTeX across all DSH surfaces.
  */
-import { API_ROUTES, WS_PATH, isMediaVisiblePath, isTexFamilyPath } from '../shared/routes.js'
+import { API_ROUTES, ROUTE_PREFIX, WS_PATH, isMediaVisiblePath, isTexFamilyPath } from '../shared/routes.js'
 import { DEFAULT_CONFIG } from '../shared/defaults.js'
 import type {
   AnnotationAuthor,
@@ -28,6 +28,7 @@ import type {
   NavigateHighlightPayload,
   PreviewTheme,
   ProjectSearchResponse,
+  SideChatProviderId,
   SyncTexBackwardResult,
   SyncTexBox,
   SyncTexForwardResult,
@@ -124,18 +125,34 @@ export function clampAutoSaveDelay(raw: unknown): number {
 
 const DEFAULT_PANE_WEIGHTS: PaneWeights = { latex: 1, html: 1, pdf: 1 }
 
-export function resolveHostWebSocketUrl(wsPath: string): string {
+export function resolveHostWebSocketUrl(wsPath: string, baseOverride?: string): string {
   const transport = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__
-  const rawBase = (transport?.streamBaseUrl && transport.streamBaseUrl !== '')
-    ? transport.streamBaseUrl
-    : (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI !== '')
-      ? document.baseURI
-      : (typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1/')
+  const hasExplicitBase = Boolean(baseOverride || (transport?.streamBaseUrl && transport.streamBaseUrl !== ''))
+  const rawBase = baseOverride
+    ?? ((transport?.streamBaseUrl && transport.streamBaseUrl !== '')
+      ? transport.streamBaseUrl
+      : (typeof window !== 'undefined' && window.location?.href)
+        ? window.location.href
+        : (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI !== '')
+          ? document.baseURI
+          : 'http://127.0.0.1/')
   const base = new URL(rawBase, 'http://127.0.0.1/')
   base.search = ''
   base.hash = ''
-  if (!base.pathname.endsWith('/')) base.pathname += '/'
-  const target = new URL(wsPath.replace(/^\/+/, ''), base)
+  const normalizedWsPath = wsPath.startsWith('/') ? wsPath : `/${wsPath}`
+  const prefixIdx = base.pathname.indexOf(`${ROUTE_PREFIX}/`)
+  if (prefixIdx >= 0) {
+    base.pathname = `${base.pathname.slice(0, prefixIdx)}/`
+  } else if (base.pathname === ROUTE_PREFIX) {
+    base.pathname = '/'
+  } else if (!hasExplicitBase) {
+    // When running in a browser page without an explicit streamBaseUrl (e.g. SPA route or standalone page),
+    // resolve from the origin root just like `fetch('/dsh-latex-workshop/...')`.
+    base.pathname = '/'
+  } else if (!base.pathname.endsWith('/')) {
+    base.pathname += '/'
+  }
+  const target = new URL(normalizedWsPath.replace(/^\/+/, ''), base)
   target.protocol = target.protocol === 'https:' ? 'wss:' : 'ws:'
   return target.toString()
 }
@@ -460,6 +477,7 @@ export const latexApi = {
     lang?: 'zh' | 'en'
     theme?: 'dark' | 'light'
     themeSnapshot?: HostThemeSnapshot
+    sideChatProviders?: SideChatProviderId[]
     origin?: string
   }) =>
     fetchJson<{
@@ -480,11 +498,28 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, theme }),
     }).catch(() => ({ ok: false, delivered: 0 })),
-  focusDshSession: (workspace: string, sessionId?: string, target: 'composer' | 'sidechat' = 'composer') =>
+  syncHostCapabilities: (sideChatProviders: SideChatProviderId[]) =>
+    fetchJson<{ ok: boolean; sideChatProviders: SideChatProviderId[]; delivered: number }>(
+      API_ROUTES.hostCapabilities,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sideChatProviders }),
+      },
+    ).catch(() => ({ ok: false, sideChatProviders, delivered: 0 })),
+  getHostCapabilities: () =>
+    fetchJson<{ sideChatProviders: SideChatProviderId[] }>(API_ROUTES.hostCapabilities)
+      .catch(() => ({ sideChatProviders: [] as SideChatProviderId[] })),
+  focusDshSession: (
+    workspace: string,
+    sessionId?: string,
+    target: 'composer' | 'sidechat' = 'composer',
+    sideChatProvider?: SideChatProviderId,
+  ) =>
     fetchJson<{ ok: boolean; delivered: number; activated?: boolean }>(API_ROUTES.focusDsh, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ workspace, sessionId, target }),
+      body: JSON.stringify({ workspace, sessionId, target, sideChatProvider }),
     }),
   envCheck: (workspace?: string) => {
     const qs = workspace ? `?${new URLSearchParams({ workspace }).toString()}` : ''
@@ -791,7 +826,12 @@ class WorkspaceClientStore {
   private state: WorkspaceUiState
   private listeners = new Set<Listener>()
   private navigateListeners = new Set<(payload: NavigateHighlightPayload) => void>()
-  private externalQuoteListeners = new Set<(payload: { sessionId?: string; target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void>()
+  private externalQuoteListeners = new Set<(payload: {
+    sessionId?: string
+    target: 'composer' | 'sidechat'
+    sideChatProvider?: SideChatProviderId
+    quote: ExternalQuoteRelayPayload
+  }) => void>()
   private ws: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private seq = 1
@@ -928,6 +968,20 @@ class WorkspaceClientStore {
         void this.flushAutoSave()
       }
     })
+    const closeStandaloneSocket = (): void => {
+      if (!(window as { __DSH_LATEX_STANDALONE_EXPORTS__?: unknown }).__DSH_LATEX_STANDALONE_EXPORTS__) return
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer)
+        this.reconnectTimer = null
+      }
+      if (this.ws) {
+        const socket = this.ws
+        this.ws = null
+        try { socket.close(1000, 'standalone-unload') } catch { /* ignore */ }
+      }
+    }
+    window.addEventListener('pagehide', closeStandaloneSocket)
+    window.addEventListener('beforeunload', closeStandaloneSocket)
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState === 'visible') {
@@ -950,7 +1004,12 @@ class WorkspaceClientStore {
   }
 
   subscribeExternalQuote = (
-    listener: (payload: { sessionId?: string; target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void,
+    listener: (payload: {
+      sessionId?: string
+      target: 'composer' | 'sidechat'
+      sideChatProvider?: SideChatProviderId
+      quote: ExternalQuoteRelayPayload
+    }) => void,
   ): (() => void) => {
     this.cancelIdleDisconnect()
     this.externalQuoteListeners.add(listener)
@@ -2007,7 +2066,14 @@ class WorkspaceClientStore {
     }
     if (msg.type === 'external-quote') {
       for (const listener of this.externalQuoteListeners) {
-        try { listener({ sessionId: msg.sessionId, target: msg.target, quote: msg.quote }) } catch { /* ignore */ }
+        try {
+          listener({
+            sessionId: msg.sessionId,
+            target: msg.target,
+            sideChatProvider: msg.sideChatProvider,
+            quote: msg.quote,
+          })
+        } catch { /* ignore */ }
       }
       return
     }
@@ -2016,6 +2082,13 @@ class WorkspaceClientStore {
         __DSH_LATEX_STANDALONE_HOOKS__?: { onHostTheme?: (theme: HostThemeSnapshot) => void }
       }).__DSH_LATEX_STANDALONE_HOOKS__
       try { hooks?.onHostTheme?.(msg.theme) } catch { /* ignore */ }
+      return
+    }
+    if (msg.type === 'host-capabilities') {
+      const hooks = (globalThis as {
+        __DSH_LATEX_STANDALONE_HOOKS__?: { onHostCapabilities?: (providers: SideChatProviderId[]) => void }
+      }).__DSH_LATEX_STANDALONE_HOOKS__
+      try { hooks?.onHostCapabilities?.(msg.sideChatProviders) } catch { /* ignore */ }
       return
     }
     if (msg.type === 'focus-standalone') {
@@ -2150,12 +2223,14 @@ export function connectDshHostBridge(handlers: {
     workspace: string
     sessionId?: string
     target: 'composer' | 'sidechat'
+    sideChatProvider?: SideChatProviderId
     quote: ExternalQuoteRelayPayload
   }) => void
   onFocusDshSession: (payload: {
     workspace: string
     sessionId?: string
     target: 'composer' | 'sidechat'
+    sideChatProvider?: SideChatProviderId
   }) => void
 }): () => void {
   if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return () => {}
@@ -2180,6 +2255,7 @@ export function connectDshHostBridge(handlers: {
               workspace: msg.workspace,
               sessionId: msg.sessionId,
               target: msg.target,
+              sideChatProvider: msg.sideChatProvider,
               quote: msg.quote,
             })
           } else if (msg.type === 'focus-dsh-session') {
@@ -2187,6 +2263,7 @@ export function connectDshHostBridge(handlers: {
               workspace: msg.workspace,
               sessionId: msg.sessionId,
               target: msg.target,
+              sideChatProvider: msg.sideChatProvider,
             })
           }
         } catch { /* ignore */ }

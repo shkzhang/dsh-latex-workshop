@@ -13,6 +13,8 @@ import { LatexConfigStore } from '../src/host/config-store.js'
 import { PreviewServer } from '../src/host/preview-server.js'
 import { resolveChromiumAppBrowser } from '../src/host/popout.js'
 import { mountHostRoutes } from '../src/host/routes.js'
+import { resolveHostWebSocketUrl } from '../src/client/api.js'
+import { insertLatexQuoteIntoDshSideChat } from '../src/client/quote-bridge.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -515,6 +517,52 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
             return ev.type === 'file-changed' && ev.file === syncFile
           }),
         ).toBe(true)
+
+        // Host capabilities sync + sideChatProvider forwarding in quote relay
+        const capRes = await fetch(`${baseUrl}${API_ROUTES.hostCapabilities}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sideChatProviders: ['side-chat', 'better-sidebar'] }),
+        })
+        expect(capRes.status).toBe(200)
+        const capGet = (await (await fetch(`${baseUrl}${API_ROUTES.hostCapabilities}`)).json()) as {
+          sideChatProviders: string[]
+        }
+        expect(capGet.sideChatProviders).toEqual(['side-chat', 'better-sidebar'])
+
+        const sideQuoteRes = await fetch(`${baseUrl}${API_ROUTES.quoteRelay}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspace: tmpWs,
+            sessionId: 'sess-42',
+            target: 'sidechat',
+            sideChatProvider: 'side-chat',
+            quote: {
+              sourceView: 'latex',
+              workspace: tmpWs,
+              file: syncFile,
+              startLine: 2,
+              endLine: 2,
+              displayName: 'main.tex',
+              text: 'Synced across windows.',
+            },
+          }),
+        })
+        expect(sideQuoteRes.status).toBe(200)
+        await new Promise(r => setTimeout(r, 80))
+        expect(
+          popoutEvents.some(e => {
+            const ev = e as { type?: string; sideChatProviders?: string[] }
+            return ev.type === 'host-capabilities' && ev.sideChatProviders?.includes('side-chat')
+          }),
+        ).toBe(true)
+        expect(
+          globalEvents.some(e => {
+            const ev = e as { type?: string; target?: string; sideChatProvider?: string }
+            return ev.type === 'external-quote' && ev.target === 'sidechat' && ev.sideChatProvider === 'side-chat'
+          }),
+        ).toBe(true)
       } finally {
         globalHostWs.close()
       }
@@ -522,5 +570,46 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
       dshWs.close()
       popoutWs.close()
     }
+  })
+
+  it('resolves WebSocket URLs accurately from standalone pages, proxied paths, and streamBaseUrl, and forwards quotes to dsh-side-chat', async () => {
+    // Standalone page URL must strip `/dsh-latex-workshop/standalone` so WS hits `/dsh-latex-workshop/ws`
+    expect(
+      resolveHostWebSocketUrl(WS_PATH, 'http://127.0.0.1:60888/dsh-latex-workshop/standalone?workspace=%2Ftmp%2Fa'),
+    ).toBe('ws://127.0.0.1:60888/dsh-latex-workshop/ws')
+    // Reverse-proxied subpath standalone page keeps mount prefix
+    expect(
+      resolveHostWebSocketUrl(WS_PATH, 'https://example.com/dsh/dsh-latex-workshop/standalone?workspace=%2Ftmp%2Fa'),
+    ).toBe('wss://example.com/dsh/dsh-latex-workshop/ws')
+    // Explicit DSH Desktop streamBaseUrl resolves cleanly
+    expect(
+      resolveHostWebSocketUrl(WS_PATH, 'http://127.0.0.1:60888'),
+    ).toBe('ws://127.0.0.1:60888/dsh-latex-workshop/ws')
+
+    // dsh-side-chat quote adapter forwards quote text & parentSessionId to dshSideChat.insertQuote
+    let received: { parentSessionId?: string; text?: string } | null = null
+    const ok = await insertLatexQuoteIntoDshSideChat(
+      {
+        sourceView: 'latex',
+        displayName: 'main.tex',
+        startLine: 12,
+        endLine: 14,
+        text: 'Lemma 2 holds for all n >= 1.',
+      },
+      {
+        version: 1,
+        pluginId: 'dsh-side-chat',
+        async insertQuote(opts) {
+          received = { parentSessionId: opts.parentSessionId, text: opts.quote.text }
+          return true
+        },
+      },
+      'sess-main-7',
+    )
+    expect(ok).toBe(true)
+    expect(received).toEqual({
+      parentSessionId: 'sess-main-7',
+      text: '[引用 main.tex:L12-L14]\n> Lemma 2 holds for all n >= 1.',
+    })
   })
 })

@@ -266,6 +266,7 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'dsh.editor.autoSaveOnBuild': true,
   'dsh.editor.synctex.keybinding': 'follow',
   'dsh.composer.autoHideOnSend': true,
+  'dsh.quote.sideChatTarget': 'ask',
   'dsh.agentTools.enabled': true,
   'dsh.completion.dictionary.enabled': true,
   'dsh.completion.dictionary.source': 'dictionary',

@@ -142,6 +142,7 @@ export interface LatexWorkshopConfig {
   'dsh.editor.autoSaveOnBuild': boolean
   'dsh.editor.synctex.keybinding': 'follow' | 'ctrl-click' | 'double-click'
   'dsh.composer.autoHideOnSend': boolean
+  'dsh.quote.sideChatTarget'?: SideChatTargetPreference
   'dsh.agentTools.enabled': boolean
   'dsh.completion.dictionary.enabled': boolean
   'dsh.completion.dictionary.source': WordCompletionSource
@@ -591,6 +592,9 @@ export interface ExternalQuoteRelayPayload {
   text: string
 }
 
+export type SideChatProviderId = 'side-chat' | 'better-sidebar'
+export type SideChatTargetPreference = 'ask' | SideChatProviderId
+
 export interface HostThemeSnapshot {
   dark: boolean
   tokens: Record<string, string>
@@ -608,7 +612,21 @@ export type WsServerEvent =
   | { type: 'config-updated'; workspace?: string; config: LatexWorkshopConfig }
   | { type: 'annotations-updated'; workspace: string; annotations: LatexAnnotation[] }
   | { type: 'navigate-highlight'; workspace: string; payload: NavigateHighlightPayload }
-  | { type: 'external-quote'; workspace: string; sessionId?: string; target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }
-  | { type: 'focus-dsh-session'; workspace: string; sessionId?: string; target: 'composer' | 'sidechat' }
+  | {
+      type: 'external-quote'
+      workspace: string
+      sessionId?: string
+      target: 'composer' | 'sidechat'
+      sideChatProvider?: SideChatProviderId
+      quote: ExternalQuoteRelayPayload
+    }
+  | {
+      type: 'focus-dsh-session'
+      workspace: string
+      sessionId?: string
+      target: 'composer' | 'sidechat'
+      sideChatProvider?: SideChatProviderId
+    }
   | { type: 'focus-standalone'; workspace: string; sessionId?: string }
   | { type: 'host-theme'; workspace?: string; theme: HostThemeSnapshot }
+  | { type: 'host-capabilities'; sideChatProviders: SideChatProviderId[] }

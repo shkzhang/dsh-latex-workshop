@@ -9,7 +9,7 @@ import * as React from 'react'
 import * as ReactJsxRuntime from 'react/jsx-runtime'
 import { createRoot } from 'react-dom/client'
 import { API_ROUTES } from '../shared/routes.js'
-import type { ExternalQuoteRelayPayload, HostThemeSnapshot } from '../shared/types.js'
+import type { ExternalQuoteRelayPayload, HostThemeSnapshot, SideChatProviderId } from '../shared/types.js'
 import type { PluginLang } from './i18n.js'
 
 interface StandaloneClientExports {
@@ -18,9 +18,10 @@ interface StandaloneClientExports {
     sessionId?: string
     surface: 'tab' | 'sidebar' | 'standalone'
     lang: PluginLang
+    availableSideChats?: SideChatProviderId[]
     onFocusComposer?: () => void
     onQuoteToComposer?: (quote: ExternalQuoteRelayPayload) => boolean
-    onQuoteToSideChat?: (quote: ExternalQuoteRelayPayload) => boolean
+    onQuoteToSideChat?: (quote: ExternalQuoteRelayPayload, provider?: SideChatProviderId) => boolean
   }>
   LATEX_WORKSHOP_CSS?: string
 }
@@ -33,6 +34,7 @@ declare global {
     __DSH_LATEX_STANDALONE_EXPORTS__?: StandaloneClientExports
     __DSH_LATEX_STANDALONE_HOOKS__?: {
       onHostTheme?: (theme: HostThemeSnapshot) => void
+      onHostCapabilities?: (providers: SideChatProviderId[]) => void
       onFocusStandalone?: (sessionId?: string) => void
     }
   }
@@ -136,12 +138,13 @@ function relayQuoteToDsh(
   sessionId: string | undefined,
   target: 'composer' | 'sidechat',
   quote: ExternalQuoteRelayPayload,
+  sideChatProvider?: SideChatProviderId,
 ): boolean {
   const formatted = `@ ${quote.displayName}${quote.startLine ? `:L${quote.startLine}${quote.endLine && quote.endLine !== quote.startLine ? `-L${quote.endLine}` : ''}` : ''}: ${quote.text}`
   void fetch(API_ROUTES.quoteRelay, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ workspace, sessionId, target, quote }),
+    body: JSON.stringify({ workspace, sessionId, target, sideChatProvider, quote }),
   })
     .then(async resp => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
@@ -188,9 +191,16 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
     return
   }
 
+  let capabilitiesListener: ((providers: SideChatProviderId[]) => void) | null = null
+  let latestCapabilities: SideChatProviderId[] = []
+
   window.__DSH_LATEX_STANDALONE_HOOKS__ = {
     onHostTheme: theme => {
       applyHostThemeSnapshot(theme)
+    },
+    onHostCapabilities: providers => {
+      latestCapabilities = Array.isArray(providers) ? providers : []
+      capabilitiesListener?.(latestCapabilities)
     },
     onFocusStandalone: nextSessionId => {
       if (nextSessionId) activeSessionId = nextSessionId
@@ -198,18 +208,38 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
     },
   }
 
-  const root = createRoot(container)
-  root.render(
-    React.createElement(Workbench, {
+  function StandaloneShell(): React.ReactElement {
+    const [availableSideChats, setAvailableSideChats] = React.useState<SideChatProviderId[]>(latestCapabilities)
+    React.useEffect(() => {
+      capabilitiesListener = next => setAvailableSideChats(next)
+      void fetch(API_ROUTES.hostCapabilities)
+        .then(r => (r.ok ? r.json() : null))
+        .then((data: { sideChatProviders?: SideChatProviderId[] } | null) => {
+          if (data && Array.isArray(data.sideChatProviders)) {
+            latestCapabilities = data.sideChatProviders
+            setAvailableSideChats(data.sideChatProviders)
+          }
+        })
+        .catch(() => {})
+      return () => {
+        if (capabilitiesListener) capabilitiesListener = null
+      }
+    }, [])
+
+    return React.createElement(Workbench!, {
       workspace,
       sessionId: activeSessionId,
       surface: 'standalone',
       lang,
+      availableSideChats,
       onFocusComposer: () => focusDshComposer(workspace, activeSessionId),
       onQuoteToComposer: quote => relayQuoteToDsh(workspace, activeSessionId, 'composer', quote),
-      onQuoteToSideChat: quote => relayQuoteToDsh(workspace, activeSessionId, 'sidechat', quote),
-    }),
-  )
+      onQuoteToSideChat: (quote, provider) => relayQuoteToDsh(workspace, activeSessionId, 'sidechat', quote, provider),
+    })
+  }
+
+  const root = createRoot(container)
+  root.render(React.createElement(StandaloneShell))
 }
 
 window.__ModuleLoader__ = {

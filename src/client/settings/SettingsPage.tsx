@@ -448,6 +448,23 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
           </SettingRow>
 
           <SettingRow
+            label={isZh ? '引用到侧边聊天的目标插件' : 'Side Chat Quote Target'}
+            desc={isZh
+              ? '当同时启用 dsh-side-chat 与 dsh-better-sidebar 时可选择目标；若仅启用其中一个插件，会自动直接使用该插件而无需选择。'
+              : 'Choose target when both dsh-side-chat and dsh-better-sidebar are active; when only one is active, it is used automatically.'}
+          >
+            <select
+              className="dsh-lw-select"
+              value={config['dsh.quote.sideChatTarget'] ?? 'ask'}
+              onChange={e => setAndSave('dsh.quote.sideChatTarget', e.target.value as 'ask' | 'side-chat' | 'better-sidebar')}
+            >
+              <option value="ask">{isZh ? '每次选择（仅双插件同时存在时）' : 'Ask each time (when both installed)'}</option>
+              <option value="side-chat">{isZh ? '优先侧边对话 (dsh-side-chat)' : 'Side Chat (dsh-side-chat)'}</option>
+              <option value="better-sidebar">{isZh ? '优先增强侧边栏 (dsh-better-sidebar)' : 'Better Sidebar (dsh-better-sidebar)'}</option>
+            </select>
+          </SettingRow>
+
+          <SettingRow
             label={isZh ? '本机工具链检测' : 'Local Toolchain Status'}
             desc={isZh ? '自动探测 TeX Live、Pandoc、SyncTeX 与辅助工具在 PATH 中的可用状态。' : 'Detected TeX Live, Pandoc, SyncTeX, and helper binaries in PATH.'}
             stacked

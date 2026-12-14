@@ -23,6 +23,7 @@ import type {
   HtmlSyncAnchor,
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
+  SideChatProviderId,
   TranslationEngineName,
   TranslationRequestPayload,
   WsServerEvent,
@@ -302,13 +303,20 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   const clients = new Map<WebSocket, { workspace?: string; surface: 'default' | 'standalone' | 'dsh-host' }>()
   const popoutState = {
     lastHostTheme: null as HostThemeSnapshot | null,
+    sideChatProviders: [] as SideChatProviderId[],
     browserByWorkspace: new Map<string, string>(),
+    launchingUntilByWorkspace: new Map<string, number>(),
     hasActiveStandalone: (workspaceAbs: string): boolean => {
       for (const [ws, meta] of clients) {
         if (ws.readyState === 1 && meta.surface === 'standalone' && meta.workspace === workspaceAbs) {
           return true
         }
       }
+      const launchUntil = popoutState.launchingUntilByWorkspace.get(workspaceAbs)
+      if (launchUntil && Date.now() < launchUntil) {
+        return true
+      }
+      if (launchUntil) popoutState.launchingUntilByWorkspace.delete(workspaceAbs)
       return false
     },
   }
@@ -349,9 +357,17 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     const resolvedWs = workspace ? path.resolve(workspace) : undefined
     clients.set(ws, { workspace: resolvedWs, surface })
     if (resolvedWs) syncWorkspaceClientCounts()
+    if (surface === 'standalone' && resolvedWs) {
+      popoutState.launchingUntilByWorkspace.delete(resolvedWs)
+    }
     if (surface === 'standalone' && popoutState.lastHostTheme) {
       try {
         ws.send(JSON.stringify({ type: 'host-theme', workspace: resolvedWs, theme: popoutState.lastHostTheme } satisfies WsServerEvent))
+      } catch { /* ignore */ }
+    }
+    if (surface === 'standalone') {
+      try {
+        ws.send(JSON.stringify({ type: 'host-capabilities', sideChatProviders: popoutState.sideChatProviders } satisfies WsServerEvent))
       } catch { /* ignore */ }
     }
 
@@ -411,7 +427,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
       }
       return sent
     }
-    if (event.type === 'host-theme') {
+    if (event.type === 'host-theme' || event.type === 'host-capabilities') {
       for (const [ws, meta] of clients) {
         if (ws.readyState !== 1 || meta.surface !== 'standalone') continue
         try {
@@ -475,8 +491,21 @@ export function mountHostRoutes(deps: HostRouteDeps): {
 
 interface HostPopoutState {
   lastHostTheme: HostThemeSnapshot | null
+  sideChatProviders: SideChatProviderId[]
   browserByWorkspace: Map<string, string>
+  launchingUntilByWorkspace: Map<string, number>
   hasActiveStandalone: (workspaceAbs: string) => boolean
+}
+
+function normalizeSideChatProviders(raw: unknown): SideChatProviderId[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<SideChatProviderId>()
+  for (const item of raw) {
+    if (item === 'side-chat' || item === 'better-sidebar') {
+      seen.add(item)
+    }
+  }
+  return [...seen]
 }
 
 async function handleHttp(
@@ -614,6 +643,22 @@ async function handleHttp(
     return sendJson(res, 200, { ok: true, delivered })
   }
 
+  if (pathname === API_ROUTES.hostCapabilities) {
+    if (method === 'GET') {
+      return sendJson(res, 200, { sideChatProviders: popoutState.sideChatProviders })
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<{ sideChatProviders?: SideChatProviderId[] }>(req)
+      const normalized = normalizeSideChatProviders(body.sideChatProviders)
+      popoutState.sideChatProviders = normalized
+      const delivered = broadcast({
+        type: 'host-capabilities',
+        sideChatProviders: normalized,
+      })
+      return sendJson(res, 200, { ok: true, sideChatProviders: normalized, delivered })
+    }
+  }
+
   if (pathname === API_ROUTES.popout && method === 'POST') {
     const body = await readJsonBody<{
       workspace: string
@@ -621,6 +666,7 @@ async function handleHttp(
       lang?: 'zh' | 'en'
       theme?: 'dark' | 'light'
       themeSnapshot?: HostThemeSnapshot
+      sideChatProviders?: SideChatProviderId[]
       origin?: string
     }>(req)
     if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
@@ -628,6 +674,10 @@ async function handleHttp(
     if (body.themeSnapshot && typeof body.themeSnapshot.dark === 'boolean') {
       popoutState.lastHostTheme = body.themeSnapshot
       broadcast({ type: 'host-theme', workspace: proj.workspace, theme: body.themeSnapshot })
+    }
+    if (Array.isArray(body.sideChatProviders)) {
+      popoutState.sideChatProviders = normalizeSideChatProviders(body.sideChatProviders)
+      broadcast({ type: 'host-capabilities', sideChatProviders: popoutState.sideChatProviders })
     }
     const hostHeader = typeof req.headers.host === 'string' && req.headers.host.trim()
       ? req.headers.host.trim()
@@ -666,9 +716,15 @@ async function handleHttp(
       })
     }
 
-    const result = await launchStandaloneWorkbenchWindow(standaloneUrl)
-    popoutState.browserByWorkspace.set(proj.workspace, result.browserName)
-    return sendJson(res, 200, { ...result, alreadyOpen: false })
+    popoutState.launchingUntilByWorkspace.set(proj.workspace, Date.now() + 5000)
+    try {
+      const result = await launchStandaloneWorkbenchWindow(standaloneUrl)
+      popoutState.browserByWorkspace.set(proj.workspace, result.browserName)
+      return sendJson(res, 200, { ...result, alreadyOpen: false })
+    } catch (err) {
+      popoutState.launchingUntilByWorkspace.delete(proj.workspace)
+      throw err
+    }
   }
 
   if (pathname === API_ROUTES.focusDsh && method === 'POST') {
@@ -676,14 +732,19 @@ async function handleHttp(
       workspace: string
       sessionId?: string
       target?: 'composer' | 'sidechat'
+      sideChatProvider?: SideChatProviderId
     }>(req)
     if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
     const target: 'composer' | 'sidechat' = body.target === 'sidechat' ? 'sidechat' : 'composer'
+    const sideChatProvider = body.sideChatProvider === 'side-chat' || body.sideChatProvider === 'better-sidebar'
+      ? body.sideChatProvider
+      : undefined
     const delivered = broadcast({
       type: 'focus-dsh-session',
       workspace: path.resolve(body.workspace),
       sessionId: body.sessionId,
       target,
+      sideChatProvider,
     })
     const activated = await activateDshHostWindow()
     return sendJson(res, 200, { ok: true, delivered, activated })
@@ -694,17 +755,22 @@ async function handleHttp(
       workspace: string
       sessionId?: string
       target: 'composer' | 'sidechat'
+      sideChatProvider?: SideChatProviderId
       quote: ExternalQuoteRelayPayload
     }>(req)
     if (!body.workspace || !body.quote?.text) {
       return sendJson(res, 400, { error: 'workspace and quote.text are required' })
     }
     const target: 'composer' | 'sidechat' = body.target === 'sidechat' ? 'sidechat' : 'composer'
+    const sideChatProvider = body.sideChatProvider === 'side-chat' || body.sideChatProvider === 'better-sidebar'
+      ? body.sideChatProvider
+      : undefined
     const delivered = broadcast({
       type: 'external-quote',
       workspace: path.resolve(body.workspace),
       sessionId: body.sessionId,
       target,
+      sideChatProvider,
       quote: body.quote,
     })
     const activated = delivered > 0 ? await activateDshHostWindow() : false

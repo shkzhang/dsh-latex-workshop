@@ -4887,6 +4887,85 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
 }
 
+.dsh-lw-sidechat-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(2px);
+}
+.dsh-lw-sidechat-picker-card {
+  width: min(380px, calc(100vw - 28px));
+  background: var(--lw-bg-layer1);
+  color: var(--lw-fg);
+  border: 1px solid var(--lw-border-strong);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.dsh-lw-sidechat-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+}
+.dsh-lw-sidechat-picker-preview {
+  font-size: 11.5px;
+  color: var(--lw-fg-secondary);
+  background: var(--lw-bg-layer2);
+  border-radius: 7px;
+  padding: 6px 9px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsh-lw-sidechat-picker-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.dsh-lw-sidechat-picker-opt {
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--lw-border);
+  background: var(--lw-bg);
+  color: var(--lw-fg);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.dsh-lw-sidechat-picker-opt:hover {
+  border-color: var(--lw-accent);
+  background: var(--lw-hover);
+}
+.dsh-lw-sidechat-picker-opt-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.dsh-lw-sidechat-picker-opt-desc {
+  font-size: 11px;
+  color: var(--lw-fg-secondary);
+}
+.dsh-lw-sidechat-picker-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--lw-fg-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dsh-lw-rail,
   .dsh-lw-popover-menu,
