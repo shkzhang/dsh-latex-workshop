@@ -50,4 +50,23 @@ const client: UserConfig = {
   },
 }
 
-export default [host, client]
+const standaloneRuntime: UserConfig = {
+  name: 'dsh-latex-workshop/standalone-runtime',
+  entry: { 'standalone-runtime': 'lib/types/client/standalone-runtime.js' },
+  outDir: 'lib',
+  format: 'iife',
+  platform: 'browser',
+  target: 'es2022',
+  dts: false,
+  sourcemap: false,
+  clean: false,
+  noExternal: () => true,
+  define: {
+    'process.env.NODE_ENV': JSON.stringify('production'),
+  },
+  outputOptions: {
+    entryFileNames: 'standalone-runtime.js',
+  },
+}
+
+export default [host, client, standaloneRuntime]

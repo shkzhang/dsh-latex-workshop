@@ -579,6 +579,18 @@ export interface TodoCommentItem {
   rawLine: string
 }
 
+export interface ExternalQuoteRelayPayload {
+  sourceView: 'latex' | 'pdf' | 'html'
+  workspace?: string
+  file?: string
+  startLine?: number
+  endLine?: number
+  page?: number
+  heading?: string
+  displayName: string
+  text: string
+}
+
 export type WsServerEvent =
   | { type: 'snapshot'; workspace: string; snapshot: WorkspaceProjectSnapshot }
   | { type: 'log'; workspace: string; line: string; channel: 'pdf' | 'html' | 'system' }
@@ -591,3 +603,4 @@ export type WsServerEvent =
   | { type: 'config-updated'; workspace?: string; config: LatexWorkshopConfig }
   | { type: 'annotations-updated'; workspace: string; annotations: LatexAnnotation[] }
   | { type: 'navigate-highlight'; workspace: string; payload: NavigateHighlightPayload }
+  | { type: 'external-quote'; workspace: string; target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }

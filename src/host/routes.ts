@@ -18,6 +18,7 @@ import type {
   AnnotationStatus,
   DictionaryWordEntry,
   DshModelGroup,
+  ExternalQuoteRelayPayload,
   HtmlSyncAnchor,
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
@@ -52,6 +53,7 @@ import { WordDictionaryService, parseAiWordSuggestions } from '../engine/complet
 import type { WorkspaceManager } from '../engine/workspace-manager.js'
 import type { LatexConfigStore } from './config-store.js'
 import type { PreviewServer } from './preview-server.js'
+import { launchStandaloneWorkbenchWindow } from './popout.js'
 
 export interface DshWebServerLike {
   register(route: {
@@ -292,7 +294,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     inlineAi: new Map(),
   }
   const wss = new WebSocketServer({ noServer: true })
-  const clients = new Map<WebSocket, { workspace?: string }>()
+  const clients = new Map<WebSocket, { workspace?: string; standalone?: boolean }>()
 
   const syncWorkspaceClientCounts = (): void => {
     const counts = new Map<string, number>()
@@ -320,8 +322,9 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const workspace = url.searchParams.get('workspace') ?? undefined
+    const standalone = url.searchParams.get('surface') === 'standalone'
     const resolvedWs = workspace ? path.resolve(workspace) : undefined
-    clients.set(ws, { workspace: resolvedWs })
+    clients.set(ws, { workspace: resolvedWs, standalone })
     if (resolvedWs) syncWorkspaceClientCounts()
 
     ws.on('message', raw => {
@@ -329,7 +332,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
         const msg = JSON.parse(raw.toString('utf-8')) as { type?: string; workspace?: string }
         if (msg.type === 'subscribe' && msg.workspace) {
           const abs = path.resolve(msg.workspace)
-          clients.set(ws, { workspace: abs })
+          clients.set(ws, { workspace: abs, standalone })
           const proj = deps.workspaceManager.getOrCreate(abs)
           syncWorkspaceClientCounts()
           ws.send(JSON.stringify({ type: 'snapshot', workspace: abs, snapshot: proj.getSnapshot() } satisfies WsServerEvent))
@@ -343,15 +346,21 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     ws.on('error', () => { detachWsClient(ws) })
   })
 
-  const broadcast = (event: WsServerEvent): void => {
+  const broadcast = (event: WsServerEvent): number => {
     const payload = JSON.stringify(event)
+    let sent = 0
     for (const [ws, meta] of clients) {
       if (ws.readyState !== 1) continue
+      if (event.type === 'external-quote' && meta.standalone) continue
       if (event.workspace && meta.workspace && path.resolve(event.workspace) !== meta.workspace) {
         continue
       }
-      try { ws.send(payload) } catch { /* ignore broken socket */ }
+      try {
+        ws.send(payload)
+        sent++
+      } catch { /* ignore broken socket */ }
     }
+    return sent
   }
 
   // Register WebSocket upgrade on DSH webServer
@@ -397,7 +406,7 @@ async function handleHttp(
   req: IncomingMessage,
   res: ServerResponse,
   deps: HostRouteDeps,
-  broadcast: (event: WsServerEvent) => void,
+  broadcast: (event: WsServerEvent) => number,
   aiCaches: HostAiCaches,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -479,6 +488,72 @@ async function handleHttp(
   if (pathname === API_ROUTES.htmlAsset && method === 'GET') {
     deps.previewServer.serveHtmlAsset(res, url.searchParams)
     return
+  }
+
+  // Standalone Pop-Out Workbench Shell & Bundles
+  if (pathname === API_ROUTES.standaloneHtml && method === 'GET') {
+    const workspace = url.searchParams.get('workspace') ?? ''
+    const theme = url.searchParams.get('theme') ?? 'dark'
+    const folder = workspace ? path.basename(path.resolve(workspace)) : 'LaTeX'
+    deps.previewServer.serveStandaloneHtml(res, {
+      title: `${folder} — DSH LaTeX Workshop`,
+      theme,
+    })
+    return
+  }
+
+  if (pathname === API_ROUTES.standaloneRuntimeJs && method === 'GET') {
+    deps.previewServer.serveStandaloneBundle('runtime', res)
+    return
+  }
+
+  if (pathname === API_ROUTES.standaloneClientJs && method === 'GET') {
+    deps.previewServer.serveStandaloneBundle('client', res)
+    return
+  }
+
+  if (pathname === API_ROUTES.popout && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      lang?: 'zh' | 'en'
+      theme?: 'dark' | 'light'
+      origin?: string
+    }>(req)
+    if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    const hostHeader = typeof req.headers.host === 'string' && req.headers.host.trim()
+      ? req.headers.host.trim()
+      : ''
+    const baseOrigin = hostHeader
+      ? `http://${hostHeader}`
+      : (body.origin && /^https?:\/\//i.test(body.origin) ? body.origin.replace(/\/+$/, '') : 'http://127.0.0.1')
+    const qs = new URLSearchParams({
+      workspace: proj.workspace,
+      lang: body.lang === 'en' ? 'en' : 'zh',
+      theme: body.theme === 'light' ? 'light' : 'dark',
+    })
+    const standaloneUrl = `${baseOrigin}${API_ROUTES.standaloneHtml}?${qs.toString()}`
+    const result = await launchStandaloneWorkbenchWindow(standaloneUrl)
+    return sendJson(res, 200, result)
+  }
+
+  if (pathname === API_ROUTES.quoteRelay && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      target: 'composer' | 'sidechat'
+      quote: ExternalQuoteRelayPayload
+    }>(req)
+    if (!body.workspace || !body.quote?.text) {
+      return sendJson(res, 400, { error: 'workspace and quote.text are required' })
+    }
+    const target: 'composer' | 'sidechat' = body.target === 'sidechat' ? 'sidechat' : 'composer'
+    const delivered = broadcast({
+      type: 'external-quote',
+      workspace: path.resolve(body.workspace),
+      target,
+      quote: body.quote,
+    })
+    return sendJson(res, 200, { ok: true, delivered })
   }
 
   // Project snapshot & active file switch

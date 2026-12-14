@@ -23,6 +23,7 @@ import {
   ClipboardPaste,
   Copy,
   Crosshair,
+  ExternalLink,
   Eye,
   FileCode2,
   FilePlus,
@@ -118,7 +119,7 @@ export interface AiWorkStatus {
 
 export interface LatexWorkbenchProps {
   workspace: string | undefined
-  surface: 'sidebar' | 'tab'
+  surface: 'sidebar' | 'tab' | 'standalone'
   visible?: boolean
   lang: PluginLang
   initialFile?: string
@@ -334,7 +335,7 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
     store ? store.getSnapshot : getNullState,
   )
 
-  const railOpen = state?.railOpen ?? (surface === 'tab')
+  const railOpen = state?.railOpen ?? (surface !== 'sidebar')
   const activityTab: ActivityTab = state?.activityTab ?? 'files'
   const bottomToolTab: BottomToolTab = state?.bottomToolTab ?? 'outline'
   const railWidth = state?.railWidth ?? 236
@@ -1027,6 +1028,57 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
     const order: PreviewTheme[] = ['auto', 'normal', 'dark', 'sepia']
     const next = order[(order.indexOf(state.previewTheme) + 1) % order.length]!
     store.setPreviewTheme(next)
+    if (surface === 'standalone' && typeof document !== 'undefined') {
+      const dark = next === 'dark'
+      if (next === 'dark' || next === 'normal' || next === 'sepia') {
+        if (dark) {
+          document.documentElement.setAttribute('data-ds-dark-theme', 'true')
+          document.body.setAttribute('data-ds-dark-theme', 'true')
+        } else {
+          document.documentElement.removeAttribute('data-ds-dark-theme')
+          document.body.removeAttribute('data-ds-dark-theme')
+        }
+      }
+    }
+  }
+
+  const handlePopoutWindow = async (): Promise<void> => {
+    const themeStr: 'dark' | 'light' = hostDark ? 'dark' : 'light'
+    const transport = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__
+    const rawOrigin = (transport?.streamBaseUrl && /^https?:\/\//i.test(transport.streamBaseUrl))
+      ? transport.streamBaseUrl.replace(/\/+$/, '')
+      : (typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol) ? window.location.origin : '')
+    const isRemoteBrowser =
+      typeof window !== 'undefined' &&
+      /^https?:$/i.test(window.location.protocol) &&
+      window.location.hostname !== '127.0.0.1' &&
+      window.location.hostname !== 'localhost' &&
+      window.location.hostname !== '::1'
+
+    if (isRemoteBrowser) {
+      const qs = new URLSearchParams({ workspace, lang, theme: themeStr })
+      const url = `${window.location.origin}${API_ROUTES.standaloneHtml}?${qs.toString()}`
+      window.open(url, `dsh-latex-${workspace}`, 'popup=yes,width=1380,height=880')
+      store.showToast(isZh ? '已在独立窗口打开 LaTeX 工作区' : 'Opened LaTeX workbench in standalone window', 2200)
+      return
+    }
+
+    try {
+      const res = await latexApi.popoutWindow({
+        workspace,
+        lang,
+        theme: themeStr,
+        origin: rawOrigin || undefined,
+      })
+      store.showToast(
+        res.mode === 'app-window'
+          ? (isZh ? `已弹出独立窗口（${res.browserName} 应用模式）` : `Popped out standalone window (${res.browserName})`)
+          : (isZh ? '已在系统浏览器独立打开 LaTeX 工作区' : 'Opened LaTeX workbench in browser'),
+        2400,
+      )
+    } catch (err) {
+      store.showToast(err instanceof Error ? err.message : String(err), 3200)
+    }
   }
 
   const effectivePreviewTheme = resolvePreviewTheme(state.previewTheme, hostDark)
@@ -1852,6 +1904,18 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
                   ? <BookOpen size={14} />
                   : <Sun size={14} />}
           </button>
+
+          {surface !== 'standalone' ? (
+            <button
+              type="button"
+              className="dsh-lw-btn icon-only"
+              onClick={() => { void handlePopoutWindow() }}
+              title={isZh ? '弹出独立窗口（不受切换对话影响，实时同步修改与编译）' : 'Pop out standalone window (independent of conversation switching)'}
+              aria-label={isZh ? '弹出独立窗口' : 'Pop out standalone window'}
+            >
+              <ExternalLink size={14} />
+            </button>
+          ) : null}
 
           {surface === 'sidebar' && onOpenFullTab ? (
             <button type="button" className="dsh-lw-btn icon-only" onClick={onOpenFullTab} title={tText(lang, 'openFullWorkbench')}>

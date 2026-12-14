@@ -14,6 +14,7 @@ import type {
   DictionaryStatus,
   DictionaryWordEntry,
   DshModelGroup,
+  ExternalQuoteRelayPayload,
   HtmlSyncAnchor,
   HtmlSyncSourceResult,
   LatexAnnotation,
@@ -452,6 +453,17 @@ export const latexApi = {
       signal,
     )
   },
+  popoutWindow: (payload: {
+    workspace: string
+    lang?: 'zh' | 'en'
+    theme?: 'dark' | 'light'
+    origin?: string
+  }) =>
+    fetchJson<{ ok: boolean; mode: 'app-window' | 'browser'; browserName: string; url: string }>(API_ROUTES.popout, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   envCheck: (workspace?: string) => {
     const qs = workspace ? `?${new URLSearchParams({ workspace }).toString()}` : ''
     return fetchJson<{ tools: ToolEnvCheck[] }>(`${API_ROUTES.envCheck}${qs}`)
@@ -757,6 +769,7 @@ class WorkspaceClientStore {
   private state: WorkspaceUiState
   private listeners = new Set<Listener>()
   private navigateListeners = new Set<(payload: NavigateHighlightPayload) => void>()
+  private externalQuoteListeners = new Set<(payload: { target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void>()
   private ws: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private seq = 1
@@ -914,6 +927,18 @@ class WorkspaceClientStore {
     }
   }
 
+  subscribeExternalQuote = (
+    listener: (payload: { target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void,
+  ): (() => void) => {
+    this.cancelIdleDisconnect()
+    this.externalQuoteListeners.add(listener)
+    if (!this.ws) this.connectWs()
+    return () => {
+      this.externalQuoteListeners.delete(listener)
+      this.scheduleIdleDisconnectIfUnused()
+    }
+  }
+
   private cancelIdleDisconnect(): void {
     if (this.idleDisconnectTimer) {
       clearTimeout(this.idleDisconnectTimer)
@@ -922,11 +947,11 @@ class WorkspaceClientStore {
   }
 
   private scheduleIdleDisconnectIfUnused(): void {
-    if (this.listeners.size > 0 || this.navigateListeners.size > 0) return
+    if (this.listeners.size > 0 || this.navigateListeners.size > 0 || this.externalQuoteListeners.size > 0) return
     this.cancelIdleDisconnect()
     this.idleDisconnectTimer = setTimeout(() => {
       this.idleDisconnectTimer = null
-      if (this.listeners.size > 0 || this.navigateListeners.size > 0) return
+      if (this.listeners.size > 0 || this.navigateListeners.size > 0 || this.externalQuoteListeners.size > 0) return
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer)
         this.reconnectTimer = null
@@ -1855,7 +1880,10 @@ class WorkspaceClientStore {
   private connectWs(): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return
     try {
-      const url = `${resolveHostWebSocketUrl(WS_PATH)}?workspace=${encodeURIComponent(this.state.workspace)}`
+      const isStandalone = Boolean((window as { __DSH_LATEX_STANDALONE_EXPORTS__?: unknown }).__DSH_LATEX_STANDALONE_EXPORTS__)
+      const qs = new URLSearchParams({ workspace: this.state.workspace })
+      if (isStandalone) qs.set('surface', 'standalone')
+      const url = `${resolveHostWebSocketUrl(WS_PATH)}?${qs.toString()}`
       const ws = new WebSocket(url)
       this.ws = ws
 
@@ -1877,7 +1905,7 @@ class WorkspaceClientStore {
       }
       ws.onclose = () => {
         if (this.ws === ws) this.ws = null
-        if (this.listeners.size > 0 || this.navigateListeners.size > 0) {
+        if (this.listeners.size > 0 || this.navigateListeners.size > 0 || this.externalQuoteListeners.size > 0) {
           this.reconnectTimer = setTimeout(() => this.connectWs(), 2500)
         }
       }
@@ -1952,6 +1980,12 @@ class WorkspaceClientStore {
       this.triggerAttentionHighlight(msg.payload)
       for (const listener of this.navigateListeners) {
         try { listener(msg.payload) } catch { /* ignore */ }
+      }
+      return
+    }
+    if (msg.type === 'external-quote') {
+      for (const listener of this.externalQuoteListeners) {
+        try { listener({ target: msg.target, quote: msg.quote }) } catch { /* ignore */ }
       }
     }
   }

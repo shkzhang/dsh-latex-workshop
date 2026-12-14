@@ -41,11 +41,65 @@ export class PreviewServer {
   private readonly viewerDir: string
   private readonly pdfjsDir: string
   private readonly katexDir: string
+  private readonly libDir: string
 
   constructor(pluginRoot: string) {
     this.viewerDir = path.join(pluginRoot, 'assets', 'viewer')
     this.pdfjsDir = path.join(pluginRoot, 'assets', 'pdfjs')
     this.katexDir = path.join(pluginRoot, 'assets', 'katex')
+    this.libDir = path.join(pluginRoot, 'lib')
+  }
+
+  serveStandaloneHtml(res: ServerResponse, options: { title?: string; theme?: string } = {}): void {
+    const safeTitle = (options.title || 'DSH LaTeX Workshop')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+    const darkAttr = options.theme === 'dark' ? ' data-ds-dark-theme="true"' : ''
+    const bgColor = options.theme === 'dark' ? '#16181d' : '#ffffff'
+    const fgColor = options.theme === 'dark' ? '#e4e4e7' : '#18181b'
+    const html = `<!doctype html>
+<html lang="zh-CN"${darkAttr}>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1220'/%3E%3Crect x='9' y='11' width='22' height='26' rx='5' fill='%234f46e5'/%3E%3Crect x='33' y='11' width='22' height='26' rx='5' fill='%2310b981'/%3E%3Crect x='21' y='31' width='22' height='22' rx='5' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <style>
+    html, body, #dsh-latex-standalone-root {
+      margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+      background: ${bgColor}; color: ${fgColor};
+    }
+  </style>
+</head>
+<body${darkAttr}>
+  <div id="dsh-latex-standalone-root"></div>
+  <script src="${API_ROUTES.standaloneRuntimeJs}"></script>
+  <script src="${API_ROUTES.standaloneClientJs}"></script>
+</body>
+</html>`
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    })
+    res.end(html)
+  }
+
+  serveStandaloneBundle(kind: 'runtime' | 'client', res: ServerResponse): void {
+    const fileName = kind === 'runtime' ? 'standalone-runtime.js' : 'client.js'
+    const fullPath = path.join(this.libDir, fileName)
+    if (!fs.existsSync(fullPath)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end(`${fileName} not found. Run pnpm run build first.`)
+      return
+    }
+    const stat = fs.statSync(fullPath)
+    res.writeHead(200, {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'Content-Length': String(stat.size),
+      'Cache-Control': 'no-store',
+    })
+    pipeFileStream(res, fullPath)
   }
 
   servePdfStream(req: IncomingMessage, res: ServerResponse, filePath: string): void {

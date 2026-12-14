@@ -232,13 +232,18 @@ function appendQuoteToComposer(
 }
 
 /**
- * Zero-DOM session listener mounted in `conversation.input.overlay` so AI calls to
- * `latex_navigate_highlight` can auto-switch from 「对话」 to the `LaTeX` tab even
- * before the user has manually opened the LaTeX tab in this session.
+ * Zero-DOM session listener mounted in `conversation.input.overlay` so:
+ * 1) AI calls to `latex_navigate_highlight` can auto-switch from 「对话」 to the `LaTeX` tab;
+ * 2) Popped-out standalone LaTeX windows can relay Quote-to-Composer / Quote-to-SideChat
+ *    events back into the active DSH conversation via WebSocket.
  */
 function LatexNavigateBridge(props: {
   sessionId?: string
   useSessions?: SessionHookLike
+  sessions?: SessionsServiceLike
+  conversation?: ConversationServiceLike
+  getBetterSidebar?: () => BetterSidebarServiceLike | undefined
+  getSidebarRight?: () => SidebarRightServiceLike | undefined
 }) {
   const cwd = props.useSessions && props.sessionId
     ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
@@ -247,12 +252,23 @@ function LatexNavigateBridge(props: {
   useEffect(() => {
     if (!cwd) return
     const store = getWorkspaceStore(cwd)
-    return store.subscribeNavigate(payload => {
+    const unsubNav = store.subscribeNavigate(payload => {
       if (payload.openTab !== false) {
         activateLatexConversationTab()
       }
     })
-  }, [cwd])
+    const unsubQuote = store.subscribeExternalQuote(({ target, quote }) => {
+      if (target === 'sidechat') {
+        appendQuoteToSideChat(quote, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)
+      } else {
+        appendQuoteToComposer(quote, props.sessions, props.conversation, props.sessionId)
+      }
+    })
+    return () => {
+      unsubNav()
+      unsubQuote()
+    }
+  }, [cwd, props.sessionId, props.sessions, props.conversation, props.getBetterSidebar, props.getSidebarRight])
 
   return null
 }
@@ -466,11 +482,12 @@ export function apply(ctx: Context): void {
     return
   }
 
-  // 0. Headless session bridge so AI `latex_navigate_highlight` can auto-open the LaTeX tab
+  // 0. Headless session bridge so AI `latex_navigate_highlight` & popped-out standalone quotes reach DSH
   ctx.effect(() => slots.inject('conversation.input.overlay', () => slots.register({
     name: 'conversation.input.overlay',
     id: 'dsh-latex-navigate-bridge',
     order: 99,
+    inject: () => ({ sessions: getSessions(), conversation: getConversation(), getBetterSidebar, getSidebarRight }),
   }, LatexNavigateBridge)), 'dsh-latex-workshop: navigate bridge')
 
   // 1. Conversation View Tab (`对话 | 轨迹 | 话题 | 画廊 | LaTeX`)
@@ -554,3 +571,6 @@ export function apply(ctx: Context): void {
     },
   )
 }
+
+// Re-export LatexWorkbench & stylesheet so standalone pop-out windows reuse `lib/client.js` directly.
+export { LatexWorkbench, LATEX_WORKSHOP_CSS }

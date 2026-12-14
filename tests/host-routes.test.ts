@@ -11,6 +11,7 @@ import { TranslationService } from '../src/engine/translate/translation.js'
 import { WorkspaceManager } from '../src/engine/workspace-manager.js'
 import { LatexConfigStore } from '../src/host/config-store.js'
 import { PreviewServer } from '../src/host/preview-server.js'
+import { resolveChromiumAppBrowser } from '../src/host/popout.js'
 import { mountHostRoutes } from '../src/host/routes.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -350,5 +351,75 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     const bytes = new Uint8Array(await assetRes.arrayBuffer())
     expect(bytes[0]).toBe(0x89)
     expect(bytes[1]).toBe(0x50)
+  })
+
+  it('serves standalone pop-out HTML shell, detects Chromium app browsers, and relays external quotes only to DSH host WS clients', async () => {
+    const htmlRes = await fetch(
+      `${baseUrl}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}&theme=dark`,
+    )
+    expect(htmlRes.status).toBe(200)
+    const html = await htmlRes.text()
+    expect(html).toContain('id="dsh-latex-standalone-root"')
+    expect(html).toContain(API_ROUTES.standaloneRuntimeJs)
+    expect(html).toContain(API_ROUTES.standaloneClientJs)
+    expect(html).toContain('data-ds-dark-theme="true"')
+
+    // Chromium app browser resolver picks installed candidate cleanly
+    const mockFound = resolveChromiumAppBrowser('darwin', {}, p => p.includes('Microsoft Edge'))
+    expect(mockFound?.name).toBe('Microsoft Edge')
+    expect(resolveChromiumAppBrowser('linux', {}, () => false)).toBeNull()
+
+    // Connect 1 host DSH client + 1 standalone pop-out client to the same workspace WS
+    const wsBase = baseUrl.replace(/^http:/, 'ws:')
+    const dshWs = new WebSocket(`${wsBase}${WS_PATH}?workspace=${encodeURIComponent(tmpWs)}`)
+    const popoutWs = new WebSocket(`${wsBase}${WS_PATH}?workspace=${encodeURIComponent(tmpWs)}&surface=standalone`)
+
+    await Promise.all([
+      new Promise<void>((resolve, reject) => {
+        dshWs.once('open', () => resolve())
+        dshWs.once('error', reject)
+      }),
+      new Promise<void>((resolve, reject) => {
+        popoutWs.once('open', () => resolve())
+        popoutWs.once('error', reject)
+      }),
+    ])
+
+    const dshEvents: unknown[] = []
+    const popoutEvents: unknown[] = []
+    dshWs.on('message', raw => { dshEvents.push(JSON.parse(raw.toString('utf-8'))) })
+    popoutWs.on('message', raw => { popoutEvents.push(JSON.parse(raw.toString('utf-8'))) })
+
+    try {
+      const relayRes = await fetch(`${baseUrl}${API_ROUTES.quoteRelay}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspace: tmpWs,
+          target: 'composer',
+          quote: {
+            sourceView: 'latex',
+            workspace: tmpWs,
+            file: path.join(tmpWs, 'main.tex'),
+            startLine: 2,
+            endLine: 3,
+            displayName: 'main.tex',
+            text: 'Sparse attention reduces complexity.',
+          },
+        }),
+      })
+      expect(relayRes.status).toBe(200)
+      const relayData = (await relayRes.json()) as { ok: boolean; delivered: number }
+      expect(relayData.ok).toBe(true)
+      // Must deliver ONLY to the non-standalone DSH WS client (count = 1), never echo back to standalone
+      expect(relayData.delivered).toBe(1)
+
+      await new Promise(r => setTimeout(r, 80))
+      expect(dshEvents.some(e => (e as { type?: string }).type === 'external-quote')).toBe(true)
+      expect(popoutEvents.some(e => (e as { type?: string }).type === 'external-quote')).toBe(false)
+    } finally {
+      dshWs.close()
+      popoutWs.close()
+    }
   })
 })
