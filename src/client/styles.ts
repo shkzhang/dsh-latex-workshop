@@ -2242,23 +2242,35 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   border-color: var(--lw-accent);
 }
 
-/* Floating LaTeX Selection Translation Card */
+/* Floating Draggable Streaming Translation Card (Unified across LaTeX / PDF / HTML) */
+.dsh-lw-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  cursor: grabbing;
+  background: transparent;
+}
 .dsh-lw-translate-card {
-  position: absolute;
-  left: 16px;
-  bottom: 42px;
-  z-index: 36;
-  width: min(520px, calc(100% - 32px));
-  max-height: 48%;
+  position: fixed;
+  left: 20px;
+  bottom: 54px;
+  z-index: 9999;
+  width: min(520px, calc(100vw - 32px));
+  max-height: min(460px, calc(100vh - 80px));
   display: flex;
   flex-direction: column;
   border-radius: 10px;
   border: 0.5px solid var(--lw-border-strong);
   background: var(--lw-bg-layer1);
   color: var(--lw-fg);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
   overflow: hidden;
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
+}
+.dsh-lw-translate-card.dragging {
+  user-select: none;
+  box-shadow: 0 22px 52px rgba(0, 0, 0, 0.48);
+  border-color: var(--lw-accent);
 }
 .dsh-lw-translate-card-hdr {
   display: flex;
@@ -2269,6 +2281,11 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   border-bottom: 0.5px solid var(--lw-border);
   font-size: 12px;
   font-weight: 600;
+  cursor: grab;
+  user-select: none;
+}
+.dsh-lw-translate-card.dragging .dsh-lw-translate-card-hdr {
+  cursor: grabbing;
 }
 .dsh-lw-translate-card-body {
   padding: 10px 12px;
@@ -2276,6 +2293,53 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   line-height: 1.7;
   overflow-y: auto;
   word-break: break-word;
+}
+.dsh-lw-tr-stream-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--lw-accent);
+  background: var(--lw-accent-soft);
+  flex-shrink: 0;
+}
+.dsh-lw-tr-stream-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: 2px;
+  background: var(--lw-accent);
+  animation: dshLwStreamBlink 0.85s ease-in-out infinite;
+}
+@keyframes dshLwStreamBlink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.2; }
+}
+/* CodeMirror active click-to-translate mode & translated source highlights */
+.dsh-lw-editor-translate-mode .cm-content {
+  cursor: pointer;
+}
+.cm-dsh-tr-source-line {
+  background: rgba(59, 130, 246, 0.13) !important;
+  box-shadow: inset 3px 0 0 #3b82f6;
+}
+[data-ds-dark-theme] .cm-dsh-tr-source-line {
+  background: rgba(96, 165, 250, 0.16) !important;
+  box-shadow: inset 3px 0 0 #60a5fa;
+}
+.cm-dsh-tr-source-mark {
+  background: rgba(245, 158, 11, 0.24);
+  border-bottom: 1.5px solid #f59e0b;
+  border-radius: 2px;
+}
+[data-ds-dark-theme] .cm-dsh-tr-source-mark {
+  background: rgba(251, 191, 36, 0.26);
+  border-bottom: 1.5px solid #fbbf24;
 }
 .dsh-lw-tr-rich {
   white-space: pre-wrap;

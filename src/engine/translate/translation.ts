@@ -19,12 +19,28 @@ export type DshLlmTranslator = (
   targetLanguage: string,
 ) => Promise<string[]>
 
+export type DshLlmStreamTranslator = (
+  text: string,
+  sourceLanguage: string,
+  targetLanguage: string,
+  signal?: AbortSignal,
+) => AsyncIterable<string>
+
+export interface StreamTranslationResult {
+  engine: TranslationEngineName
+  targetLanguage: string
+  text: string
+  cached: boolean
+  fallback?: boolean
+}
+
 export class TranslationService {
   private readonly cache = new Map<string, TranslationResponsePayload>()
 
   constructor(
     private readonly resolveSecret?: SecretResolver,
     private readonly dshLlmTranslate?: DshLlmTranslator,
+    private readonly dshLlmTranslateStream?: DshLlmStreamTranslator,
   ) {}
 
   clearCache(): void {
@@ -58,6 +74,123 @@ export class TranslationService {
         const fMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
         throw new Error(`Primary (${engineName}) failed: ${pMsg}; Fallback (${fallbackEngine}) failed: ${fMsg}`)
       }
+    }
+  }
+
+  /**
+   * Translates a single text/LaTeX block with real-time token streaming for AI / DSH engines.
+   * Non-streaming engines (Google / Microsoft) and cache hits emit a single delta before resolving.
+   */
+  async translateSingleStream(
+    rawText: string,
+    config: LatexWorkshopConfig,
+    options: {
+      engine?: TranslationEngineName
+      sourceLanguage?: string
+      targetLanguage?: string
+      signal?: AbortSignal
+      onDelta?: (accumulated: string, info: { engine: TranslationEngineName; fallback?: boolean }) => void
+    } = {},
+  ): Promise<StreamTranslationResult> {
+    const engineName = options.engine ?? config['html.translation.engine'] ?? 'google'
+    const sourceLanguage = options.sourceLanguage ?? config['html.translation.sourceLanguage'] ?? 'auto'
+    const targetLanguage = options.targetLanguage ?? config['html.translation.targetLanguage'] ?? 'zh-CN'
+    const text = rawText.trim()
+    if (!text) {
+      return { engine: engineName, targetLanguage, text: '', cached: true }
+    }
+
+    try {
+      return await this.runSingleStreamEngine(engineName, text, sourceLanguage, targetLanguage, config, false, options)
+    } catch (primaryErr) {
+      if (options.signal?.aborted || !config['html.translation.fallback.enabled']) {
+        throw primaryErr
+      }
+      const fallbackEngine = config['html.translation.fallback.engine'] ?? 'google'
+      try {
+        const res = await this.runSingleStreamEngine(
+          fallbackEngine,
+          text,
+          sourceLanguage,
+          targetLanguage,
+          config,
+          true,
+          options,
+        )
+        return { ...res, fallback: true }
+      } catch (fallbackErr) {
+        const pMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
+        const fMsg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr)
+        throw new Error(`Primary (${engineName}) failed: ${pMsg}; Fallback (${fallbackEngine}) failed: ${fMsg}`)
+      }
+    }
+  }
+
+  private async runSingleStreamEngine(
+    engine: TranslationEngineName,
+    text: string,
+    sourceLanguage: string,
+    targetLanguage: string,
+    config: LatexWorkshopConfig,
+    isFallback: boolean,
+    options: {
+      signal?: AbortSignal
+      onDelta?: (accumulated: string, info: { engine: TranslationEngineName; fallback?: boolean }) => void
+    },
+  ): Promise<StreamTranslationResult> {
+    const settings = this.getEngineSettings(engine, config, isFallback)
+    const cacheKey = crypto
+      .createHash('sha1')
+      .update(JSON.stringify([engine, settings.baseUrl, settings.model, sourceLanguage, targetLanguage, [text]]))
+      .digest('hex')
+
+    const hit = this.cache.get(cacheKey)
+    if (hit && hit.translatedParts[0]) {
+      const cachedText = hit.translatedParts[0]
+      options.onDelta?.(cachedText, { engine, fallback: isFallback || undefined })
+      return { engine, targetLanguage, text: cachedText, cached: true, fallback: isFallback || undefined }
+    }
+
+    if (engine === 'dsh' && this.dshLlmTranslateStream) {
+      let acc = ''
+      for await (const delta of this.dshLlmTranslateStream(text, sourceLanguage, targetLanguage, options.signal)) {
+        if (options.signal?.aborted) break
+        if (!delta) continue
+        acc += delta
+        options.onDelta?.(acc, { engine, fallback: isFallback || undefined })
+      }
+      const cleaned = stripMarkdownCodeFences(acc)
+      if (!cleaned) {
+        throw new Error('DSH LLM streaming translation returned empty output.')
+      }
+      this.cache.set(cacheKey, { engine, targetLanguage, translatedParts: [cleaned], cached: false })
+      return { engine, targetLanguage, text: cleaned, cached: false, fallback: isFallback || undefined }
+    }
+
+    if (engine === 'ai') {
+      const cleaned = await this.translateAiStream(
+        text,
+        sourceLanguage,
+        targetLanguage,
+        settings,
+        acc => options.onDelta?.(acc, { engine, fallback: isFallback || undefined }),
+        options.signal,
+      )
+      this.cache.set(cacheKey, { engine, targetLanguage, translatedParts: [cleaned], cached: false })
+      return { engine, targetLanguage, text: cleaned, cached: false, fallback: isFallback || undefined }
+    }
+
+    const res = await this.runEngine(engine, [text], sourceLanguage, targetLanguage, config, isFallback)
+    const out = res.translatedParts[0] ?? ''
+    if (out) {
+      options.onDelta?.(out, { engine: res.engine, fallback: isFallback || undefined })
+    }
+    return {
+      engine: res.engine,
+      targetLanguage: res.targetLanguage,
+      text: out,
+      cached: res.cached,
+      fallback: isFallback || undefined,
     }
   }
 
@@ -287,6 +420,114 @@ export class TranslationService {
     }
     throw new Error('AI translation returned malformed array length.')
   }
+
+  private async translateAiStream(
+    text: string,
+    sourceLanguage: string,
+    targetLanguage: string,
+    settings: TranslationEngineSettings,
+    onDelta: (accumulated: string) => void,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const apiKey = await this.resolveApiKey(settings)
+    const baseUrl = settings.baseUrl || 'https://api.openai.com/v1/chat/completions'
+    const model = settings.model || 'gpt-4o-mini'
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
+
+    const prompt = [
+      `Translate the following academic LaTeX text from ${sourceLanguage || 'auto'} into ${targetLanguage || 'zh-CN'}.`,
+      'Output ONLY the translated text directly (no JSON, no markdown code fences, no preamble). Preserve academic terminology, placeholder tokens like [[M0]] / [[R0]], and any LaTeX math ($...$, $$...$$, \\(...\\), \\[...\\]) verbatim without modifying or translating them.',
+      '',
+      text,
+    ].join('\n')
+
+    const body = {
+      model,
+      temperature: 0.2,
+      ...(settings.extraBody ?? {}),
+      stream: true,
+      messages: [
+        { role: 'system', content: 'You are a precise academic translator. Output only the direct translation without explanations or code fences.' },
+        { role: 'user', content: prompt },
+      ],
+    }
+
+    const timeoutSignal = AbortSignal.timeout(45000)
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+    const resp = await fetch(baseUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: combinedSignal,
+    })
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '')
+      throw new Error(`AI Translate HTTP ${resp.status}: ${errText.slice(0, 200)}`)
+    }
+
+    const contentType = resp.headers.get('content-type') ?? ''
+    // Graceful fallback if an OpenAI-compatible proxy returns non-SSE JSON despite stream:true
+    if (contentType.includes('application/json') || !resp.body) {
+      const json = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> }
+      const content = stripMarkdownCodeFences(json.choices?.[0]?.message?.content ?? '')
+      if (!content) throw new Error('AI translation returned empty content.')
+      onDelta(content)
+      return content
+    }
+
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let sseBuf = ''
+    let acc = ''
+
+    try {
+      while (true) {
+        if (signal?.aborted) break
+        const { done, value } = await reader.read()
+        if (done) break
+        sseBuf += decoder.decode(value, { stream: true })
+        let nl = sseBuf.indexOf('\n')
+        while (nl >= 0) {
+          const line = sseBuf.slice(0, nl).trim()
+          sseBuf = sseBuf.slice(nl + 1)
+          nl = sseBuf.indexOf('\n')
+          if (!line.startsWith('data:')) continue
+          const data = line.slice(5).trim()
+          if (!data || data === '[DONE]') continue
+          try {
+            const parsed = JSON.parse(data) as {
+              choices?: Array<{ delta?: { content?: string }; text?: string }>
+            }
+            const delta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.text ?? ''
+            if (delta) {
+              acc += delta
+              onDelta(stripMarkdownCodeFences(acc, true))
+            }
+          } catch {
+            // Ignore malformed SSE comment/keepalive frames.
+          }
+        }
+      }
+    } finally {
+      try { reader.releaseLock() } catch { /* ignore */ }
+    }
+
+    const finalText = stripMarkdownCodeFences(acc)
+    if (!finalText) {
+      throw new Error('AI streaming translation returned empty output.')
+    }
+    return finalText
+  }
+}
+
+function stripMarkdownCodeFences(raw: string, partial = false): string {
+  let out = raw.replace(/^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n?/, '')
+  if (!partial) {
+    out = out.replace(/\r?\n?```\s*$/, '').trim()
+  }
+  return out
 }
 
 export function parseJsonStringArray(raw: string): string[] | null {

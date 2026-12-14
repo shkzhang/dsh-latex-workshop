@@ -560,6 +560,18 @@ function injectOverlayStyles() {
       z-index: 40;
       animation: dshSyncPulse 1.8s ease-out forwards;
     }
+    .dsh-pdf-tr-source-box {
+      position: absolute;
+      pointer-events: none;
+      z-index: 35;
+      border-radius: 3px;
+      background: rgba(245, 158, 11, 0.24);
+      outline: 1.5px solid rgba(245, 158, 11, 0.85);
+      box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.14);
+    }
+    body.dsh-pdf-tr-mode-active .page {
+      cursor: pointer;
+    }
     :root {
       --body-bg-color: \${isModalPreview ? '#f6f7f9' : '#f1f5f9'};
     }
@@ -819,6 +831,27 @@ function injectOverlayStyles() {
   actionBar.append(quoteBtn, sep0, sideQuoteBtn, sep1, noteBtn, sep2, trBtn);
   document.body.appendChild(actionBar);
   let lastQuote = { text: '', page: 0, x: 0, y: 0, endPage: 0, endX: 0, endY: 0 };
+  let lastSelectionTranslateAt = 0;
+  const clearPdfTranslateSourceHighlights = () => {
+    document.querySelectorAll('.dsh-pdf-tr-source-box').forEach(el => el.remove());
+  };
+  const highlightPdfClientRects = (pageEl, rects) => {
+    clearPdfTranslateSourceHighlights();
+    if (!pageEl || !rects || rects.length === 0) return;
+    const pRect = pageEl.getBoundingClientRect();
+    for (const r of rects) {
+      if (!r || r.width < 2 || r.height < 2) continue;
+      const box = document.createElement('div');
+      box.className = 'dsh-pdf-tr-source-box';
+      box.style.left = Math.max(0, r.left - pRect.left - 1) + 'px';
+      box.style.top = Math.max(0, r.top - pRect.top - 1) + 'px';
+      box.style.width = Math.max(8, r.width + 2) + 'px';
+      box.style.height = Math.max(10, r.height + 2) + 'px';
+      pageEl.appendChild(box);
+    }
+  };
+  window.__dshClearPdfTranslateHighlights = clearPdfTranslateSourceHighlights;
+  window.__dshHighlightPdfClientRects = highlightPdfClientRects;
   const convertClientPointToPdf = (clientX, clientY, fallbackPageEl) => {
     const hit = document.elementFromPoint ? document.elementFromPoint(clientX, clientY) : null;
     const pageEl = (hit && hit.closest ? hit.closest('.page') : null) || fallbackPageEl;
@@ -839,7 +872,8 @@ function injectOverlayStyles() {
       if (Date.now() < suppressSelectionBarUntil) { hideActions(); return; }
       const sel = window.getSelection ? window.getSelection() : null;
       const text = sel ? sel.toString().trim() : '';
-      if (!sel || sel.rangeCount === 0 || text.length < 2) { hideActions(); return; }
+      const minLen = translationMode ? 1 : 2;
+      if (!sel || sel.rangeCount === 0 || text.length < minLen) { hideActions(); return; }
       const range = sel.getRangeAt(0);
       const rect = range.getBoundingClientRect();
       if (!rect || (rect.width === 0 && rect.height === 0)) { hideActions(); return; }
@@ -861,11 +895,28 @@ function injectOverlayStyles() {
       const endX = endPt ? endPt.x : pdfX;
       const endY = endPt ? endPt.y : pdfY;
       lastQuote = { text, page, x: pdfX, y: pdfY, endPage, endX, endY };
-      actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 360, rect.left + rect.width / 2 - 170)) + 'px';
-      actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
-      actionBar.style.display = 'inline-flex';
+      if (translationMode && pageEl) {
+        lastSelectionTranslateAt = Date.now();
+        highlightPdfClientRects(pageEl, clientRects.length > 0 ? clientRects : [rect]);
+        void triggerPdfTranslate({
+          page: page || 1,
+          x: pdfX,
+          y: pdfY,
+          endPage: endPage || page || 1,
+          endX,
+          endY,
+        }, text);
+      }
+      if (text.length >= 2) {
+        actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 360, rect.left + rect.width / 2 - 170)) + 'px';
+        actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
+        actionBar.style.display = 'inline-flex';
+      } else {
+        hideActions();
+      }
     }, 10);
   });
+  window.__dshGetLastPdfSelTranslateAt = () => lastSelectionTranslateAt;
   document.addEventListener('mousedown', ev => {
     if (!actionBar.contains(ev.target)) hideActions();
   });
@@ -893,6 +944,16 @@ function injectOverlayStyles() {
   trBtn.addEventListener('mousedown', ev => {
     ev.preventDefault();
     if (lastQuote.text) {
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        const node = sel.anchorNode && sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode?.parentElement;
+        const pageEl = node && node.closest ? node.closest('.page') : null;
+        const rects = Array.from(r.getClientRects ? r.getClientRects() : []).filter(b => b && b.width > 1 && b.height > 1);
+        if (pageEl && rects.length > 0 && window.__dshHighlightPdfClientRects) {
+          window.__dshHighlightPdfClientRects(pageEl, rects);
+        }
+      }
       void triggerPdfTranslate({
         page: lastQuote.page || 1,
         x: lastQuote.x,
@@ -1015,6 +1076,19 @@ function getPdfCoordsFromEvent(ev) {
 
 async function triggerPdfTranslate(coords, selectedText) {
   if (!workspace || !pdfFilePath) return;
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({
+      type: 'dsh-lw-pdf-translate-request',
+      page: coords.page,
+      x: coords.x,
+      y: coords.y,
+      endPage: coords.endPage,
+      endX: coords.endX,
+      endY: coords.endY,
+      selectedText: selectedText || '',
+    }, '*');
+    return;
+  }
   showTranslationCard('<div class="dsh-pdf-tr-loading"><span class="dsh-pdf-tr-spinner"></span><span>正在通过 SyncTeX 定位并翻译当前内容…</span></div>', '加载中');
   try {
     const resp = await fetch('${API_ROUTES.translatePdf}', {
@@ -1055,6 +1129,86 @@ async function triggerPdfTranslate(coords, selectedText) {
     }
   } catch (err) {
     showTranslationCard('<span style="color:#dc2626">' + String(err) + '</span>', '错误');
+  }
+}
+
+function handlePdfTranslateHighlight(msg) {
+  const app = window.PDFViewerApplication;
+  if (!app || !app.pdfViewer) return;
+  const pageNum = Math.max(1, Number(msg.page || 1));
+  const pageView = app.pdfViewer.getPageView(pageNum - 1);
+  if (!pageView || !pageView.div || !pageView.viewport) return;
+  if (window.__dshClearPdfTranslateHighlights) window.__dshClearPdfTranslateHighlights();
+  const rawBoxes = Array.isArray(msg.boxes) ? msg.boxes : [];
+  if (rawBoxes.length === 0 || typeof pageView.viewport.convertToViewportRectangle !== 'function') return;
+
+  const viewBox = pageView.viewport.viewBox || [0, 0, 612, 792];
+  const vx0 = Number(viewBox[0] || 0);
+  const vy1 = Number(viewBox[3] || 792);
+  const canvasWrap = pageView.div.querySelector('.canvasWrapper');
+  const offsetX = canvasWrap ? canvasWrap.offsetLeft : 0;
+  const offsetY = canvasWrap ? canvasWrap.offsetTop : 0;
+  const domW = Math.max(40, (canvasWrap && canvasWrap.clientWidth) || pageView.div.clientWidth || 600);
+  const domH = Math.max(40, (canvasWrap && canvasWrap.clientHeight) || pageView.div.clientHeight || 800);
+  const vpW = Number(pageView.viewport.width || domW);
+  const vpH = Number(pageView.viewport.height || domH);
+  const scaleX = vpW > 0 ? domW / vpW : 1;
+  const scaleY = vpH > 0 ? domH / vpH : 1;
+  const pageW = Math.max(40, pageView.div.clientWidth || domW);
+  const pageH = Math.max(40, pageView.div.clientHeight || domH);
+
+  const rects = [];
+  for (const b of rawBoxes) {
+    const bw = Number(b.width || 0);
+    const bh = Math.max(7, Number(b.height || 10));
+    if (bw <= 0 && bh <= 0) continue;
+    const pdfLeft = vx0 + Number(b.h || 0);
+    const pdfRight = pdfLeft + Math.max(12, bw);
+    const descender = Math.min(3.2, bh * 0.28);
+    const pdfBottom = vy1 - (Number(b.v || 0) + descender);
+    const pdfTop = vy1 - (Number(b.v || 0) - bh);
+    const [rx1, ry1, rx2, ry2] = pageView.viewport.convertToViewportRectangle([pdfLeft, pdfBottom, pdfRight, pdfTop]);
+    const l = offsetX + Math.min(rx1, rx2) * scaleX;
+    const t = offsetY + Math.min(ry1, ry2) * scaleY;
+    const w = Math.abs(rx2 - rx1) * scaleX;
+    const h = Math.abs(ry2 - ry1) * scaleY;
+    if (w >= 2 && h >= 2) rects.push({ l, t, r: l + w, b: t + h, h });
+  }
+  rects.sort((a, b) => (Math.abs(a.l - b.l) > 40 ? a.l - b.l : a.t - b.t));
+  const merged = [];
+  for (const rect of rects) {
+    let hit = null;
+    for (const g of merged) {
+      const horizOverlap = Math.min(g.r, rect.r) - Math.max(g.l, rect.l);
+      const sameCol = horizOverlap > 0 && Math.abs(g.l - rect.l) < 48 && Math.abs(g.r - rect.r) < 64;
+      const vGap = rect.t - g.b;
+      if (sameCol && vGap >= -g.lastH && vGap <= Math.max(18, g.lastH * 1.9)) {
+        hit = g;
+        break;
+      }
+    }
+    if (hit) {
+      hit.l = Math.min(hit.l, rect.l);
+      hit.t = Math.min(hit.t, rect.t);
+      hit.r = Math.max(hit.r, rect.r);
+      hit.b = Math.max(hit.b, rect.b);
+      hit.lastH = rect.h;
+    } else {
+      merged.push({ l: rect.l, t: rect.t, r: rect.r, b: rect.b, lastH: rect.h });
+    }
+  }
+  for (const g of merged) {
+    const clampedLeft = Math.max(2, Math.min(pageW - 14, g.l - 2));
+    const clampedTop = Math.max(2, Math.min(pageH - 12, g.t - 1));
+    const clampedWidth = Math.max(12, Math.min(pageW - clampedLeft - 2, (g.r - g.l) + 4));
+    const clampedHeight = Math.max(12, Math.min(pageH - clampedTop - 2, (g.b - g.t) + 2));
+    const box = document.createElement('div');
+    box.className = 'dsh-pdf-tr-source-box';
+    box.style.left = clampedLeft + 'px';
+    box.style.top = clampedTop + 'px';
+    box.style.width = clampedWidth + 'px';
+    box.style.height = clampedHeight + 'px';
+    pageView.div.appendChild(box);
   }
 }
 
@@ -1314,7 +1468,17 @@ function bootViewerBridge() {
           const coords = getPdfCoordsFromEvent(ev);
           if (!coords) return;
           if (ev.altKey || translationMode) {
-            const sel = window.getSelection ? window.getSelection().toString() : '';
+            const lastSelAt = window.__dshGetLastPdfSelTranslateAt ? window.__dshGetLastPdfSelTranslateAt() : 0;
+            if (Date.now() - lastSelAt < 260) return;
+            const sel = (window.getSelection ? window.getSelection().toString() : '').trim();
+            if (!sel) {
+              const pageEl = ev.target && ev.target.closest ? ev.target.closest('.page') : null;
+              const targetSpan = ev.target && ev.target.closest ? ev.target.closest('.textLayer span') : null;
+              if (pageEl && targetSpan && window.__dshHighlightPdfClientRects) {
+                const r = targetSpan.getBoundingClientRect();
+                if (r.width > 2 && r.height > 2) window.__dshHighlightPdfClientRects(pageEl, [r]);
+              }
+            }
             void triggerPdfTranslate(coords, sel);
             return;
           }
@@ -1439,10 +1603,16 @@ window.addEventListener('message', ev => {
     applyTheme(msg.theme);
   } else if (msg.type === 'dsh-lw-translation-mode') {
     translationMode = Boolean(msg.enabled);
+    document.body.classList.toggle('dsh-pdf-tr-mode-active', translationMode);
     if (!translationMode) {
       const card = document.getElementById('dsh-pdf-translate-card');
       if (card) card.style.display = 'none';
+      if (window.__dshClearPdfTranslateHighlights) window.__dshClearPdfTranslateHighlights();
     }
+  } else if (msg.type === 'dsh-lw-pdf-translate-highlight') {
+    handlePdfTranslateHighlight(msg);
+  } else if (msg.type === 'dsh-lw-clear-translate-highlight') {
+    if (window.__dshClearPdfTranslateHighlights) window.__dshClearPdfTranslateHighlights();
   } else if (msg.type === 'dsh-lw-synctex-keybinding') {
     synctexKeybinding = msg.keybinding === 'double-click' ? 'double-click' : 'ctrl-click';
   } else if (msg.type === 'dsh-lw-synctex-forward') {
@@ -1577,6 +1747,35 @@ export function buildHtmlPreviewHead(
   }
   .dsh-tr-block.dsh-tr-ready {
     animation: dshTrFadeIn 220ms ease-out;
+  }
+  body.dsh-html-tr-mode-active h1,
+  body.dsh-html-tr-mode-active h2,
+  body.dsh-html-tr-mode-active h3,
+  body.dsh-html-tr-mode-active h4,
+  body.dsh-html-tr-mode-active h5,
+  body.dsh-html-tr-mode-active h6,
+  body.dsh-html-tr-mode-active p,
+  body.dsh-html-tr-mode-active li,
+  body.dsh-html-tr-mode-active figcaption,
+  body.dsh-html-tr-mode-active blockquote,
+  body.dsh-html-tr-mode-active td,
+  body.dsh-html-tr-mode-active th {
+    cursor: pointer;
+  }
+  .dsh-html-tr-source-highlight {
+    background: rgba(245, 158, 11, 0.16) !important;
+    outline: 1.5px solid rgba(245, 158, 11, 0.8);
+    outline-offset: 3px;
+    border-radius: 5px;
+    transition: background 0.18s ease, outline-color 0.18s ease;
+  }
+  .dsh-html-tr-sel-box {
+    position: absolute;
+    pointer-events: none;
+    z-index: 40;
+    border-radius: 3px;
+    background: rgba(245, 158, 11, 0.28);
+    outline: 1.5px solid rgba(245, 158, 11, 0.85);
   }
   @keyframes dshTrFadeIn {
     from { opacity: 0.45; transform: translateY(-2px); }
@@ -2436,7 +2635,54 @@ export function buildHtmlPreviewHead(
 
   window.addEventListener('DOMContentLoaded', () => {
     applyTheme(${JSON.stringify(theme)});
-    if (translationActive) void runTranslation();
+    document.body.classList.toggle('dsh-html-tr-mode-active', translationActive);
+    let lastHtmlSelTranslateAt = 0;
+    const clearHtmlTranslateHighlights = () => {
+      document.querySelectorAll('.dsh-html-tr-source-highlight').forEach(el => el.classList.remove('dsh-html-tr-source-highlight'));
+      document.querySelectorAll('.dsh-html-tr-sel-box').forEach(el => el.remove());
+    };
+    const highlightHtmlRangeRects = (range) => {
+      clearHtmlTranslateHighlights();
+      if (!range || typeof range.getClientRects !== 'function') return;
+      const rects = Array.from(range.getClientRects()).filter(r => r && r.width > 1 && r.height > 1);
+      for (const r of rects) {
+        const box = document.createElement('div');
+        box.className = 'dsh-html-tr-sel-box';
+        box.style.left = (r.left + window.scrollX - 1) + 'px';
+        box.style.top = (r.top + window.scrollY - 1) + 'px';
+        box.style.width = (r.width + 2) + 'px';
+        box.style.height = (r.height + 2) + 'px';
+        document.body.appendChild(box);
+      }
+    };
+    const extractLatexSourceFromFragment = (root) => {
+      const clone = root.cloneNode(true);
+      if (clone.querySelectorAll) {
+        clone.querySelectorAll('.dsh-tr-block, .dsh-tr-badge').forEach(n => n.remove());
+        clone.querySelectorAll('.katex-display, mjx-container[display="true"], .math.display').forEach(node => {
+          const ann = node.querySelector && node.querySelector('annotation[encoding="application/x-tex"]');
+          const tex = ann ? ann.textContent.trim() : '';
+          if (tex) node.replaceWith(document.createTextNode(' $$' + tex + '$$ '));
+        });
+        clone.querySelectorAll('.katex, mjx-container, .math.inline').forEach(node => {
+          const ann = node.querySelector && node.querySelector('annotation[encoding="application/x-tex"]');
+          const tex = ann ? ann.textContent.trim() : '';
+          if (tex) node.replaceWith(document.createTextNode(' $' + tex + '$ '));
+        });
+      }
+      return (clone.textContent || '').replace(/\\s+/g, ' ').trim();
+    };
+    const requestHtmlBlockTranslate = (text, heading, kindLabel) => {
+      const cleaned = String(text || '').trim();
+      if (!cleaned) return;
+      const sourceLabel = heading ? ('HTML · ' + heading) : (kindLabel || 'HTML');
+      window.parent.postMessage({
+        type: 'dsh-lw-html-translate-request',
+        text: cleaned,
+        sourceLabel,
+      }, '*');
+    };
+    window.__dshClearHtmlTranslateHighlights = clearHtmlTranslateHighlights;
     const actionBar = document.createElement('div');
     actionBar.id = 'dsh-html-action-bar';
     const quoteBtn = document.createElement('button');
@@ -2452,9 +2698,14 @@ export function buildHtmlPreviewHead(
     const noteBtn = document.createElement('button');
     noteBtn.type = 'button';
     noteBtn.textContent = '添加备注';
-    actionBar.append(quoteBtn, sep0, sideQuoteBtn, sep, noteBtn);
+    const sepTr = document.createElement('span');
+    sepTr.className = 'sep';
+    const trBtn = document.createElement('button');
+    trBtn.type = 'button';
+    trBtn.textContent = '翻译';
+    actionBar.append(quoteBtn, sep0, sideQuoteBtn, sep, noteBtn, sepTr, trBtn);
     document.body.appendChild(actionBar);
-    let lastQuote = { text: '', heading: '' };
+    let lastQuote = { text: '', heading: '', latexText: '' };
     const hideActions = () => { actionBar.style.display = 'none'; };
     const nearestHeading = (node) => {
       let el = node && node.nodeType === 1 ? node : node?.parentElement;
@@ -2506,13 +2757,33 @@ export function buildHtmlPreviewHead(
         if (Date.now() < suppressSelectionBarUntil) { hideActions(); return; }
         const sel = window.getSelection ? window.getSelection() : null;
         const text = sel ? sel.toString().trim() : '';
-        if (!sel || sel.rangeCount === 0 || text.length < 2) { hideActions(); return; }
-        const rect = sel.getRangeAt(0).getBoundingClientRect();
+        const minLen = translationActive ? 1 : 2;
+        if (!sel || sel.rangeCount === 0 || text.length < minLen) { hideActions(); return; }
+        const range = sel.getRangeAt(0);
+        const rect = range.getBoundingClientRect();
         if (!rect || (rect.width === 0 && rect.height === 0)) { hideActions(); return; }
-        lastQuote = { text, heading: nearestHeading(sel.anchorNode) };
-        actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 310, rect.left + rect.width / 2 - 145)) + 'px';
-        actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
-        actionBar.style.display = 'inline-flex';
+        const heading = nearestHeading(sel.anchorNode);
+        let latexText = text;
+        try {
+          const frag = range.cloneContents();
+          const wrap = document.createElement('div');
+          wrap.appendChild(frag);
+          const extracted = extractLatexSourceFromFragment(wrap);
+          if (extracted) latexText = extracted;
+        } catch { /* fallback to plain selection text */ }
+        lastQuote = { text, heading, latexText };
+        if (translationActive) {
+          lastHtmlSelTranslateAt = Date.now();
+          highlightHtmlRangeRects(range);
+          requestHtmlBlockTranslate(latexText, heading, 'HTML 选区');
+        }
+        if (text.length >= 2) {
+          actionBar.style.left = Math.max(8, Math.min(window.innerWidth - 360, rect.left + rect.width / 2 - 170)) + 'px';
+          actionBar.style.top = Math.max(8, rect.top - 38) + 'px';
+          actionBar.style.display = 'inline-flex';
+        } else {
+          hideActions();
+        }
       }, 10);
     });
     document.addEventListener('mousedown', ev => {
@@ -2539,12 +2810,41 @@ export function buildHtmlPreviewHead(
       }
       hideActions();
     });
+    trBtn.addEventListener('mousedown', ev => {
+      ev.preventDefault();
+      if (lastQuote.text) {
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && sel.rangeCount > 0) highlightHtmlRangeRects(sel.getRangeAt(0));
+        requestHtmlBlockTranslate(lastQuote.latexText || lastQuote.text, lastQuote.heading, 'HTML 选区');
+      }
+      hideActions();
+    });
     document.body.addEventListener('click', ev => {
       if (actionBar.contains(ev.target)) return;
       if (synctexKeybinding === 'ctrl-click' && (ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
         emitHtmlSyncAnchor(ev);
         return;
+      }
+      if (translationActive) {
+        if (Date.now() - lastHtmlSelTranslateAt < 260) return;
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (sel && sel.toString().trim().length > 0) return;
+        let blockEl = ev.target && ev.target.closest
+          ? ev.target.closest('h1, h2, h3, h4, h5, h6, p, li, figcaption, blockquote, td, th, dd, dt')
+          : null;
+        if (blockEl && blockEl.classList.contains('dsh-tr-block')) {
+          blockEl = blockEl.previousElementSibling;
+        }
+        if (blockEl) {
+          clearHtmlTranslateHighlights();
+          blockEl.classList.add('dsh-html-tr-source-highlight');
+          const extracted = extractLatexSourceFromFragment(blockEl);
+          if (extracted) {
+            requestHtmlBlockTranslate(extracted, nearestHeading(blockEl), 'HTML 段落');
+            return;
+          }
+        }
       }
       const heading = ev.target && ev.target.closest ? ev.target.closest('h1, h2, h3, h4') : null;
       if (heading && !ev.ctrlKey && !ev.metaKey && synctexKeybinding !== 'double-click') {
@@ -2589,6 +2889,21 @@ export function buildHtmlPreviewHead(
         htmlCtx.appendChild(s);
       };
       addBtn('同步到 LaTeX / PDF', () => { emitHtmlSyncAnchor(ev); });
+      addBtn(selText ? '翻译选中内容' : '翻译当前段落', () => {
+        if (selText) {
+          if (sel && sel.rangeCount > 0) highlightHtmlRangeRects(sel.getRangeAt(0));
+          requestHtmlBlockTranslate(selText, heading, 'HTML 选区');
+        } else {
+          const blockEl = ev.target && ev.target.closest
+            ? ev.target.closest('h1, h2, h3, h4, h5, h6, p, li, figcaption, blockquote, td, th, dd, dt')
+            : null;
+          if (blockEl) {
+            clearHtmlTranslateHighlights();
+            blockEl.classList.add('dsh-html-tr-source-highlight');
+            requestHtmlBlockTranslate(extractLatexSourceFromFragment(blockEl), heading, 'HTML 段落');
+          }
+        }
+      });
       addBtn('复制选中内容', () => {
         if (selText) void navigator.clipboard?.writeText(selText).catch(() => {});
       }, !selText);
@@ -2602,10 +2917,14 @@ export function buildHtmlPreviewHead(
         if (selText) window.parent.postMessage({ type: 'dsh-lw-annotate', source: 'html', text: selText, heading }, '*');
       }, !selText);
       addSep();
-      addBtn(translationActive ? '关闭双语翻译' : '开启双语翻译', () => {
-        translationActive = !translationActive;
-        if (translationActive) void runTranslation();
-        else clearTranslation();
+      const hasInline = document.querySelectorAll('.dsh-tr-block').length > 0;
+      addBtn(hasInline ? '清除整页内嵌翻译' : '整页内嵌双语翻译', () => {
+        if (hasInline) {
+          clearTranslation();
+        } else {
+          translationActive = true;
+          void runTranslation();
+        }
       });
       addBtn('刷新 HTML 预览', () => { window.location.reload(); });
       htmlCtx.style.display = 'flex';
@@ -2622,8 +2941,13 @@ export function buildHtmlPreviewHead(
       applyTheme(msg.theme);
     } else if (msg.type === 'dsh-lw-translation-mode') {
       translationActive = Boolean(msg.enabled);
-      if (translationActive) void runTranslation();
-      else clearTranslation();
+      document.body.classList.toggle('dsh-html-tr-mode-active', translationActive);
+      if (!translationActive) {
+        clearTranslation();
+        if (window.__dshClearHtmlTranslateHighlights) window.__dshClearHtmlTranslateHighlights();
+      }
+    } else if (msg.type === 'dsh-lw-clear-translate-highlight') {
+      if (window.__dshClearHtmlTranslateHighlights) window.__dshClearHtmlTranslateHighlights();
     } else if (msg.type === 'dsh-lw-synctex-keybinding') {
       synctexKeybinding = msg.keybinding === 'double-click' ? 'double-click' : 'ctrl-click';
     } else if (msg.type === 'dsh-lw-sync-to-html' && msg.target) {

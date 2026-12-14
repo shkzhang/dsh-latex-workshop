@@ -234,9 +234,43 @@ export function apply(ctx: Context): void {
     throw new Error('DSH LLM translation returned unexpected format.')
   }
 
+  async function* dshLlmTranslateStream(
+    text: string,
+    sourceLanguage: string,
+    targetLanguage: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<string> {
+    const prompt = [
+      `Translate the following academic LaTeX text from ${sourceLanguage || 'auto'} to ${targetLanguage || 'zh-CN'}.`,
+      'Output ONLY the translated text directly (no JSON, no markdown code fences, no preamble). Preserve placeholder tokens like [[M0]] / [[R0]] and any LaTeX math ($...$, $$...$$, \\(...\\), \\[...\\]) verbatim.',
+      '',
+      text,
+    ].join('\n')
+    if (dshLlm.streamPrompt) {
+      for await (const chunk of dshLlm.streamPrompt({
+        system: 'You are a precise academic translator. Output only the direct translation without explanations or code fences.',
+        userText: prompt,
+        maxTokens: 2048,
+        signal,
+      })) {
+        if (signal?.aborted) break
+        if (chunk.delta) yield chunk.delta
+      }
+      return
+    }
+    const res = await dshLlm.runPrompt({
+      system: 'You are a precise academic translator. Output only the direct translation without explanations or code fences.',
+      userText: prompt,
+      maxTokens: 2048,
+      signal,
+    })
+    if (res.text) yield res.text
+  }
+
   const translationService = new TranslationService(
     ref => configStore.resolveSecret(ref),
     dshLlmTranslate,
+    dshLlmTranslateStream,
   )
 
   let broadcastFn: (event: WsServerEvent) => void = () => {}

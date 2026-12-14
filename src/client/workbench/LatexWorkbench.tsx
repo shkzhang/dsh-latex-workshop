@@ -29,6 +29,7 @@ import {
   FileText,
   FolderOpen,
   FolderPlus,
+  GripHorizontal,
   History,
   ImagePlus,
   Languages,
@@ -68,6 +69,7 @@ import type {
   OutlineNode,
   PreviewTheme,
   ProjectFileEntry,
+  SyncTexBox,
   TodoCommentItem,
 } from '../../shared/types.js'
 import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/html-sync.js'
@@ -86,10 +88,10 @@ import {
 } from '../api.js'
 import { attachHeaderDeadSpaceReclaim } from '../header-reclaim.js'
 import { attachTooltipDelegation } from '../tooltip-manager.js'
-import { LatexCodeEditor } from '../editor/LatexCodeEditor.js'
+import { LatexCodeEditor, type TranslatedSourceHighlight } from '../editor/LatexCodeEditor.js'
 import { tText, type PluginLang } from '../i18n.js'
 import { HtmlPreviewPane, type HtmlAnnotateRequest } from '../preview/HtmlPreviewPane.js'
-import { PdfPreviewPane, type PdfAnnotateRequest } from '../preview/PdfPreviewPane.js'
+import { PdfPreviewPane, type PdfAnnotateRequest, type PdfTranslateRequest } from '../preview/PdfPreviewPane.js'
 import type { LatexQuotePayload } from '../quote-bridge.js'
 import { ContextMenu, type ContextMenuEntry } from './ContextMenu.js'
 import { DshFileTypeIcon, DshFolderIcon } from './DshFileIcons.js'
@@ -237,9 +239,52 @@ export function LatexWorkbench({
     page?: number
     body: string
   } | null>(null)
+const TRANSLATE_CARD_POS_STORAGE_KEY = 'dsh-latex-workshop:translate-card-pos:v1'
+
+interface TranslateCardPos {
+  left: number
+  top: number
+}
+
+function clampTranslateCardPos(pos: TranslateCardPos, cardWidth = 520, cardHeight = 200): TranslateCardPos {
+  if (typeof window === 'undefined') return pos
+  const maxLeft = Math.max(8, window.innerWidth - Math.min(cardWidth, window.innerWidth - 16) - 8)
+  const maxTop = Math.max(8, window.innerHeight - Math.min(cardHeight, 120) - 8)
+  return {
+    left: Math.round(Math.max(8, Math.min(maxLeft, pos.left))),
+    top: Math.round(Math.max(8, Math.min(maxTop, pos.top))),
+  }
+}
+
+function loadTranslateCardPos(): TranslateCardPos | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(TRANSLATE_CARD_POS_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<TranslateCardPos>
+    if (typeof parsed.left === 'number' && Number.isFinite(parsed.left) && typeof parsed.top === 'number' && Number.isFinite(parsed.top)) {
+      return clampTranslateCardPos({ left: parsed.left, top: parsed.top })
+    }
+  } catch { /* ignore storage errors */ }
+  return null
+}
+
+function saveTranslateCardPos(pos: TranslateCardPos | null): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    if (!pos) localStorage.removeItem(TRANSLATE_CARD_POS_STORAGE_KEY)
+    else localStorage.setItem(TRANSLATE_CARD_POS_STORAGE_KEY, JSON.stringify(pos))
+  } catch { /* ignore storage errors */ }
+}
+
   const [translateCard, setTranslateCard] = useState<{
     loading: boolean
+    streaming?: boolean
     sourceLabel: string
+    sourceView?: 'latex' | 'pdf' | 'html'
+    sourceFile?: string
+    startLine?: number
+    endLine?: number
     engine?: string
     fallback?: boolean
     text?: string
@@ -247,7 +292,15 @@ export function LatexWorkbench({
     error?: string
   } | null>(null)
   const [translateCardPinned, setTranslateCardPinned] = useState(false)
+  const [translateCardPos, setTranslateCardPos] = useState<TranslateCardPos | null>(() => loadTranslateCardPos())
+  const [translateCardDragging, setTranslateCardDragging] = useState(false)
   const translateCardRef = useRef<HTMLDivElement | null>(null)
+  const translateAbortRef = useRef<AbortController | null>(null)
+  const translateSeqRef = useRef(0)
+  const [latexTranslateHighlight, setLatexTranslateHighlight] = useState<(TranslatedSourceHighlight & { file: string }) | null>(null)
+  const [pdfTranslateHighlight, setPdfTranslateHighlight] = useState<{ page: number; boxes?: SyncTexBox[]; seq: number } | null>(null)
+  const [clearPdfHighlightSeq, setClearPdfHighlightSeq] = useState(0)
+  const [clearHtmlHighlightSeq, setClearHtmlHighlightSeq] = useState(0)
   const [insertSnippet, setInsertSnippet] = useState<{ text: string; seq: number } | null>(null)
   const [mediaPreview, setMediaPreview] = useState<ProjectFileEntry | null>(null)
   const [scrollHeading, setScrollHeading] = useState<{ title: string; seq: number } | null>(null)
@@ -468,18 +521,81 @@ export function LatexWorkbench({
     }
   }, [workspace, store, deleteConfirm, selectedTreeNode, treeClipboard, isZh])
 
+  const closeTranslateCard = useCallback((): void => {
+    translateAbortRef.current?.abort()
+    translateAbortRef.current = null
+    setTranslateCard(null)
+    setLatexTranslateHighlight(null)
+    setPdfTranslateHighlight(null)
+    setClearPdfHighlightSeq(n => n + 1)
+    setClearHtmlHighlightSeq(n => n + 1)
+  }, [])
+
+  // Keep persisted floating translation card inside viewport on window resize
+  useEffect(() => {
+    if (!translateCardPos) return
+    const onResize = (): void => {
+      const rect = translateCardRef.current?.getBoundingClientRect()
+      setTranslateCardPos(prev => (prev ? clampTranslateCardPos(prev, rect?.width ?? 520, rect?.height ?? 200) : null))
+    }
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [Boolean(translateCardPos)])
+
+  // Abort any in-flight translation stream on unmount
+  useEffect(() => () => {
+    translateAbortRef.current?.abort()
+    translateAbortRef.current = null
+  }, [])
+
   // Auto-close unpinned floating translation card when clicking anywhere outside
   useEffect(() => {
-    if (!translateCard || translateCardPinned) return
+    if (!translateCard || translateCardPinned || translateCardDragging) return
     const onDocDown = (ev: MouseEvent): void => {
       const target = ev.target
       if (target instanceof Node && translateCardRef.current?.contains(target)) return
       if (target instanceof Element && (target.closest('.dsh-lw-quote-bar') || target.closest('.dsh-lw-ctx-menu'))) return
-      setTranslateCard(null)
+      // In click-to-translate mode, clicking inside the LaTeX editor triggers a new block translation on mouseup
+      if (state?.translationEnabled && target instanceof Element && target.closest('.cm-content')) return
+      closeTranslateCard()
     }
     window.addEventListener('mousedown', onDocDown, true)
     return () => window.removeEventListener('mousedown', onDocDown, true)
-  }, [translateCard, translateCardPinned])
+  }, [translateCard, translateCardPinned, translateCardDragging, state?.translationEnabled, closeTranslateCard])
+
+  const startTranslateCardDrag = (ev: React.MouseEvent<HTMLDivElement>): void => {
+    if (ev.button !== 0) return
+    if (ev.target instanceof Element && ev.target.closest('button')) return
+    const cardEl = translateCardRef.current
+    if (!cardEl) return
+    ev.preventDefault()
+    const rect = cardEl.getBoundingClientRect()
+    const startX = ev.clientX
+    const startY = ev.clientY
+    const originLeft = rect.left
+    const originTop = rect.top
+    const cardW = rect.width
+    const cardH = rect.height
+    let latest = clampTranslateCardPos({ left: originLeft, top: originTop }, cardW, cardH)
+    setTranslateCardPos(latest)
+    setTranslateCardDragging(true)
+
+    const onMove = (moveEv: MouseEvent): void => {
+      latest = clampTranslateCardPos({
+        left: originLeft + (moveEv.clientX - startX),
+        top: originTop + (moveEv.clientY - startY),
+      }, cardW, cardH)
+      setTranslateCardPos(latest)
+    }
+    const onUp = (): void => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+      setTranslateCardDragging(false)
+      saveTranslateCardPos(latest)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
 
   // Capture-phase drag-and-drop interception for the Paper File Tree:
   // Bypasses DSH's document bubble-phase DropOverlay cleanly whenever files are dragged over our directory tree!
@@ -1014,33 +1130,232 @@ export function LatexWorkbench({
     })
   }
 
-  const handleTranslateEditorSelection = (payload: { text: string; startLine: number; endLine: number }): void => {
+  const startStreamingTextTranslation = useCallback((opts: {
+    text: string
+    sourceLabel: string
+    sourceView: 'latex' | 'html'
+    file?: string
+    startLine?: number
+    endLine?: number
+    from?: number
+    to?: number
+  }): void => {
+    const cleaned = opts.text.trim()
+    if (!cleaned) return
+    translateAbortRef.current?.abort()
+    const ac = new AbortController()
+    translateAbortRef.current = ac
+    const seq = ++translateSeqRef.current
+
+    if (opts.sourceView === 'latex') {
+      setClearPdfHighlightSeq(n => n + 1)
+      setClearHtmlHighlightSeq(n => n + 1)
+      setPdfTranslateHighlight(null)
+      if (opts.file) {
+        setLatexTranslateHighlight({
+          file: opts.file,
+          from: opts.from,
+          to: opts.to,
+          startLine: opts.startLine,
+          endLine: opts.endLine,
+        })
+      }
+    } else {
+      setLatexTranslateHighlight(null)
+      setPdfTranslateHighlight(null)
+      setClearPdfHighlightSeq(n => n + 1)
+    }
+
+    setTranslateCard({
+      loading: true,
+      streaming: true,
+      sourceLabel: opts.sourceLabel,
+      sourceView: opts.sourceView,
+      sourceFile: opts.file,
+      startLine: opts.startLine,
+      endLine: opts.endLine,
+      text: '',
+      showRaw: false,
+    })
+
+    const { protectedText, placeholders } = protectLatexForTranslation(cleaned)
+    const restoreSafe = (rawOut: string, partial: boolean): string => {
+      const safeRaw = partial ? rawOut.replace(/\[(?:\[(?:[MR]\d*\]?)?)?$/u, '') : rawOut
+      return restoreLatexAfterTranslation(safeRaw, placeholders)
+    }
+
+    void latexApi.translateTextStream(
+      workspace,
+      protectedText,
+      chunk => {
+        if (seq !== translateSeqRef.current) return
+        if (chunk.type === 'delta' && typeof chunk.text === 'string') {
+          const restored = restoreSafe(chunk.text, true)
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            loading: false,
+            streaming: true,
+            engine: chunk.engine ?? prev.engine,
+            fallback: chunk.fallback ?? prev.fallback,
+            text: restored,
+          } : null))
+        } else if (chunk.type === 'done') {
+          const restored = restoreSafe(chunk.text ?? '', false)
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            loading: false,
+            streaming: false,
+            engine: chunk.engine ?? prev.engine,
+            fallback: chunk.fallback ?? prev.fallback,
+            text: restored || prev.text,
+          } : null))
+        } else if (chunk.type === 'error') {
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            loading: false,
+            streaming: false,
+            error: chunk.error || (isZh ? '翻译失败' : 'Translation failed'),
+          } : null))
+        }
+      },
+      ac.signal,
+    ).catch(err => {
+      if (seq !== translateSeqRef.current || ac.signal.aborted) return
+      setTranslateCard(prev => (prev ? {
+        ...prev,
+        loading: false,
+        streaming: false,
+        error: err instanceof Error ? err.message : String(err),
+      } : null))
+    })
+  }, [workspace, isZh])
+
+  const handleTranslateEditorSelection = (payload: {
+    text: string
+    startLine: number
+    endLine: number
+    from?: number
+    to?: number
+  }): void => {
     const base = activeFile?.split('/').pop() ?? 'main.tex'
     const lineTag = payload.endLine > payload.startLine ? `L${payload.startLine}-L${payload.endLine}` : `L${payload.startLine}`
-    const sourceLabel = `${base}:${lineTag}`
-    setTranslateCard({ loading: true, sourceLabel })
-    const { protectedText, placeholders } = protectLatexForTranslation(payload.text)
-    void latexApi.translateParts(workspace, [protectedText])
-      .then(res => {
-        const rawOut = res.translatedParts[0] ?? ''
-        const restored = restoreLatexAfterTranslation(rawOut, placeholders)
-        setTranslateCard({
-          loading: false,
-          sourceLabel,
-          engine: res.engine,
-          fallback: res.fallback,
-          text: restored,
-          showRaw: false,
-        })
-      })
-      .catch(err => {
-        setTranslateCard({
-          loading: false,
-          sourceLabel,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      })
+    startStreamingTextTranslation({
+      text: payload.text,
+      sourceLabel: `${base}:${lineTag}`,
+      sourceView: 'latex',
+      file: activeFile ?? undefined,
+      startLine: payload.startLine,
+      endLine: payload.endLine,
+      from: payload.from,
+      to: payload.to,
+    })
   }
+
+  const handleTranslateHtmlRequest = useCallback((req: { text: string; sourceLabel: string }): void => {
+    startStreamingTextTranslation({
+      text: req.text,
+      sourceLabel: req.sourceLabel || 'HTML',
+      sourceView: 'html',
+    })
+  }, [startStreamingTextTranslation])
+
+  const handleTranslatePdfRequest = useCallback((req: PdfTranslateRequest): void => {
+    const pdfFile = snap?.build.pdfPath
+    if (!pdfFile) return
+    translateAbortRef.current?.abort()
+    const ac = new AbortController()
+    translateAbortRef.current = ac
+    const seq = ++translateSeqRef.current
+
+    setLatexTranslateHighlight(null)
+    setClearHtmlHighlightSeq(n => n + 1)
+
+    const initialLabel = req.selectedText?.trim()
+      ? `PDF · P${req.page} ${isZh ? '选区' : 'Sel'}`
+      : `PDF · P${req.page}`
+    setTranslateCard({
+      loading: true,
+      streaming: true,
+      sourceLabel: initialLabel,
+      sourceView: 'pdf',
+      text: '',
+      showRaw: false,
+    })
+
+    void latexApi.translatePdfStream(
+      {
+        workspace,
+        pdfFile,
+        page: req.page,
+        x: req.x,
+        y: req.y,
+        endPage: req.endPage,
+        endX: req.endX,
+        endY: req.endY,
+        selectedText: req.selectedText,
+      },
+      chunk => {
+        if (seq !== translateSeqRef.current) return
+        if (chunk.type === 'meta') {
+          if (chunk.boxes && chunk.boxes.length > 0) {
+            setPdfTranslateHighlight({
+              page: chunk.highlightPage ?? req.page,
+              boxes: chunk.boxes,
+              seq: Date.now() + seq,
+            })
+          }
+          const lineLabel = chunk.startLine
+            ? (chunk.endLine && chunk.endLine > chunk.startLine ? `L${chunk.startLine}-L${chunk.endLine}` : `L${chunk.startLine}`)
+            : ''
+          const fileBase = chunk.sourceFile ? chunk.sourceFile.split('/').pop() : ''
+          const nextLabel = lineLabel
+            ? `PDF · ${fileBase ? `${fileBase}:` : ''}${lineLabel}`
+            : initialLabel
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            sourceLabel: nextLabel,
+            sourceFile: chunk.sourceFile ?? prev.sourceFile,
+            startLine: chunk.startLine ?? prev.startLine,
+            endLine: chunk.endLine ?? prev.endLine,
+          } : null))
+        } else if (chunk.type === 'delta' && typeof chunk.text === 'string') {
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            loading: false,
+            streaming: true,
+            engine: chunk.engine ?? prev.engine,
+            fallback: chunk.fallback ?? prev.fallback,
+            text: chunk.text,
+          } : null))
+        } else if (chunk.type === 'done') {
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            loading: false,
+            streaming: false,
+            engine: chunk.engine ?? prev.engine,
+            fallback: chunk.fallback ?? prev.fallback,
+            text: chunk.text || prev.text,
+          } : null))
+        } else if (chunk.type === 'error') {
+          setTranslateCard(prev => (prev ? {
+            ...prev,
+            loading: false,
+            streaming: false,
+            error: chunk.error || (isZh ? 'PDF 翻译失败' : 'PDF translation failed'),
+          } : null))
+        }
+      },
+      ac.signal,
+    ).catch(err => {
+      if (seq !== translateSeqRef.current || ac.signal.aborted) return
+      setTranslateCard(prev => (prev ? {
+        ...prev,
+        loading: false,
+        streaming: false,
+        error: err instanceof Error ? err.message : String(err),
+      } : null))
+    })
+  }, [workspace, snap?.build.pdfPath, isZh])
 
   const openNoteFromPdf = (req: PdfAnnotateRequest): void => {
     const fallbackFile = activeFile ?? snap?.rootFile ?? ''
@@ -1220,6 +1535,8 @@ export function LatexWorkbench({
                 wordWrap={state.config['dsh.editor.wordWrap']}
                 showToolbar={true}
                 syncKeybinding={editorSyncKeybinding}
+                translationMode={state.translationEnabled}
+                translatedHighlight={latexTranslateHighlight && latexTranslateHighlight.file === activeFile ? latexTranslateHighlight : null}
                 wordCompletionEnabled={state.config['dsh.completion.dictionary.enabled'] !== false}
                 wordCompletionSource={state.config['dsh.completion.dictionary.source'] ?? 'dictionary'}
                 wordCompletionAiModelKey={`${state.config['dsh.completion.dictionary.ai.provider'] || state.config['dsh.completion.ai.provider'] || ''}::${state.config['dsh.completion.dictionary.ai.model'] || state.config['dsh.completion.ai.model'] || ''}`}
@@ -1509,8 +1826,14 @@ export function LatexWorkbench({
           <button
             type="button"
             className={`dsh-lw-btn icon-only ${state.translationEnabled ? 'active' : ''}`}
-            onClick={() => store.setTranslationEnabled(!state.translationEnabled)}
-            title={isZh ? '开启/关闭 HTML 与 PDF 双语翻译' : 'Toggle Translation'}
+            onClick={() => {
+              const next = !state.translationEnabled
+              store.setTranslationEnabled(next)
+              if (!next) closeTranslateCard()
+            }}
+            title={state.translationEnabled
+              ? (isZh ? '点按翻译模式已开启（点击或选中 PDF / HTML / LaTeX 段落即可块翻译，再次点击关闭）' : 'Click-to-Translate active (click/select in PDF, HTML, or LaTeX)')
+              : (isZh ? '开启点按翻译模式（点击或选中 PDF / HTML / LaTeX 段落触发流式块翻译）' : 'Enable Click-to-Translate Mode')}
           >
             <Languages size={14} />
           </button>
@@ -2231,6 +2554,7 @@ export function LatexWorkbench({
                           outline={snap?.outline ?? []}
                           scrollHeading={scrollHeading}
                           syncToHtml={htmlSyncTarget}
+                          clearTranslateHighlightSeq={clearHtmlHighlightSeq}
                           lang={lang}
                           onBuildHtml={() => { void triggerBuild('html') }}
                           onJumpToSource={(file, line) => { void store.openFile(file, line, 0) }}
@@ -2238,6 +2562,7 @@ export function LatexWorkbench({
                           onQuote={handleQuote}
                           onQuoteSideChat={handleQuoteSideChat}
                           onAnnotate={openNoteFromHtml}
+                          onTranslateRequest={handleTranslateHtmlRequest}
                         />
                       ) : (
                         <div className="dsh-lw-empty">{isZh ? 'HTML 预览已休眠以节省内存' : 'HTML preview suspended while hidden'}</div>
@@ -2254,6 +2579,8 @@ export function LatexWorkbench({
                           translationEnabled={state.translationEnabled}
                           synctexKeybinding={pdfHtmlSyncKeybinding}
                           syncForward={state.syncForward}
+                          translateHighlight={pdfTranslateHighlight}
+                          clearTranslateHighlightSeq={clearPdfHighlightSeq}
                           sharedPdfState={state.pdfSyncState}
                           instanceId={surface}
                           onPublishPdfState={next => store.publishPdfSyncState(next)}
@@ -2263,6 +2590,7 @@ export function LatexWorkbench({
                           onQuote={handleQuote}
                           onQuoteSideChat={handleQuoteSideChat}
                           onAnnotate={openNoteFromPdf}
+                          onTranslateRequest={handleTranslatePdfRequest}
                           onRevealPdf={targetPdf => {
                             void latexApi.revealInFileManager(workspace, targetPdf).catch(err => {
                               store.showToast(err instanceof Error ? err.message : String(err), 2400)
@@ -2540,18 +2868,62 @@ export function LatexWorkbench({
         <div className="dsh-lw-floating-toast">{state.toast}</div>
       ) : null}
 
-      {/* Floating LaTeX Selection Translation Card */}
+      {/* Transparent Full-Viewport Drag Shield while dragging floating translation panel over iframes */}
+      {translateCardDragging ? <div className="dsh-lw-drag-shield" /> : null}
+
+      {/* Unified Floating Draggable Streaming Translation Card (LaTeX / PDF / HTML) */}
       {translateCard ? (
-        <div ref={translateCardRef} className="dsh-lw-translate-card">
-          <div className="dsh-lw-translate-card-hdr">
+        <div
+          ref={translateCardRef}
+          className={`dsh-lw-translate-card ${translateCardDragging ? 'dragging' : ''}`}
+          style={translateCardPos ? {
+            left: `${translateCardPos.left}px`,
+            top: `${translateCardPos.top}px`,
+            bottom: 'auto',
+            right: 'auto',
+          } : undefined}
+        >
+          <div
+            className="dsh-lw-translate-card-hdr"
+            onMouseDown={startTranslateCardDrag}
+            onDoubleClick={ev => {
+              if (ev.target instanceof Element && ev.target.closest('button')) return
+              setTranslateCardPos(null)
+              saveTranslateCardPos(null)
+            }}
+            title={isZh ? '按住拖拽移动翻译面板（自动永久记忆位置，双击复位）' : 'Drag to move translation panel (position saved; double-click to reset)'}
+          >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              <GripHorizontal size={13} style={{ color: 'var(--lw-fg-tertiary)', flexShrink: 0 }} />
               <Languages size={13} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {isZh ? '选区翻译' : 'Translation'} · {translateCard.sourceLabel}
+                {isZh ? '翻译' : 'Translation'} · {translateCard.sourceLabel}
                 {translateCard.engine ? ` (${translateCard.engine}${translateCard.fallback ? ' 回退' : ''})` : ''}
               </span>
+              {translateCard.streaming ? (
+                <span className="dsh-lw-tr-stream-badge">
+                  <Loader2 size={10} className="dsh-lw-spin" />
+                  <span>{isZh ? '流式' : 'Live'}</span>
+                </span>
+              ) : null}
             </span>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+              {translateCard.sourceFile && translateCard.startLine ? (
+                <button
+                  type="button"
+                  className="dsh-lw-btn subtle"
+                  style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                  onClick={() => {
+                    if (translateCard.sourceFile && translateCard.startLine) {
+                      if (!state.visiblePanes.latex) store.togglePane('latex')
+                      void store.openFile(translateCard.sourceFile, translateCard.startLine, 0)
+                    }
+                  }}
+                  title={isZh ? '跳转到对应的 LaTeX 源码位置' : 'Jump to LaTeX source line'}
+                >
+                  {isZh ? '源码位置' : 'Source'}
+                </button>
+              ) : null}
               {translateCard.text ? (
                 <>
                   <button
@@ -2591,7 +2963,7 @@ export function LatexWorkbench({
                 type="button"
                 className="dsh-lw-btn icon-only"
                 style={{ width: 22, height: 22 }}
-                onClick={() => setTranslateCard(null)}
+                onClick={closeTranslateCard}
                 title={isZh ? '关闭' : 'Close'}
               >
                 <X size={12} />
@@ -2599,19 +2971,22 @@ export function LatexWorkbench({
             </span>
           </div>
           <div className="dsh-lw-translate-card-body">
-            {translateCard.loading ? (
+            {translateCard.loading && !translateCard.text ? (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--lw-fg-secondary)' }}>
                 <Loader2 size={13} className="dsh-lw-spin" />
-                <span>{isZh ? '正在翻译选中内容…' : 'Translating selection…'}</span>
+                <span>{isZh ? '正在流式翻译当前内容…' : 'Streaming translation…'}</span>
               </span>
             ) : translateCard.error ? (
               <span style={{ color: 'var(--lw-danger)' }}>{translateCard.error}</span>
             ) : translateCard.text ? (
-              translateCard.showRaw ? (
-                <div className="dsh-lw-tr-raw">{translateCard.text}</div>
-              ) : (
-                <LatexTranslationContent text={translateCard.text} />
-              )
+              <>
+                {translateCard.showRaw ? (
+                  <div className="dsh-lw-tr-raw">{translateCard.text}</div>
+                ) : (
+                  <LatexTranslationContent text={translateCard.text} />
+                )}
+                {translateCard.streaming ? <span className="dsh-lw-tr-stream-cursor" aria-hidden="true" /> : null}
+              </>
             ) : (
               isZh ? '（无译文结果）' : '(Empty translation)'
             )}

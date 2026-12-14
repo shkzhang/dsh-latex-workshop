@@ -341,6 +341,7 @@ export interface TranslationRequestPayload {
   sourceLanguage?: string
   targetLanguage?: string
   workspace?: string
+  stream?: boolean
 }
 
 export interface TranslationResponsePayload {
@@ -363,6 +364,23 @@ export interface PdfTranslationRequestPayload {
   selectedText?: string
   sourceLanguage?: string
   targetLanguage?: string
+  stream?: boolean
+}
+
+export interface TranslationStreamChunk {
+  type: 'meta' | 'delta' | 'done' | 'error'
+  text?: string
+  engine?: TranslationEngineName
+  targetLanguage?: string
+  cached?: boolean
+  fallback?: boolean
+  error?: string
+  sourceFile?: string
+  startLine?: number
+  endLine?: number
+  sourceLatex?: string
+  highlightPage?: number
+  boxes?: SyncTexBox[]
 }
 
 export interface PdfTranslationResponsePayload {

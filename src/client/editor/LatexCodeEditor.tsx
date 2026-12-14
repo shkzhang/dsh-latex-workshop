@@ -90,6 +90,13 @@ export interface EditorAttentionTarget {
   seq: number
 }
 
+export interface TranslatedSourceHighlight {
+  from?: number
+  to?: number
+  startLine?: number
+  endLine?: number
+}
+
 export interface LatexCodeEditorProps {
   workspace?: string
   filePath: string
@@ -120,6 +127,8 @@ export interface LatexCodeEditorProps {
   onViewStateChange?: (viewState: { line: number; col: number; scrollTop: number; scrollLeft: number }) => void
   insertSnippet?: { text: string; seq: number } | null
   attentionHighlight?: EditorAttentionTarget | null
+  translationMode?: boolean
+  translatedHighlight?: TranslatedSourceHighlight | null
   annotations?: LatexAnnotation[]
   onDismissAttention?: () => void
   onFocusAnnotation?: (annotationIds: string[]) => void
@@ -131,7 +140,7 @@ export interface LatexCodeEditorProps {
   onQuoteSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
   onQuoteSideChat?: (payload: { text: string; startLine: number; endLine: number }) => void
   onAddAnnotation?: (payload: { startLine: number; endLine: number; anchorText: string }) => void
-  onTranslateSelection?: (payload: { text: string; startLine: number; endLine: number }) => void
+  onTranslateSelection?: (payload: { text: string; startLine: number; endLine: number; from?: number; to?: number }) => void
 }
 
 const setAttentionEffect = StateEffect.define<{
@@ -139,6 +148,8 @@ const setAttentionEffect = StateEffect.define<{
   endLine: number
   flashing: boolean
 } | null>()
+
+const setTranslatedHighlightEffect = StateEffect.define<TranslatedSourceHighlight | null>()
 
 const setAnnotationsEffect = StateEffect.define<Array<{
   startLine: number
@@ -546,6 +557,77 @@ const attentionField = StateField.define<DecorationSet>({
   },
   provide: f => EditorView.decorations.from(f),
 })
+
+const translatedHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    let next = decos.map(tr.changes)
+    for (const eff of tr.effects) {
+      if (eff.is(setTranslatedHighlightEffect)) {
+        const val = eff.value
+        if (!val) {
+          next = Decoration.none
+        } else if (
+          typeof val.from === 'number' &&
+          typeof val.to === 'number' &&
+          val.to > val.from
+        ) {
+          const docLen = tr.state.doc.length
+          const from = Math.max(0, Math.min(docLen, val.from))
+          const to = Math.max(from, Math.min(docLen, val.to))
+          next = to > from
+            ? Decoration.set([Decoration.mark({ class: 'cm-dsh-tr-source-mark' }).range(from, to)], true)
+            : Decoration.none
+        } else if (typeof val.startLine === 'number') {
+          const fromL = Math.max(1, Math.min(tr.state.doc.lines, val.startLine))
+          const toL = Math.max(fromL, Math.min(tr.state.doc.lines, val.endLine ?? fromL))
+          const ranges: Range<Decoration>[] = []
+          for (let ln = fromL; ln <= toL; ln++) {
+            const line = tr.state.doc.line(ln)
+            ranges.push(Decoration.line({ attributes: { class: 'cm-dsh-tr-source-line' } }).range(line.from))
+          }
+          next = Decoration.set(ranges, true)
+        } else {
+          next = Decoration.none
+        }
+      }
+    }
+    return next
+  },
+  provide: f => EditorView.decorations.from(f),
+})
+
+const EDITOR_TR_BOUNDARY_RE = /^\\(?:begin|end|item|chapter|section|subsection|subsubsection|paragraph|subparagraph|caption|label|title|author|date)\*?(?:\s|\{|$)/
+
+function extractEditorLatexParagraph(
+  doc: EditorState['doc'],
+  targetLine: number,
+): { text: string; startLine: number; endLine: number } | null {
+  if (doc.lines === 0) return null
+  const clamped = Math.max(1, Math.min(doc.lines, targetLine))
+  const curText = doc.line(clamped).text.trim()
+  if (!curText || curText.startsWith('%')) return null
+  let start = clamped
+  let end = clamped
+  while (start > 1 && clamped - start < 30) {
+    const prev = doc.line(start - 1).text.trim()
+    if (!prev || prev.startsWith('%')) break
+    if (EDITOR_TR_BOUNDARY_RE.test(doc.line(start).text.trim())) break
+    start--
+    if (EDITOR_TR_BOUNDARY_RE.test(prev)) break
+  }
+  while (end < doc.lines && end - start < 60) {
+    const next = doc.line(end + 1).text.trim()
+    if (!next || next.startsWith('%')) break
+    if (EDITOR_TR_BOUNDARY_RE.test(next)) break
+    end++
+  }
+  const from = doc.line(start).from
+  const to = doc.line(end).to
+  const text = doc.sliceString(from, to).trim()
+  if (!text) return null
+  return { text, startLine: start, endLine: end }
+}
 
 const annotationsField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -985,6 +1067,8 @@ export function LatexCodeEditor({
   onViewStateChange,
   insertSnippet,
   attentionHighlight,
+  translationMode = false,
+  translatedHighlight = null,
   annotations,
   onDismissAttention,
   onFocusAnnotation,
@@ -1014,6 +1098,7 @@ export function LatexCodeEditor({
   const onDismissAttentionRef = useRef(onDismissAttention)
   const onFocusAnnotationRef = useRef(onFocusAnnotation)
   const syncKeybindingRef = useRef(syncKeybinding)
+  const translationModeRef = useRef(translationMode)
   const workspaceRef = useRef(workspace)
   const filePathRef = useRef(filePath)
   const langRef = useRef(lang)
@@ -1079,6 +1164,8 @@ export function LatexCodeEditor({
     text: string
     startLine: number
     endLine: number
+    from: number
+    to: number
   } | null>(null)
 
   onChangeRef.current = onChange
@@ -1093,6 +1180,7 @@ export function LatexCodeEditor({
   onDismissAttentionRef.current = onDismissAttention
   onFocusAnnotationRef.current = onFocusAnnotation
   syncKeybindingRef.current = syncKeybinding
+  translationModeRef.current = translationMode
   workspaceRef.current = workspace
   filePathRef.current = filePath
   langRef.current = lang
@@ -1751,6 +1839,7 @@ export function LatexCodeEditor({
         lintGutter(),
         todoHighlightPlugin,
         attentionField,
+        translatedHighlightField,
         annotationsField,
         ghostTextField,
         commandFields,
@@ -1934,10 +2023,38 @@ export function LatexCodeEditor({
             onSyncRef.current(line.number, pos - line.from)
             return false
           },
-          mouseup: (_event, view) => {
+          mouseup: (event, view) => {
             requestAnimationFrame(() => {
-              if (viewRef.current === view) {
-                refreshSelectionPopup(view)
+              if (viewRef.current !== view) return
+              refreshSelectionPopup(view)
+              if (
+                translationModeRef.current &&
+                event.button === 0 &&
+                !event.ctrlKey &&
+                !event.metaKey &&
+                onTranslateRef.current
+              ) {
+                const sel = view.state.selection.main
+                if (!sel.empty) {
+                  const rawSelected = view.state.sliceDoc(sel.from, sel.to)
+                  const text = rawSelected.trim()
+                  if (text.length >= 1) {
+                    const effectiveEnd = sel.to > sel.from && rawSelected.endsWith('\n') ? sel.to - 1 : sel.to
+                    const startLine = view.state.doc.lineAt(sel.from).number
+                    const endLine = view.state.doc.lineAt(Math.max(sel.from, effectiveEnd)).number
+                    onTranslateRef.current({ text, startLine, endLine, from: sel.from, to: effectiveEnd })
+                  }
+                } else {
+                  const curLine = view.state.doc.lineAt(sel.head)
+                  const block = extractEditorLatexParagraph(view.state.doc, curLine.number)
+                  if (block) {
+                    onTranslateRef.current({
+                      text: block.text,
+                      startLine: block.startLine,
+                      endLine: block.endLine,
+                    })
+                  }
+                }
               }
             })
             return false
@@ -2227,7 +2344,7 @@ export function LatexCodeEditor({
         : Math.max(8, preferTop)
       const anchorX = Math.min(startCoords.left, endCoords.left)
       const left = Math.max(8, Math.min(Math.max(8, vw - estWidth - 8), anchorX))
-      setSelectionPopup({ top, left, text, startLine, endLine })
+      setSelectionPopup({ top, left, text, startLine, endLine, from: sel.from, to: effectiveEnd })
     }
 
     const view = new EditorView({ state, parent: container })
@@ -2409,6 +2526,15 @@ export function LatexCodeEditor({
       ],
     })
   }, [attentionHighlight?.seq, attentionHighlight?.id, filePath])
+
+  // Apply translated source highlight (character mark or paragraph lines)
+  useEffect(() => {
+    const view = viewRef.current
+    if (!view) return
+    view.dispatch({
+      effects: setTranslatedHighlightEffect.of(translatedHighlight ?? null),
+    })
+  }, [translatedHighlight, filePath])
 
   // Apply open review annotation line markers
   useEffect(() => {
@@ -2664,7 +2790,7 @@ export function LatexCodeEditor({
 
       <div
         ref={hostRef}
-        className="dsh-lw-editor-wrap"
+        className={`dsh-lw-editor-wrap ${translationMode ? 'dsh-lw-editor-translate-mode' : ''}`}
         style={{ position: 'relative' }}
       >
       {noteHover ? (
@@ -2784,6 +2910,8 @@ export function LatexCodeEditor({
                   text: selectionPopup.text,
                   startLine: selectionPopup.startLine,
                   endLine: selectionPopup.endLine,
+                  from: selectionPopup.from,
+                  to: selectionPopup.to,
                 })
                 setSelectionPopup(null)
               }}

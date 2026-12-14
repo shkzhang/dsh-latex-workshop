@@ -33,6 +33,7 @@ import {
   extractLatexBlockFromFile,
   extractLatexSelectionFromFile,
   translateLatexBlock,
+  translateLatexBlockStream,
 } from '../engine/translate/pdf-translation.js'
 import type { TranslationService } from '../engine/translate/translation.js'
 import {
@@ -1107,10 +1108,53 @@ async function handleHttp(
     }
   }
 
-  // Translation: HTML / Generic text
+  // Translation: HTML / Generic text (supports NDJSON streaming when body.stream === true)
   if (pathname === API_ROUTES.translate && method === 'POST') {
     const body = await readJsonBody<TranslationRequestPayload>(req)
     const cfg = deps.configStore.getConfig(body.workspace)
+    if (body.stream) {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+      })
+      const ac = new AbortController()
+      const onClose = () => ac.abort()
+      res.on('close', onClose)
+      const writeChunk = (obj: Record<string, unknown>) => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write(`${JSON.stringify(obj)}\n`)
+        }
+      }
+      try {
+        const rawSource = body.parts.join('\n\n')
+        const result = await deps.translationService.translateSingleStream(rawSource, cfg, {
+          engine: body.engine,
+          sourceLanguage: body.sourceLanguage,
+          targetLanguage: body.targetLanguage,
+          signal: ac.signal,
+          onDelta: (text, info) => {
+            writeChunk({ type: 'delta', text, engine: info.engine, fallback: info.fallback })
+          },
+        })
+        writeChunk({
+          type: 'done',
+          text: result.text,
+          engine: result.engine,
+          targetLanguage: result.targetLanguage,
+          cached: result.cached,
+          fallback: result.fallback,
+        })
+      } catch (err) {
+        if (!ac.signal.aborted) {
+          writeChunk({ type: 'error', error: err instanceof Error ? err.message : String(err) })
+        }
+      } finally {
+        res.off('close', onClose)
+        if (!res.destroyed && !res.writableEnded) res.end()
+      }
+      return
+    }
     const result = await deps.translationService.translate(body, cfg)
     return sendJson(res, 200, result)
   }
@@ -1184,6 +1228,90 @@ async function handleHttp(
 
     if (!sourceLatex) {
       return sendJson(res, 404, { error: 'Unable to locate source LaTeX block at clicked PDF position.' })
+    }
+
+    if (body.stream) {
+      res.writeHead(200, {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+      })
+      const ac = new AbortController()
+      const onClose = () => ac.abort()
+      res.on('close', onClose)
+      const writeChunk = (obj: Record<string, unknown>) => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.write(`${JSON.stringify(obj)}\n`)
+        }
+      }
+      // Compute PDF highlight boxes for the resolved source block so the PDF immediately highlights the translated block
+      let highlightBoxes: Array<{ page: number; h: number; v: number; width: number; height: number }> | undefined
+      let highlightPage = body.page
+      if (!explicitSelection && pdfFile && sourceFile && fs.existsSync(pdfFile) && fs.existsSync(sourceFile)) {
+        const boxMap = new Map<string, { page: number; h: number; v: number; width: number; height: number }>()
+        const span = Math.max(1, endLine - startLine + 1)
+        const step = span > 12 ? Math.ceil(span / 10) : 1
+        const sampleLines = new Set<number>([startLine, endLine])
+        for (let ln = startLine; ln <= endLine; ln += step) sampleLines.add(ln)
+        for (const ln of sampleLines) {
+          const fwd = synctexForward(sourceFile, ln, 0, pdfFile, cfg['synctex.path'])
+          if (!fwd) continue
+          const fwdBoxes = fwd.boxes && fwd.boxes.length > 0
+            ? fwd.boxes
+            : (typeof fwd.h === 'number' && typeof fwd.v === 'number' && (fwd.width ?? 0) > 0
+              ? [{ page: fwd.page, h: fwd.h, v: fwd.v, width: fwd.width!, height: fwd.height ?? 11 }]
+              : [])
+          for (const b of fwdBoxes) {
+            if (b.page !== body.page) continue
+            const key = `${b.page}:${Math.round(b.h)}:${Math.round(b.v)}:${Math.round(b.width)}`
+            if (!boxMap.has(key)) boxMap.set(key, b)
+          }
+        }
+        if (boxMap.size > 0) {
+          highlightBoxes = Array.from(boxMap.values())
+          highlightPage = body.page
+        }
+      }
+
+      writeChunk({
+        type: 'meta',
+        sourceFile,
+        startLine,
+        endLine,
+        sourceLatex,
+        highlightPage,
+        boxes: highlightBoxes,
+      })
+
+      try {
+        const translated = await translateLatexBlockStream(sourceLatex, deps.translationService, cfg, {
+          sourceLanguage: body.sourceLanguage,
+          targetLanguage: body.targetLanguage,
+          signal: ac.signal,
+          onDelta: (text, info) => {
+            writeChunk({ type: 'delta', text, engine: info.engine, fallback: info.fallback })
+          },
+        })
+        writeChunk({
+          type: 'done',
+          sourceFile,
+          startLine,
+          endLine,
+          sourceLatex,
+          text: translated.translatedLatex,
+          engine: translated.engine,
+          cached: translated.cached,
+          fallback: translated.fallback,
+        })
+      } catch (err) {
+        if (!ac.signal.aborted) {
+          writeChunk({ type: 'error', error: err instanceof Error ? err.message : String(err) })
+        }
+      } finally {
+        res.off('close', onClose)
+        if (!res.destroyed && !res.writableEnded) res.end()
+      }
+      return
     }
 
     const translated = await translateLatexBlock(sourceLatex, deps.translationService, cfg, {

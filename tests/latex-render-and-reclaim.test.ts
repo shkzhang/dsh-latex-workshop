@@ -10,10 +10,12 @@ import {
   extractLatexSelection,
   renderLatexForOverlayHtml,
   translateLatexBlock,
+  translateLatexBlockStream,
 } from '../src/engine/translate/pdf-translation.js'
-import type { TranslationService } from '../src/engine/translate/translation.js'
+import { TranslationService } from '../src/engine/translate/translation.js'
 import { DEFAULT_CONFIG } from '../src/shared/defaults.js'
-import { PreviewServer } from '../src/host/preview-server.js'
+import { PreviewServer, buildPdfViewerBridgeScript } from '../src/host/preview-server.js'
+import { LATEX_WORKSHOP_CSS } from '../src/client/styles.js'
 import { API_ROUTES } from '../src/shared/routes.js'
 import {
   annotateHtmlMathSources,
@@ -308,5 +310,57 @@ describe('PDF selection to LaTeX source mapping and coherent translation', () =>
     expect(res.translationHtml).toContain('<strong class="dsh-pdf-tr-heading">指令与返回。</strong>')
     expect(res.translationHtml).toContain('data-tex="a_{i-1}"')
     expect(res.translationHtml).toContain('data-tex="z_i"')
+  })
+
+  it('streams AI/DSH translation chunks incrementally, trims partial math placeholder stubs, and caches final result', async () => {
+    const chunks = ['设 ', '[[M', '0]] 为输入向量，而 [[M1', ']] 为输出。']
+    let streamCalls = 0
+    const service = new TranslationService(
+      undefined,
+      undefined,
+      async function* () {
+        streamCalls++
+        for (const c of chunks) {
+          yield c
+        }
+      },
+    )
+    const cfg = { ...DEFAULT_CONFIG, 'html.translation.engine': 'dsh' as const }
+    const seenDeltas: string[] = []
+    const res1 = await translateLatexBlockStream(
+      'Let $x_i$ be the input vector and $y_i$ the output.',
+      service,
+      cfg,
+      {
+        onDelta: txt => { seenDeltas.push(txt) },
+      },
+    )
+    expect(streamCalls).toBe(1)
+    expect(seenDeltas.length).toBe(4)
+    expect(seenDeltas.some(d => d.includes('[[M'))).toBe(false)
+    expect(res1.translatedLatex).toBe('设 $x_i$ 为输入向量，而 $y_i$ 为输出。')
+    expect(res1.cached).toBe(false)
+
+    const res2 = await translateLatexBlockStream(
+      'Let $x_i$ be the input vector and $y_i$ the output.',
+      service,
+      cfg,
+    )
+    expect(streamCalls).toBe(1)
+    expect(res2.cached).toBe(true)
+    expect(res2.translatedLatex).toBe('设 $x_i$ 为输入向量，而 $y_i$ 为输出。')
+  })
+
+  it('includes draggable streaming translation card CSS, CodeMirror source highlight classes, and HTML/PDF click-to-translate hooks', () => {
+    expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-drag-shield')
+    expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-tr-stream-cursor')
+    expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-tr-source-line')
+    expect(LATEX_WORKSHOP_CSS).toContain('.cm-dsh-tr-source-mark')
+
+    const bridge = buildPdfViewerBridgeScript()
+    expect(bridge).toContain('dsh-pdf-tr-source-box')
+    expect(bridge).toContain('dsh-lw-pdf-translate-request')
+    expect(bridge).toContain('dsh-lw-pdf-translate-highlight')
+    expect(bridge).toContain('dsh-lw-clear-translate-highlight')
   })
 })

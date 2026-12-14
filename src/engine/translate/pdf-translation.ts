@@ -468,6 +468,69 @@ export async function translateLatexBlock(
   }
 }
 
+/**
+ * Streams translation of a LaTeX source block while preserving math & citation tokens.
+ * Trims incomplete trailing `[[M` / `[[R` placeholder stubs during partial streaming updates.
+ */
+export async function translateLatexBlockStream(
+  source: string,
+  translationService: TranslationService,
+  config: LatexWorkshopConfig,
+  options: {
+    sourceLanguage?: string
+    targetLanguage?: string
+    signal?: AbortSignal
+    onDelta?: (restoredText: string, info: { engine: TranslationEngineName; fallback?: boolean }) => void
+  } = {},
+): Promise<{
+  translatedLatex: string
+  translationText: string
+  translationHtml: string
+  engine: TranslationEngineName
+  cached: boolean
+  fallback?: boolean
+}> {
+  const trimmed = source.trim()
+  const { protectedText, placeholders } = protectLatexForTranslation(trimmed)
+  const normalized = protectedText.replace(/[ \t]+/g, ' ').trim()
+  const proseOnly = normalized
+    .replace(/\[\[[MR]\d+\]\]/g, '')
+    .replace(/\\[a-zA-Z@]+\*?/g, '')
+    .replace(/[\s\d.,;:!?()[\]{}+\-*/=<>|~`'"\\]+/g, '')
+
+  if (!proseOnly) {
+    return {
+      translatedLatex: trimmed,
+      translationText: renderLatexForDisplay(trimmed),
+      translationHtml: renderLatexForOverlayHtml(trimmed),
+      engine: config['html.translation.engine'],
+      cached: true,
+    }
+  }
+
+  const res = await translationService.translateSingleStream(normalized, config, {
+    sourceLanguage: options.sourceLanguage,
+    targetLanguage: options.targetLanguage,
+    signal: options.signal,
+    onDelta: (acc, info) => {
+      // Avoid flickering half-typed placeholder tokens like `[[M` or `[[M1` at the tail
+      const safeAcc = acc.replace(/\[(?:\[(?:[MR]\d*\]?)?)?$/u, '')
+      const restored = restoreLatexAfterTranslation(safeAcc, placeholders)
+      options.onDelta?.(restored, info)
+    },
+  })
+
+  const translatedLatex = restoreLatexAfterTranslation(res.text || normalized, placeholders)
+  return {
+    translatedLatex,
+    translationText: renderLatexForDisplay(translatedLatex),
+    translationHtml: renderLatexForOverlayHtml(translatedLatex),
+    engine: res.engine,
+    cached: res.cached,
+    fallback: res.fallback,
+  }
+}
+
 interface LatexWordAnchor {
   word: string
   start: number

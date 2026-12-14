@@ -11,7 +11,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, FolderOpen, Minus, Plus, RefreshCw } from 'lucide-react'
 import { API_ROUTES } from '../../shared/routes.js'
-import type { PreviewTheme } from '../../shared/types.js'
+import type { PreviewTheme, SyncTexBox } from '../../shared/types.js'
 import type { SharedPdfSyncState, SyncForwardEvent } from '../api.js'
 import { latexApi } from '../api.js'
 import { tText, type PluginLang } from '../i18n.js'
@@ -36,6 +36,16 @@ export interface PdfAnnotateRequest {
   y?: number
 }
 
+export interface PdfTranslateRequest {
+  page: number
+  x: number
+  y: number
+  endPage?: number
+  endX?: number
+  endY?: number
+  selectedText?: string
+}
+
 export interface PdfPreviewPaneProps {
   workspace: string
   pdfPath?: string
@@ -45,6 +55,8 @@ export interface PdfPreviewPaneProps {
   translationEnabled: boolean
   synctexKeybinding: 'ctrl-click' | 'double-click'
   syncForward: SyncForwardEvent | null
+  translateHighlight?: { page: number; boxes?: SyncTexBox[]; seq: number } | null
+  clearTranslateHighlightSeq?: number
   sharedPdfState?: SharedPdfSyncState | null
   instanceId?: string
   onPublishPdfState?: (state: Omit<SharedPdfSyncState, 'seq'>) => void
@@ -54,6 +66,7 @@ export interface PdfPreviewPaneProps {
   onQuote?: (quote: LatexQuotePayload) => void
   onQuoteSideChat?: (quote: LatexQuotePayload) => void
   onAnnotate?: (req: PdfAnnotateRequest) => void
+  onTranslateRequest?: (req: PdfTranslateRequest) => void
   onRevealPdf?: (pdfPath: string) => void
 }
 
@@ -154,6 +167,8 @@ export function PdfPreviewPane({
   translationEnabled,
   synctexKeybinding,
   syncForward,
+  translateHighlight,
+  clearTranslateHighlightSeq,
   sharedPdfState,
   instanceId = 'pdf',
   onPublishPdfState,
@@ -163,6 +178,7 @@ export function PdfPreviewPane({
   onQuote,
   onQuoteSideChat,
   onAnnotate,
+  onTranslateRequest,
   onRevealPdf,
 }: PdfPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
@@ -305,6 +321,26 @@ export function PdfPreviewPane({
   }, [syncForward?.seq])
 
   useEffect(() => {
+    if (!translateHighlight) return
+    iframeRef.current?.contentWindow?.postMessage(
+      {
+        type: 'dsh-lw-pdf-translate-highlight',
+        page: translateHighlight.page,
+        boxes: translateHighlight.boxes,
+      },
+      '*',
+    )
+  }, [translateHighlight?.seq])
+
+  useEffect(() => {
+    if (!clearTranslateHighlightSeq) return
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: 'dsh-lw-clear-translate-highlight' },
+      '*',
+    )
+  }, [clearTranslateHighlightSeq])
+
+  useEffect(() => {
     if (!sharedPdfState || sharedPdfState.sourceId === instanceId) return
     setFitMode(sharedPdfState.fitMode)
     if (typeof sharedPdfState.page === 'number' && sharedPdfState.page >= 1) {
@@ -329,9 +365,13 @@ export function PdfPreviewPane({
       const msg = ev.data as {
         type?: string
         page?: number
+        endPage?: number
         scrollTop?: number
         x?: number
         y?: number
+        endX?: number
+        endY?: number
+        selectedText?: string
         file?: string
         line?: number
         column?: number
@@ -359,6 +399,18 @@ export function PdfPreviewPane({
         if (typeof msg.scalePercent === 'number' && msg.scalePercent > 0) {
           setScalePercent(msg.scalePercent)
         }
+        return
+      }
+      if (msg.type === 'dsh-lw-pdf-translate-request' && onTranslateRequest) {
+        onTranslateRequest({
+          page: msg.page ?? 1,
+          x: msg.x ?? 0,
+          y: msg.y ?? 0,
+          endPage: msg.endPage,
+          endX: msg.endX,
+          endY: msg.endY,
+          selectedText: msg.selectedText ?? '',
+        })
         return
       }
       if (msg.type === 'dsh-lw-pdf-reveal') {

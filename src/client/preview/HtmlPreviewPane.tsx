@@ -30,6 +30,7 @@ export interface HtmlPreviewPaneProps {
   outline: OutlineNode[]
   scrollHeading?: { title: string; seq: number } | null
   syncToHtml?: (HtmlSyncTarget & { seq: number }) | null
+  clearTranslateHighlightSeq?: number
   lang: PluginLang
   onBuildHtml: () => void
   onJumpToSource: (file: string, line: number) => void
@@ -37,6 +38,7 @@ export interface HtmlPreviewPaneProps {
   onQuote?: (quote: LatexQuotePayload) => void
   onQuoteSideChat?: (quote: LatexQuotePayload) => void
   onAnnotate?: (req: HtmlAnnotateRequest) => void
+  onTranslateRequest?: (req: { text: string; sourceLabel: string }) => void
 }
 
 export function HtmlPreviewPane({
@@ -50,6 +52,7 @@ export function HtmlPreviewPane({
   outline,
   scrollHeading,
   syncToHtml,
+  clearTranslateHighlightSeq,
   lang,
   onBuildHtml,
   onJumpToSource,
@@ -57,6 +60,7 @@ export function HtmlPreviewPane({
   onQuote,
   onQuoteSideChat,
   onAnnotate,
+  onTranslateRequest,
 }: HtmlPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
 
@@ -99,6 +103,14 @@ export function HtmlPreviewPane({
   }, [syncToHtml?.seq])
 
   useEffect(() => {
+    if (!clearTranslateHighlightSeq) return
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: 'dsh-lw-clear-translate-highlight' },
+      '*',
+    )
+  }, [clearTranslateHighlightSeq])
+
+  useEffect(() => {
     const onMessage = (ev: MessageEvent): void => {
       if (ev.source !== iframeRef.current?.contentWindow) return
       const msg = ev.data as {
@@ -106,8 +118,16 @@ export function HtmlPreviewPane({
         title?: string
         text?: string
         heading?: string
+        sourceLabel?: string
         anchor?: HtmlSyncAnchor
       } | null
+      if (msg?.type === 'dsh-lw-html-translate-request' && msg.text && onTranslateRequest) {
+        onTranslateRequest({
+          text: msg.text,
+          sourceLabel: msg.sourceLabel || 'HTML',
+        })
+        return
+      }
       if (msg?.type === 'dsh-lw-html-sync-backward' && msg.anchor) {
         if (onHtmlSync) {
           onHtmlSync(msg.anchor)
@@ -156,7 +176,7 @@ export function HtmlPreviewPane({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [workspace, outline, onJumpToSource, onHtmlSync, onQuote, onQuoteSideChat, onAnnotate])
+  }, [workspace, outline, onJumpToSource, onHtmlSync, onQuote, onQuoteSideChat, onAnnotate, onTranslateRequest])
 
   if (!htmlExists || !htmlPath) {
     return (

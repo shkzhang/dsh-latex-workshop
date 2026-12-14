@@ -32,6 +32,7 @@ import type {
   TodoCommentItem,
   ToolEnvCheck,
   TranslationEngineName,
+  TranslationStreamChunk,
   ViewMode,
   VisiblePanes,
   WordCountResult,
@@ -416,6 +417,41 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, parts }),
     }),
+  translateTextStream: async (
+    workspace: string,
+    text: string,
+    onChunk: (chunk: TranslationStreamChunk) => void,
+    signal?: AbortSignal,
+  ): Promise<TranslationStreamChunk> => {
+    return readNdjsonTranslationStream(
+      API_ROUTES.translate,
+      { workspace, parts: [text], stream: true },
+      onChunk,
+      signal,
+    )
+  },
+  translatePdfStream: async (
+    payload: {
+      workspace: string
+      pdfFile: string
+      page: number
+      x: number
+      y: number
+      endPage?: number
+      endX?: number
+      endY?: number
+      selectedText?: string
+    },
+    onChunk: (chunk: TranslationStreamChunk) => void,
+    signal?: AbortSignal,
+  ): Promise<TranslationStreamChunk> => {
+    return readNdjsonTranslationStream(
+      API_ROUTES.translatePdf,
+      { ...payload, stream: true },
+      onChunk,
+      signal,
+    )
+  },
   envCheck: (workspace?: string) => {
     const qs = workspace ? `?${new URLSearchParams({ workspace }).toString()}` : ''
     return fetchJson<{ tools: ToolEnvCheck[] }>(`${API_ROUTES.envCheck}${qs}`)
@@ -1936,6 +1972,106 @@ function syncStoresAfterConfigSave(
       void store.refreshConfig()
     }
   }
+}
+
+async function readNdjsonTranslationStream(
+  url: string,
+  payload: Record<string, unknown>,
+  onChunk: (chunk: TranslationStreamChunk) => void,
+  signal?: AbortSignal,
+): Promise<TranslationStreamChunk> {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  const contentType = resp.headers.get('content-type') ?? ''
+  if (!resp.ok) {
+    let errMsg = `HTTP ${resp.status}`
+    try {
+      const data = (await resp.json()) as { error?: string }
+      if (data.error) errMsg = data.error
+    } catch { /* ignore */ }
+    throw new Error(errMsg)
+  }
+  if (!contentType.includes('application/x-ndjson') || !resp.body) {
+    const data = (await resp.json()) as {
+      error?: string
+      engine?: TranslationEngineName
+      targetLanguage?: string
+      translatedParts?: string[]
+      translatedLatex?: string
+      translationText?: string
+      cached?: boolean
+      fallback?: boolean
+      sourceFile?: string
+      startLine?: number
+      endLine?: number
+    }
+    if (data.error) throw new Error(data.error)
+    const doneChunk: TranslationStreamChunk = {
+      type: 'done',
+      text: data.translatedLatex ?? data.translationText ?? data.translatedParts?.[0] ?? '',
+      engine: data.engine,
+      targetLanguage: data.targetLanguage,
+      cached: data.cached,
+      fallback: data.fallback,
+      sourceFile: data.sourceFile,
+      startLine: data.startLine,
+      endLine: data.endLine,
+    }
+    onChunk(doneChunk)
+    return doneChunk
+  }
+
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+  let finalChunk: TranslationStreamChunk = { type: 'done', text: '' }
+  try {
+    while (true) {
+      if (signal?.aborted) break
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let nl = buf.indexOf('\n')
+      while (nl >= 0) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        nl = buf.indexOf('\n')
+        if (!line) continue
+        try {
+          const parsed = JSON.parse(line) as TranslationStreamChunk
+          onChunk(parsed)
+          if (parsed.type === 'error') {
+            throw new Error(parsed.error || 'Translation stream error')
+          }
+          if (parsed.type === 'done') {
+            finalChunk = parsed
+          } else if (parsed.type === 'delta' && typeof parsed.text === 'string') {
+            finalChunk = { ...finalChunk, text: parsed.text, engine: parsed.engine ?? finalChunk.engine, fallback: parsed.fallback ?? finalChunk.fallback }
+          }
+        } catch (err) {
+          if (err instanceof Error && !err.message.includes('JSON')) throw err
+        }
+      }
+    }
+    const tail = buf.trim()
+    if (tail) {
+      try {
+        const parsed = JSON.parse(tail) as TranslationStreamChunk
+        onChunk(parsed)
+        if (parsed.type === 'error') throw new Error(parsed.error || 'Translation stream error')
+        if (parsed.type === 'done') finalChunk = parsed
+      } catch (err) {
+        if (err instanceof Error && !err.message.includes('JSON')) throw err
+      }
+    }
+  } finally {
+    try { reader.releaseLock() } catch { /* ignore */ }
+  }
+  return finalChunk
 }
 
 export function getWorkspaceStore(workspace: string): WorkspaceClientStore {
