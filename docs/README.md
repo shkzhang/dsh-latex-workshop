@@ -2,7 +2,7 @@
 
 > **[简体中文](README.zh.md)** · **[English](README.md)** · **[Back to README](../README.en.md)** · **[Release & Site Guide (ZH)](publishing.zh.md)**
 
-**DSH LaTeX Workshop** is an AI-native, full-featured academic writing and LaTeX publishing plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness). It brings an Overleaf-style multi-file workbench, fast local TeX Live / Pandoc compilation, live PDF.js & HTML5 preview, 3-way SyncTeX, math-preserving bilingual translation, smart completion (virtual argument hints + bundled ECDICT + AI Tab ghost text), bidirectional AI–author review annotations, whole-paper version diffing, and 18 native DSH Agent tools into one cohesive workspace.
+**DSH LaTeX Workshop** is an AI-native, full-featured academic writing and LaTeX publishing plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness). It brings a multi-file academic workbench, fast local TeX Live / Pandoc compilation, live PDF.js & HTML5 preview, 3-way SyncTeX, math-preserving bilingual translation, smart completion (virtual argument hints + bundled ECDICT + AI Tab ghost text), bidirectional AI–author review annotations, whole-paper version diffing, and 18 native DSH Agent tools into one cohesive workspace.
 
 ---
 
@@ -68,8 +68,8 @@ The plugin automatically discovers system `PATH` and common macOS / Linux / Wind
 
 Mounted alongside DSH's native `Chat | Trace | Topic | Gallery` views, the full-canvas workbench collapses the bottom chat composer by default to maximize writing space, while showing live Agent run status and elapsed time in a compact bottom-right floating orb:
 
-- **Overleaf-Style Split Sidebar**: Top section hosts a stable project file tree anchored to the paper root (drag-to-move, file upload, create file/folder, rename, copy/paste, delete, inline image/PDF inspection, one-click `\includegraphics` insertion, and reveal in Finder/Explorer). Bottom section hosts resizable tools (numbered Outline, Recipes, Math Symbols, and Problems).
-- **Seam Toggle & Persisted State**: Includes an Overleaf-style sidebar seam collapse button, smooth drag-to-resize splitters between any adjacent panes, and automatic persistence of open tabs, cursor lines, scroll offsets, PDF page numbers, and zoom levels per conversation.
+- **Split Project Sidebar**: Top section hosts a stable project file tree anchored to the paper root (drag-to-move, file upload, create file/folder, rename, copy/paste, delete, inline image/PDF inspection, one-click `\includegraphics` insertion, and reveal in Finder/Explorer). Bottom section hosts resizable tools (numbered Outline, Recipes, Math Symbols, and Problems).
+- **Seam Toggle & Persisted State**: Includes a sidebar seam collapse/expand toggle handle, smooth drag-to-resize splitters between any adjacent panes, and automatic persistence of open tabs, cursor lines, scroll offsets, PDF page numbers, and zoom levels per conversation.
 - **Independent 3-Pane Toggles**: Toggle `LaTeX`, `HTML`, and `PDF` independently (always keeping at least one active) for single, split, or 3-pane live preview.
 - **Project Search & TODO Scanner**: Full-project search & replace (case-sensitive, regex, whole-word) plus `% TODO / FIXME / NOTE` and `\todo{}` comment scanning with inline color-coded editor badges.
 - **Native Quote Bridge**: Selecting or double-clicking text in LaTeX, HTML, or PDF pops a quick bar to quote directly into the main composer or side chat as clickable DSH reference chips.

@@ -2,7 +2,7 @@
 
 > **[简体中文](README.zh.md)** · **[English](README.md)** · **[返回仓库首页](../README.md)** · **[发布与站点说明](publishing.zh.md)**
 
-**DSH LaTeX Workshop** 是为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 AI 原生全功能学术写作与 LaTeX 出版插件，将 Overleaf 式多文件工作台、本地 TeX Live / Pandoc 高速编译、PDF.js / HTML 实时分屏预览、三向 SyncTeX、公式保护双语翻译、智能补全（虚拟参数提示 + 内置 ECDICT + AI Tab 虚影）、双向审稿备注、整篇论文版本 Diff 与 18 个原生 Agent 工具深度融为一体。
+**DSH LaTeX Workshop** 是为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 AI 原生全功能学术写作与 LaTeX 出版插件，将多文件写作工作台、本地 TeX Live / Pandoc 高速编译、PDF.js / HTML 实时分屏预览、三向 SyncTeX、公式保护双语翻译、智能补全（虚拟参数提示 + 内置 ECDICT + AI Tab 虚影）、双向审稿备注、整篇论文版本 Diff 与 18 个原生 Agent 工具深度融为一体。
 
 ---
 
@@ -68,7 +68,7 @@ dsh plugin add ./dsh-latex-workshop-<version>.tgz
 
 与 DSH 原生「对话 | 轨迹 | 话题 | 画廊」同级，默认自动收起底部对话输入框以最大化写作画布，并通过右下角 **AI 进度悬浮球** 实时查看当前对话 Agent 的运行状态与耗时：
 
-- **Overleaf 式左侧双区栏**：上方为稳定锚定在论文根目录的项目文件树（支持拖拽移动、上传文件、新建文件/文件夹、重命名、复制/粘贴、删除、图片预览与一键插入 `\includegraphics`、在 Finder/文件管理器中显示）；下方为可拖拽比例调整的功能区（带层级编号的大纲、编译指令、数学符号快捷插入、问题诊断）。
+- **上下双区左侧栏**：上方为稳定锚定在论文根目录的项目文件树（支持拖拽移动、上传文件、新建文件/文件夹、重命名、复制/粘贴、删除、图片预览与一键插入 `\includegraphics`、在 Finder/文件管理器中显示）；下方为可拖拽比例调整的功能区（带层级编号的大纲、编译指令、数学符号快捷插入、问题诊断）。
 - **接缝折叠按钮与持久化布局**：侧栏接缝处提供一键展开/收起按钮，支持自由拖拽任意相邻视图宽度，并自动记忆当前对话的打开标签、光标行号、滚动位置、PDF 页码与缩放比例。
 - **三视图自由组合**：工具栏提供 `LaTeX`、`HTML`、`PDF` 三个独立开关（至少保留一项），支持单栏、双栏（如 `LaTeX + PDF`、`HTML + PDF`）和三栏同屏联动。
 - **全局检索与 TODO 待办**：侧栏集成项目级全文搜索与替换（区分大小写 / 正则 / 全词），以及 `% TODO / FIXME / NOTE` 与 `\todo{}` 注释扫描与编辑器内彩色徽标高亮。

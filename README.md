@@ -6,7 +6,7 @@
 
 ### **写论文，在 AI 的主场 · 在 DeepSeek Harness 里完成全链路学术写作**
 
-把 **Overleaf 级多文件 LaTeX 工作台、三向 SyncTeX 实时预览、保留公式的双语翻译、AI Tab 续写与 5.8 万词学术词典、双向备注、全论文版本对比与 18 个原生 Agent 工具** 直接搬进 DeepSeek Harness。
+把 **专业多文件 LaTeX 工作台、三向 SyncTeX 实时预览、保留公式的双语翻译、AI Tab 续写与 5.8 万词学术词典、双向备注、全论文版本对比与 18 个原生 Agent 工具** 直接搬进 DeepSeek Harness。
 
 <p>
   <strong>简体中文</strong> ·
@@ -24,7 +24,7 @@
 
 <br />
 
-<img src="assets/showcase/demo-tour.gif" alt="DSH LaTeX Workshop 全链路功能巡礼：Overleaf 级写作工作台、三栏联动、AI 补全与行内备注、全论文差异对比及六标签可视化设置中心" width="100%" />
+<img src="assets/showcase/demo-tour.gif" alt="DSH LaTeX Workshop 全链路功能巡礼：专业多文件写作工作台、三栏联动、AI 补全与行内备注、全论文差异对比及六标签可视化设置中心" width="100%" />
 
 </div>
 
@@ -35,7 +35,7 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>📝 Overleaf 级工作台 &amp; 原生「文件」树融合</h3>
+      <h3>📝 专业多文件工作台 &amp; 原生「文件」树融合</h3>
       <p>自带稳定项目目录树、编号大纲、项目搜索与替换、TODO 追踪、指令配方与 LaTeX 符号面板；原生接管 <code>.tex / .bib / .cls / .sty</code>，支持对话区全屏 <code>LaTeX</code> 标签页与右侧栏双入口状态实时同步。</p>
     </td>
     <td width="50%" valign="top">
@@ -78,13 +78,13 @@
 
 ## 界面亮点聚焦
 
-### 1. Overleaf 级多文件写作工作台（深色 / 浅色 / 护眼自适应）
+### 1. 专业多文件写作工作台（深色 / 浅色 / 护眼自适应）
 固定左侧项目文件树与编号大纲（支持拖拽移动、重命名、新建目录、复制路径与一键插图），顶部提供连贯式多文件标签页与快捷格式栏；内置 PDF.js 预览支持滚动位置保持、Auto 自适应主题、页码直达与在 Finder 中显示。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/showcase/workbench-hero-dark.png" alt="聚焦展示：深色 Overleaf 级 LaTeX 写作工作台与实时 PDF.js 预览" width="100%" />
+      <img src="assets/showcase/workbench-hero-dark.png" alt="聚焦展示：深色专业 LaTeX 写作工作台与实时 PDF.js 预览" width="100%" />
       <p align="center"><strong>深色沉浸工作台</strong><br /><sub>目录树、编号大纲、CodeMirror 6 源码编辑器与深色 PDF 预览同屏协作。</sub></p>
     </td>
     <td width="50%" valign="top">

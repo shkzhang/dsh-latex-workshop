@@ -2,7 +2,7 @@
   "name": "dsh-latex-workshop",
   "version": "0.1.0",
   "icon": "./assets/latex-workshop-color.svg",
-  "description": "AI-native LaTeX Workshop plugin for DeepSeek Harness — Overleaf-style multi-file editor, live PDF.js & HTML preview, 3-way SyncTeX, bilingual translation, ECDICT + AI completion, review annotations, whole-paper history diff, and 18 Agent tools.",
+  "description": "AI-native LaTeX Workshop plugin for DeepSeek Harness — multi-file academic workbench, live PDF.js & HTML preview, 3-way SyncTeX, bilingual translation, ECDICT + AI completion, review annotations, whole-paper history diff, and 18 Agent tools.",
   "author": "shkzhang",
   "homepage": "https://shkzhang.github.io/dsh-latex-workshop/",
   "repository": {

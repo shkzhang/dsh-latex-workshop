@@ -6,7 +6,7 @@
 
 ### **Write papers where AI lives. Full-stack AI-native LaTeX publishing inside DeepSeek Harness.**
 
-Bring an **Overleaf-grade multi-file LaTeX workbench, 3-way SyncTeX live preview, math-preserving bilingual translation, AI Tab ghost text + 58k academic dictionary, bidirectional annotations, whole-paper version diff, and 18 native Agent tools** straight into DeepSeek Harness.
+Bring a **full-featured multi-file LaTeX workbench, 3-way SyncTeX live preview, math-preserving bilingual translation, AI Tab ghost text + 58k academic dictionary, bidirectional annotations, whole-paper version diff, and 18 native Agent tools** straight into DeepSeek Harness.
 
 <p>
   <a href="README.md">简体中文</a> ·
@@ -24,7 +24,7 @@ Bring an **Overleaf-grade multi-file LaTeX workbench, 3-way SyncTeX live preview
 
 <br />
 
-<img src="assets/showcase/demo-tour.gif" alt="DSH LaTeX Workshop tour — Overleaf-style workbench, 3-pane sync, AI completion and inline notes, whole-paper LCS diff, and 6-tab visual settings" width="100%" />
+<img src="assets/showcase/demo-tour.gif" alt="DSH LaTeX Workshop tour — multi-file LaTeX workbench, 3-pane sync, AI completion and inline notes, whole-paper LCS diff, and 6-tab visual settings" width="100%" />
 
 </div>
 
@@ -35,7 +35,7 @@ Bring an **Overleaf-grade multi-file LaTeX workbench, 3-way SyncTeX live preview
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>📝 Overleaf-Grade Workbench &amp; Native Files Integration</h3>
+      <h3>📝 Multi-File LaTeX Workbench &amp; Native Files Integration</h3>
       <p>Stable project tree, numbered outline, project-wide search &amp; replace, TODO tracker, command recipes, and LaTeX symbol palette. Natively claims <code>.tex / .bib / .cls / .sty</code> across both the full-canvas <code>LaTeX</code> conversation tab and the right sidebar with live synced state.</p>
     </td>
     <td width="50%" valign="top">
@@ -78,13 +78,13 @@ Bring an **Overleaf-grade multi-file LaTeX workbench, 3-way SyncTeX live preview
 
 ## Visual Spotlight
 
-### 1. Overleaf-Grade Multi-File Workbench (Dark / Light / Adaptive Themes)
+### 1. Multi-File Academic Workbench (Dark / Light / Adaptive Themes)
 Pinned left project file tree and numbered outline (supporting drag-to-move, rename, create, copy path, and one-click figure insertion), connected multi-file tabs with formatting bar, and a built-in PDF.js viewer with scroll preservation, `Auto` theme adaptation, page jump, and Reveal in Finder.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/showcase/workbench-hero-dark.png" alt="Spotlight: Dark Overleaf-style LaTeX workbench with live PDF.js preview" width="100%" />
+      <img src="assets/showcase/workbench-hero-dark.png" alt="Spotlight: Dark multi-file LaTeX workbench with live PDF.js preview" width="100%" />
       <p align="center"><strong>Dark Immersive Workbench</strong><br /><sub>File tree, numbered outline, CodeMirror 6 editor, and dark PDF preview side by side.</sub></p>
     </td>
     <td width="50%" valign="top">

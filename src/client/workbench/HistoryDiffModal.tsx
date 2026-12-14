@@ -811,7 +811,7 @@ export function HistoryDiffModal({
                 onClick={() => setCompareMode('prev')}
                 title={!previousComparableEntry
                   ? (isZh ? '当前选中版本为最早基线，无更早版本可对比，已自动切换为对比当前工作区' : 'Earliest baseline revision — automatically comparing against current workspace')
-                  : (isZh ? '查看该历史版本相对于上一版所做的精确改动（Overleaf 模式）' : 'Show exact changes introduced by this revision')}
+                  : (isZh ? '查看该历史版本相对于上一版所做的精确改动' : 'Show exact changes introduced by this revision')}
               >
                 {isZh ? '本次变更' : 'This Revision'}
               </button>
