@@ -57,8 +57,10 @@ import type { LatexConfigStore } from './config-store.js'
 import type { PreviewServer } from './preview-server.js'
 import {
   activateDshHostWindow,
+  closeStandaloneWindowsOnHost,
   focusExistingStandaloneWindow,
   launchStandaloneWorkbenchWindow,
+  type StandaloneWindowTarget,
 } from './popout.js'
 
 export interface DshWebServerLike {
@@ -427,7 +429,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
       }
       return sent
     }
-    if (event.type === 'host-theme' || event.type === 'host-capabilities') {
+    if (event.type === 'host-theme' || event.type === 'host-capabilities' || event.type === 'host-shutdown') {
       for (const [ws, meta] of clients) {
         if (ws.readyState !== 1 || meta.surface !== 'standalone') continue
         try {
@@ -476,12 +478,67 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     },
   }))
 
+  let standaloneShutdownTriggered = false
+  const shutdownStandaloneWindows = (reason: string): void => {
+    if (standaloneShutdownTriggered) return
+    standaloneShutdownTriggered = true
+
+    const targets: StandaloneWindowTarget[] = []
+    const seenWorkspaces = new Set<string>()
+    for (const [ws, meta] of clients) {
+      if (meta.surface === 'standalone' && meta.workspace && !seenWorkspaces.has(meta.workspace)) {
+        seenWorkspaces.add(meta.workspace)
+        const folder = path.basename(meta.workspace)
+        targets.push({
+          titleNeedle: `${folder} — DSH LaTeX Workshop`,
+          browserName: popoutState.browserByWorkspace.get(meta.workspace),
+        })
+      }
+      if (meta.surface === 'standalone' && ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({ type: 'host-shutdown', reason } satisfies WsServerEvent))
+        } catch { /* ignore */ }
+      }
+    }
+    const now = Date.now()
+    for (const [wsAbs, until] of popoutState.launchingUntilByWorkspace) {
+      if (now < until && !seenWorkspaces.has(wsAbs)) {
+        seenWorkspaces.add(wsAbs)
+        const folder = path.basename(wsAbs)
+        targets.push({
+          titleNeedle: `${folder} — DSH LaTeX Workshop`,
+          browserName: popoutState.browserByWorkspace.get(wsAbs),
+        })
+      }
+    }
+    if (targets.length > 0) {
+      closeStandaloneWindowsOnHost(targets)
+    }
+  }
+
+  const onHostSigterm = (): void => { shutdownStandaloneWindows('sigterm') }
+  const onHostSigint = (): void => { shutdownStandaloneWindows('sigint') }
+  const onHostBeforeExit = (): void => { shutdownStandaloneWindows('before-exit') }
+  process.on('SIGTERM', onHostSigterm)
+  process.on('SIGINT', onHostSigint)
+  process.on('beforeExit', onHostBeforeExit)
+
   return {
     broadcast,
     dispose: () => {
+      process.off('SIGTERM', onHostSigterm)
+      process.off('SIGINT', onHostSigint)
+      process.off('beforeExit', onHostBeforeExit)
+      shutdownStandaloneWindows('dsh-dispose')
       for (const dispose of disposers) dispose()
-      for (const ws of clients.keys()) {
-        try { ws.close() } catch { /* ignore */ }
+      for (const [ws, meta] of clients) {
+        try {
+          if (meta.surface === 'standalone') {
+            ws.close(1001, 'dsh-host-shutdown')
+          } else {
+            ws.close()
+          }
+        } catch { /* ignore */ }
       }
       clients.clear()
       wss.close()

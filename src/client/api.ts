@@ -845,6 +845,8 @@ class WorkspaceClientStore {
   private resyncInFlight = new Set<string>()
   private windowListenersAttached = false
   private wsConnectedOnce = false
+  private standaloneHostShutdown = false
+  private standaloneDisconnectProbes = 0
   private restoredOpenFiles: string[] = []
   private restoredActiveFile: string | null = null
   private hadSavedPreviewTheme = false
@@ -1958,8 +1960,39 @@ class WorkspaceClientStore {
     } catch { /* ignore */ }
   }
 
+  private triggerStandaloneShutdown(reason: string): void {
+    if (this.standaloneHostShutdown) return
+    this.standaloneHostShutdown = true
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    const hooks = (globalThis as {
+      __DSH_LATEX_STANDALONE_HOOKS__?: { onHostShutdown?: (reason?: string) => void }
+    }).__DSH_LATEX_STANDALONE_HOOKS__
+    try { hooks?.onHostShutdown?.(reason) } catch { /* ignore */ }
+  }
+
+  private async probeHostAliveForStandalone(): Promise<boolean> {
+    if (typeof fetch === 'undefined') return false
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 1500)
+    try {
+      const resp = await fetch(API_ROUTES.hostCapabilities, {
+        cache: 'no-store',
+        signal: controller.signal,
+      })
+      return resp.ok
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   private connectWs(): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return
+    if (this.standaloneHostShutdown) return
     try {
       const isStandalone = Boolean((window as { __DSH_LATEX_STANDALONE_EXPORTS__?: unknown }).__DSH_LATEX_STANDALONE_EXPORTS__)
       const qs = new URLSearchParams({ workspace: this.state.workspace })
@@ -1969,6 +2002,7 @@ class WorkspaceClientStore {
       this.ws = ws
 
       ws.onopen = () => {
+        this.standaloneDisconnectProbes = 0
         if (this.wsConnectedOnce) {
           void this.syncOpenBuffersFromDisk()
           void this.refreshConfig()
@@ -1984,8 +2018,29 @@ class WorkspaceClientStore {
       ws.onerror = () => {
         try { ws.close() } catch { /* ignore */ }
       }
-      ws.onclose = () => {
+      ws.onclose = ev => {
         if (this.ws === ws) this.ws = null
+        if (this.standaloneHostShutdown) return
+        if (isStandalone && ev.code === 1001) {
+          this.triggerStandaloneShutdown('dsh-exit')
+          return
+        }
+        if (isStandalone && this.wsConnectedOnce) {
+          this.standaloneDisconnectProbes++
+          if (this.standaloneDisconnectProbes >= 3) {
+            void this.probeHostAliveForStandalone().then(alive => {
+              if (!alive) {
+                this.triggerStandaloneShutdown('host-unreachable')
+              } else if (!this.standaloneHostShutdown && !this.ws) {
+                this.standaloneDisconnectProbes = 0
+                this.connectWs()
+              }
+            })
+            return
+          }
+          this.reconnectTimer = setTimeout(() => this.connectWs(), 1400)
+          return
+        }
         if (this.listeners.size > 0 || this.navigateListeners.size > 0 || this.externalQuoteListeners.size > 0) {
           this.reconnectTimer = setTimeout(() => this.connectWs(), 2500)
         }
@@ -2089,6 +2144,10 @@ class WorkspaceClientStore {
         __DSH_LATEX_STANDALONE_HOOKS__?: { onHostCapabilities?: (providers: SideChatProviderId[]) => void }
       }).__DSH_LATEX_STANDALONE_HOOKS__
       try { hooks?.onHostCapabilities?.(msg.sideChatProviders) } catch { /* ignore */ }
+      return
+    }
+    if (msg.type === 'host-shutdown') {
+      this.triggerStandaloneShutdown(msg.reason ?? 'dsh-exit')
       return
     }
     if (msg.type === 'focus-standalone') {

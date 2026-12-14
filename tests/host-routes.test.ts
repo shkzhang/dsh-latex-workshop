@@ -612,4 +612,63 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
       text: '[引用 main.tex:L12-L14]\n> Lemma 2 holds for all n >= 1.',
     })
   })
+
+  it('broadcasts host-shutdown and closes standalone WS with code 1001 when host disposes', async () => {
+    const tempServer = http.createServer()
+    let upgradeHandler: ((req: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => void) | null = null
+    tempServer.on('upgrade', (req, socket, head) => {
+      if (upgradeHandler && req.url?.startsWith(WS_PATH)) {
+        upgradeHandler(req, socket, head)
+      } else {
+        socket.destroy()
+      }
+    })
+    await new Promise<void>(resolve => tempServer.listen(0, '127.0.0.1', () => resolve()))
+    const addr = tempServer.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+
+    const cfgStore = new LatexConfigStore(tmpHome)
+    const mgr = new WorkspaceManager(cfgStore)
+    const mounted = mountHostRoutes({
+      webServer: {
+        register: () => () => {},
+        registerUpgrade: route => {
+          upgradeHandler = route.handler
+          return () => { upgradeHandler = null }
+        },
+      },
+      workspaceManager: mgr,
+      configStore: cfgStore,
+      previewServer: new PreviewServer(PLUGIN_ROOT),
+      translationService: new TranslationService(cfgStore),
+      completionCatalog: new CompletionCatalog(),
+    })
+
+    const standaloneWs = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}?workspace=${encodeURIComponent(tmpWs)}&surface=standalone`)
+    const hostWs = new WebSocket(`ws://127.0.0.1:${port}${WS_PATH}?surface=dsh-host`)
+    await Promise.all([
+      new Promise<void>((resolve, reject) => { standaloneWs.once('open', () => resolve()); standaloneWs.once('error', reject) }),
+      new Promise<void>((resolve, reject) => { hostWs.once('open', () => resolve()); hostWs.once('error', reject) }),
+    ])
+
+    const standaloneEvents: Array<{ type?: string; reason?: string }> = []
+    const hostEvents: Array<{ type?: string }> = []
+    standaloneWs.on('message', raw => standaloneEvents.push(JSON.parse(raw.toString('utf-8'))))
+    hostWs.on('message', raw => hostEvents.push(JSON.parse(raw.toString('utf-8'))))
+
+    const closeCodePromise = new Promise<number>(resolve => {
+      standaloneWs.once('close', code => resolve(code))
+    })
+
+    mounted.dispose()
+    const closeCode = await closeCodePromise
+    await new Promise(r => setTimeout(r, 40))
+
+    expect(standaloneEvents.some(e => e.type === 'host-shutdown' && e.reason === 'dsh-dispose')).toBe(true)
+    expect(closeCode).toBe(1001)
+    expect(hostEvents.some(e => e.type === 'host-shutdown')).toBe(false)
+
+    mgr.disposeAll()
+    await new Promise<void>(resolve => tempServer.close(() => resolve()))
+  })
 })

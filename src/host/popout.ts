@@ -241,3 +241,106 @@ export async function activateDshHostWindow(): Promise<boolean> {
   }
   return false
 }
+
+export interface StandaloneWindowTarget {
+  titleNeedle: string
+  browserName?: string
+}
+
+/**
+ * Best-effort OS-level close for popped-out standalone LaTeX windows when DSH exits.
+ * Matches ONLY windows whose title contains the exact tracked `— DSH LaTeX Workshop`
+ * needle so unrelated browser windows and tabs are never touched.
+ * Uses a detached OS script so closing completes cleanly even as the DSH host exits.
+ */
+export function closeStandaloneWindowsOnHost(targets: StandaloneWindowTarget[]): boolean {
+  if (process.env.VITEST || targets.length === 0) return false
+
+  const needles = [...new Set(targets.map(t => t.titleNeedle.trim()).filter(Boolean))]
+  if (needles.length === 0) return false
+
+  if (process.platform === 'darwin') {
+    const preferredBrowsers = targets
+      .map(t => t.browserName)
+      .filter((b): b is string => Boolean(b && b !== 'Default Browser'))
+    const appNames = [...new Set([
+      ...preferredBrowsers,
+      'Google Chrome',
+      'Microsoft Edge',
+      'Brave Browser',
+      'Chromium',
+      'Vivaldi',
+    ])]
+    const needleLiteral = needles.map(n => `"${escapeAppleScriptString(n)}"`).join(', ')
+    const appLiteral = appNames.map(a => `"${escapeAppleScriptString(a)}"`).join(', ')
+    const script = [
+      `delay 0.15`,
+      `set targetNeedles to {${needleLiteral}}`,
+      `set targetApps to {${appLiteral}}`,
+      `tell application "System Events"`,
+      `  repeat with appNameRef in targetApps`,
+      `    set appNameStr to (contents of appNameRef) as text`,
+      `    if exists process appNameStr then`,
+      `      tell process appNameStr`,
+      `        repeat with w in (every window)`,
+      `          try`,
+      `            set wName to name of w`,
+      `            repeat with needleRef in targetNeedles`,
+      `              set needleStr to (contents of needleRef) as text`,
+      `              if wName contains needleStr then`,
+      `                try`,
+      `                  click (first button of w whose subrole is "AXCloseButton")`,
+      `                on error`,
+      `                  try`,
+      `                    perform action "AXPress" of (first button of w whose subrole is "AXCloseButton")`,
+      `                  end try`,
+      `                end try`,
+      `                exit repeat`,
+      `              end if`,
+      `            end repeat`,
+      `          end try`,
+      `        end repeat`,
+      `      end tell`,
+      `    end if`,
+      `  end repeat`,
+      `end tell`,
+    ].join('\n')
+    try {
+      const child = spawn('osascript', ['-e', script], {
+        detached: true,
+        stdio: 'ignore',
+      })
+      child.unref()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const patterns = needles.map(n => `'${n.replace(/'/g, "''")}'`).join(',')
+    const ps = [
+      'Start-Sleep -Milliseconds 150',
+      `$needles = @(${patterns})`,
+      'Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object {',
+      '  $t = $_.MainWindowTitle',
+      '  foreach ($n in $needles) {',
+      '    if ($t.Contains($n)) { [void]$_.CloseMainWindow(); break }',
+      '  }',
+      '}',
+    ].join('; ')
+    try {
+      const child = spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      child.unref()
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}

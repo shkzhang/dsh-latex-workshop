@@ -36,6 +36,7 @@ declare global {
       onHostTheme?: (theme: HostThemeSnapshot) => void
       onHostCapabilities?: (providers: SideChatProviderId[]) => void
       onFocusStandalone?: (sessionId?: string) => void
+      onHostShutdown?: (reason?: string) => void
     }
   }
 }
@@ -193,6 +194,15 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
 
   let capabilitiesListener: ((providers: SideChatProviderId[]) => void) | null = null
   let latestCapabilities: SideChatProviderId[] = []
+  let shutdownListener: ((reason: string) => void) | null = null
+  let hostShutDownReason: string | null = null
+
+  const attemptCloseStandaloneWindow = (): void => {
+    try { window.close() } catch { /* ignore */ }
+    setTimeout(() => {
+      try { window.close() } catch { /* ignore */ }
+    }, 120)
+  }
 
   window.__DSH_LATEX_STANDALONE_HOOKS__ = {
     onHostTheme: theme => {
@@ -206,12 +216,20 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
       if (nextSessionId) activeSessionId = nextSessionId
       try { window.focus() } catch { /* ignore */ }
     },
+    onHostShutdown: reason => {
+      hostShutDownReason = reason || 'dsh-exit'
+      shutdownListener?.(hostShutDownReason)
+      attemptCloseStandaloneWindow()
+    },
   }
 
   function StandaloneShell(): React.ReactElement {
     const [availableSideChats, setAvailableSideChats] = React.useState<SideChatProviderId[]>(latestCapabilities)
+    const [closedReason, setClosedReason] = React.useState<string | null>(hostShutDownReason)
+    const isZh = lang === 'zh'
     React.useEffect(() => {
       capabilitiesListener = next => setAvailableSideChats(next)
+      shutdownListener = reason => setClosedReason(reason)
       void fetch(API_ROUTES.hostCapabilities)
         .then(r => (r.ok ? r.json() : null))
         .then((data: { sideChatProviders?: SideChatProviderId[] } | null) => {
@@ -223,19 +241,116 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
         .catch(() => {})
       return () => {
         if (capabilitiesListener) capabilitiesListener = null
+        if (shutdownListener) shutdownListener = null
       }
     }, [])
 
-    return React.createElement(Workbench!, {
-      workspace,
-      sessionId: activeSessionId,
-      surface: 'standalone',
-      lang,
-      availableSideChats,
-      onFocusComposer: () => focusDshComposer(workspace, activeSessionId),
-      onQuoteToComposer: quote => relayQuoteToDsh(workspace, activeSessionId, 'composer', quote),
-      onQuoteToSideChat: (quote, provider) => relayQuoteToDsh(workspace, activeSessionId, 'sidechat', quote, provider),
-    })
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement(Workbench!, {
+        workspace,
+        sessionId: activeSessionId,
+        surface: 'standalone',
+        lang,
+        availableSideChats,
+        onFocusComposer: () => focusDshComposer(workspace, activeSessionId),
+        onQuoteToComposer: quote => relayQuoteToDsh(workspace, activeSessionId, 'composer', quote),
+        onQuoteToSideChat: (quote, provider) => relayQuoteToDsh(workspace, activeSessionId, 'sidechat', quote, provider),
+      }),
+      closedReason
+        ? React.createElement(
+            'div',
+            {
+              role: 'alertdialog',
+              style: {
+                position: 'fixed',
+                inset: 0,
+                zIndex: 9999,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                background: 'rgba(0, 0, 0, 0.56)',
+                backdropFilter: 'blur(4px)',
+              },
+            },
+            React.createElement(
+              'div',
+              {
+                style: {
+                  width: 'min(400px, calc(100vw - 32px))',
+                  background: 'var(--dsw-alias-bg-layer-1, #1c1f26)',
+                  color: 'var(--dsw-alias-label-primary, #e4e4e7)',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.18))',
+                  borderRadius: 12,
+                  padding: '18px 20px',
+                  boxShadow: '0 16px 40px rgba(0,0,0,0.35)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                },
+              },
+              React.createElement(
+                'div',
+                { style: { fontSize: 15, fontWeight: 600 } },
+                isZh ? 'DeepSeek Harness 已退出' : 'DeepSeek Harness Closed',
+              ),
+              React.createElement(
+                'div',
+                {
+                  style: {
+                    fontSize: 12.5,
+                    lineHeight: 1.55,
+                    color: 'var(--dsw-alias-label-secondary, #a1a1aa)',
+                  },
+                },
+                isZh
+                  ? '主程序已关闭或重启，当前独立工作区已断开连接。如浏览器未自动关闭窗口，可点击下方按钮关闭。'
+                  : 'DeepSeek Harness has exited or restarted. If your browser prevented auto-closing, you can safely close this window now.',
+              ),
+              React.createElement(
+                'div',
+                { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 } },
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => { window.location.reload() },
+                    style: {
+                      padding: '6px 12px',
+                      borderRadius: 7,
+                      border: '1px solid var(--dsw-alias-border-l2, rgba(255,255,255,0.2))',
+                      background: 'transparent',
+                      color: 'inherit',
+                      fontSize: 12,
+                      cursor: 'pointer',
+                    },
+                  },
+                  isZh ? '重试连接' : 'Retry',
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: attemptCloseStandaloneWindow,
+                    style: {
+                      padding: '6px 14px',
+                      borderRadius: 7,
+                      border: 'none',
+                      background: 'var(--dsw-alias-brand-primary, #4c6ef5)',
+                      color: 'var(--dsw-alias-brand-text, #ffffff)',
+                      fontSize: 12,
+                      fontWeight: 500,
+                      cursor: 'pointer',
+                    },
+                  },
+                  isZh ? '关闭窗口' : 'Close Window',
+                ),
+              ),
+            ),
+          )
+        : null,
+    )
   }
 
   const root = createRoot(container)

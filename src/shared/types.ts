@@ -630,3 +630,4 @@ export type WsServerEvent =
   | { type: 'focus-standalone'; workspace: string; sessionId?: string }
   | { type: 'host-theme'; workspace?: string; theme: HostThemeSnapshot }
   | { type: 'host-capabilities'; sideChatProviders: SideChatProviderId[] }
+  | { type: 'host-shutdown'; reason?: string }
