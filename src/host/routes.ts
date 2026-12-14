@@ -19,6 +19,7 @@ import type {
   DictionaryWordEntry,
   DshModelGroup,
   ExternalQuoteRelayPayload,
+  HostThemeSnapshot,
   HtmlSyncAnchor,
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
@@ -53,7 +54,11 @@ import { WordDictionaryService, parseAiWordSuggestions } from '../engine/complet
 import type { WorkspaceManager } from '../engine/workspace-manager.js'
 import type { LatexConfigStore } from './config-store.js'
 import type { PreviewServer } from './preview-server.js'
-import { launchStandaloneWorkbenchWindow } from './popout.js'
+import {
+  activateDshHostWindow,
+  focusExistingStandaloneWindow,
+  launchStandaloneWorkbenchWindow,
+} from './popout.js'
 
 export interface DshWebServerLike {
   register(route: {
@@ -294,7 +299,19 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     inlineAi: new Map(),
   }
   const wss = new WebSocketServer({ noServer: true })
-  const clients = new Map<WebSocket, { workspace?: string; standalone?: boolean }>()
+  const clients = new Map<WebSocket, { workspace?: string; surface: 'default' | 'standalone' | 'dsh-host' }>()
+  const popoutState = {
+    lastHostTheme: null as HostThemeSnapshot | null,
+    browserByWorkspace: new Map<string, string>(),
+    hasActiveStandalone: (workspaceAbs: string): boolean => {
+      for (const [ws, meta] of clients) {
+        if (ws.readyState === 1 && meta.surface === 'standalone' && meta.workspace === workspaceAbs) {
+          return true
+        }
+      }
+      return false
+    },
+  }
 
   const syncWorkspaceClientCounts = (): void => {
     const counts = new Map<string, number>()
@@ -322,17 +339,28 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     const workspace = url.searchParams.get('workspace') ?? undefined
-    const standalone = url.searchParams.get('surface') === 'standalone'
+    const rawSurface = url.searchParams.get('surface')
+    const surface: 'default' | 'standalone' | 'dsh-host' =
+      rawSurface === 'standalone'
+        ? 'standalone'
+        : rawSurface === 'dsh-host'
+          ? 'dsh-host'
+          : 'default'
     const resolvedWs = workspace ? path.resolve(workspace) : undefined
-    clients.set(ws, { workspace: resolvedWs, standalone })
+    clients.set(ws, { workspace: resolvedWs, surface })
     if (resolvedWs) syncWorkspaceClientCounts()
+    if (surface === 'standalone' && popoutState.lastHostTheme) {
+      try {
+        ws.send(JSON.stringify({ type: 'host-theme', workspace: resolvedWs, theme: popoutState.lastHostTheme } satisfies WsServerEvent))
+      } catch { /* ignore */ }
+    }
 
     ws.on('message', raw => {
       try {
         const msg = JSON.parse(raw.toString('utf-8')) as { type?: string; workspace?: string }
         if (msg.type === 'subscribe' && msg.workspace) {
           const abs = path.resolve(msg.workspace)
-          clients.set(ws, { workspace: abs, standalone })
+          clients.set(ws, { workspace: abs, surface })
           const proj = deps.workspaceManager.getOrCreate(abs)
           syncWorkspaceClientCounts()
           ws.send(JSON.stringify({ type: 'snapshot', workspace: abs, snapshot: proj.getSnapshot() } satisfies WsServerEvent))
@@ -349,9 +377,52 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   const broadcast = (event: WsServerEvent): number => {
     const payload = JSON.stringify(event)
     let sent = 0
+    if (event.type === 'external-quote' || event.type === 'focus-dsh-session') {
+      // Prefer top-level `dsh-host` global listeners so cross-conversation switching works even when DSH is on another chat
+      let hasGlobalHost = false
+      for (const [ws, meta] of clients) {
+        if (ws.readyState === 1 && meta.surface === 'dsh-host') {
+          hasGlobalHost = true
+          try {
+            ws.send(payload)
+            sent++
+          } catch { /* ignore */ }
+        }
+      }
+      if (hasGlobalHost) return sent
+      for (const [ws, meta] of clients) {
+        if (ws.readyState !== 1 || meta.surface === 'standalone') continue
+        if (event.workspace && meta.workspace && path.resolve(event.workspace) !== meta.workspace) continue
+        try {
+          ws.send(payload)
+          sent++
+        } catch { /* ignore */ }
+      }
+      return sent
+    }
+    if (event.type === 'focus-standalone') {
+      for (const [ws, meta] of clients) {
+        if (ws.readyState !== 1 || meta.surface !== 'standalone') continue
+        if (event.workspace && meta.workspace && path.resolve(event.workspace) !== meta.workspace) continue
+        try {
+          ws.send(payload)
+          sent++
+        } catch { /* ignore */ }
+      }
+      return sent
+    }
+    if (event.type === 'host-theme') {
+      for (const [ws, meta] of clients) {
+        if (ws.readyState !== 1 || meta.surface !== 'standalone') continue
+        try {
+          ws.send(payload)
+          sent++
+        } catch { /* ignore */ }
+      }
+      return sent
+    }
     for (const [ws, meta] of clients) {
-      if (ws.readyState !== 1) continue
-      if (event.type === 'external-quote' && meta.standalone) continue
+      if (ws.readyState !== 1 || meta.surface === 'dsh-host') continue
       if (event.workspace && meta.workspace && path.resolve(event.workspace) !== meta.workspace) {
         continue
       }
@@ -381,7 +452,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     path: ROUTE_PREFIX,
     handler: async (req, res) => {
       try {
-        await handleHttp(req, res, resolvedDeps, broadcast, aiCaches)
+        await handleHttp(req, res, resolvedDeps, broadcast, aiCaches, popoutState)
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         sendJson(res, 500, { error: message })
@@ -402,12 +473,19 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   }
 }
 
+interface HostPopoutState {
+  lastHostTheme: HostThemeSnapshot | null
+  browserByWorkspace: Map<string, string>
+  hasActiveStandalone: (workspaceAbs: string) => boolean
+}
+
 async function handleHttp(
   req: IncomingMessage,
   res: ServerResponse,
   deps: HostRouteDeps,
   broadcast: (event: WsServerEvent) => number,
   aiCaches: HostAiCaches,
+  popoutState: HostPopoutState,
 ): Promise<void> {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1')
   const pathname = url.pathname
@@ -493,11 +571,18 @@ async function handleHttp(
   // Standalone Pop-Out Workbench Shell & Bundles
   if (pathname === API_ROUTES.standaloneHtml && method === 'GET') {
     const workspace = url.searchParams.get('workspace') ?? ''
-    const theme = url.searchParams.get('theme') ?? 'dark'
+    const themeParam = url.searchParams.get('theme')
+    const effectiveTheme = themeParam === 'light' || themeParam === 'dark'
+      ? themeParam
+      : (popoutState.lastHostTheme?.dark ? 'dark' : 'light')
     const folder = workspace ? path.basename(path.resolve(workspace)) : 'LaTeX'
+    const matchingTokens = popoutState.lastHostTheme && (popoutState.lastHostTheme.dark === (effectiveTheme === 'dark'))
+      ? popoutState.lastHostTheme.tokens
+      : undefined
     deps.previewServer.serveStandaloneHtml(res, {
       title: `${folder} — DSH LaTeX Workshop`,
-      theme,
+      theme: effectiveTheme,
+      themeTokens: matchingTokens,
     })
     return
   }
@@ -512,34 +597,102 @@ async function handleHttp(
     return
   }
 
+  if (pathname === API_ROUTES.hostTheme && method === 'POST') {
+    const body = await readJsonBody<{ workspace?: string; theme: HostThemeSnapshot }>(req)
+    if (!body.theme || typeof body.theme.dark !== 'boolean') {
+      return sendJson(res, 400, { error: 'theme snapshot is required' })
+    }
+    popoutState.lastHostTheme = {
+      dark: body.theme.dark,
+      tokens: body.theme.tokens && typeof body.theme.tokens === 'object' ? body.theme.tokens : {},
+    }
+    const delivered = broadcast({
+      type: 'host-theme',
+      workspace: body.workspace ? path.resolve(body.workspace) : undefined,
+      theme: popoutState.lastHostTheme,
+    })
+    return sendJson(res, 200, { ok: true, delivered })
+  }
+
   if (pathname === API_ROUTES.popout && method === 'POST') {
     const body = await readJsonBody<{
       workspace: string
+      sessionId?: string
       lang?: 'zh' | 'en'
       theme?: 'dark' | 'light'
+      themeSnapshot?: HostThemeSnapshot
       origin?: string
     }>(req)
     if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
     const proj = deps.workspaceManager.getOrCreate(body.workspace)
+    if (body.themeSnapshot && typeof body.themeSnapshot.dark === 'boolean') {
+      popoutState.lastHostTheme = body.themeSnapshot
+      broadcast({ type: 'host-theme', workspace: proj.workspace, theme: body.themeSnapshot })
+    }
     const hostHeader = typeof req.headers.host === 'string' && req.headers.host.trim()
       ? req.headers.host.trim()
       : ''
     const baseOrigin = hostHeader
       ? `http://${hostHeader}`
       : (body.origin && /^https?:\/\//i.test(body.origin) ? body.origin.replace(/\/+$/, '') : 'http://127.0.0.1')
+    const resolvedTheme = body.themeSnapshot
+      ? (body.themeSnapshot.dark ? 'dark' : 'light')
+      : (body.theme === 'light' ? 'light' : 'dark')
     const qs = new URLSearchParams({
       workspace: proj.workspace,
       lang: body.lang === 'en' ? 'en' : 'zh',
-      theme: body.theme === 'light' ? 'light' : 'dark',
+      theme: resolvedTheme,
     })
+    if (body.sessionId) qs.set('sessionId', body.sessionId)
     const standaloneUrl = `${baseOrigin}${API_ROUTES.standaloneHtml}?${qs.toString()}`
+    const folder = path.basename(proj.workspace)
+
+    // Deduplicate per DSH project: if a standalone window is already connected for this workspace, focus it instead of spawning another
+    if (popoutState.hasActiveStandalone(proj.workspace)) {
+      broadcast({
+        type: 'focus-standalone',
+        workspace: proj.workspace,
+        sessionId: body.sessionId,
+      })
+      const knownBrowser = popoutState.browserByWorkspace.get(proj.workspace)
+      const focused = await focusExistingStandaloneWindow(`${folder} — DSH LaTeX Workshop`, knownBrowser)
+      return sendJson(res, 200, {
+        ok: true,
+        alreadyOpen: true,
+        focused,
+        mode: knownBrowser && knownBrowser !== 'Default Browser' ? 'app-window' : 'browser',
+        browserName: knownBrowser ?? 'Standalone Window',
+        url: standaloneUrl,
+      })
+    }
+
     const result = await launchStandaloneWorkbenchWindow(standaloneUrl)
-    return sendJson(res, 200, result)
+    popoutState.browserByWorkspace.set(proj.workspace, result.browserName)
+    return sendJson(res, 200, { ...result, alreadyOpen: false })
+  }
+
+  if (pathname === API_ROUTES.focusDsh && method === 'POST') {
+    const body = await readJsonBody<{
+      workspace: string
+      sessionId?: string
+      target?: 'composer' | 'sidechat'
+    }>(req)
+    if (!body.workspace) return sendJson(res, 400, { error: 'workspace is required' })
+    const target: 'composer' | 'sidechat' = body.target === 'sidechat' ? 'sidechat' : 'composer'
+    const delivered = broadcast({
+      type: 'focus-dsh-session',
+      workspace: path.resolve(body.workspace),
+      sessionId: body.sessionId,
+      target,
+    })
+    const activated = await activateDshHostWindow()
+    return sendJson(res, 200, { ok: true, delivered, activated })
   }
 
   if (pathname === API_ROUTES.quoteRelay && method === 'POST') {
     const body = await readJsonBody<{
       workspace: string
+      sessionId?: string
       target: 'composer' | 'sidechat'
       quote: ExternalQuoteRelayPayload
     }>(req)
@@ -550,10 +703,12 @@ async function handleHttp(
     const delivered = broadcast({
       type: 'external-quote',
       workspace: path.resolve(body.workspace),
+      sessionId: body.sessionId,
       target,
       quote: body.quote,
     })
-    return sendJson(res, 200, { ok: true, delivered })
+    const activated = delivered > 0 ? await activateDshHostWindow() : false
+    return sendJson(res, 200, { ok: true, delivered, activated })
   }
 
   // Project snapshot & active file switch

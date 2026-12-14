@@ -50,14 +50,52 @@ export class PreviewServer {
     this.libDir = path.join(pluginRoot, 'lib')
   }
 
-  serveStandaloneHtml(res: ServerResponse, options: { title?: string; theme?: string } = {}): void {
+  serveStandaloneHtml(
+    res: ServerResponse,
+    options: { title?: string; theme?: string; themeTokens?: Record<string, string> } = {},
+  ): void {
     const safeTitle = (options.title || 'DSH LaTeX Workshop')
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-    const darkAttr = options.theme === 'dark' ? ' data-ds-dark-theme="true"' : ''
-    const bgColor = options.theme === 'dark' ? '#16181d' : '#ffffff'
-    const fgColor = options.theme === 'dark' ? '#e4e4e7' : '#18181b'
+    const isDark = options.theme === 'dark'
+    const darkAttr = isDark ? ' data-ds-dark-theme="true"' : ''
+    const defaultDarkTokens: Record<string, string> = {
+      '--dsw-alias-bg-base': '#16181d',
+      '--dsw-alias-bg-layer-1': '#1c1f26',
+      '--dsw-alias-bg-layer-2': '#252932',
+      '--dsw-alias-interactive-bg-hover': 'rgba(255, 255, 255, 0.08)',
+      '--dsw-alias-label-primary': '#e4e4e7',
+      '--dsw-alias-label-secondary': '#a1a1aa',
+      '--dsw-alias-label-tertiary': '#71717a',
+      '--dsw-alias-border-l3': 'rgba(255, 255, 255, 0.1)',
+      '--dsw-alias-border-l2': 'rgba(255, 255, 255, 0.18)',
+      '--dsw-alias-brand-primary': '#4c6ef5',
+      '--dsw-alias-brand-text': '#ffffff',
+    }
+    const defaultLightTokens: Record<string, string> = {
+      '--dsw-alias-bg-base': '#ffffff',
+      '--dsw-alias-bg-layer-1': '#f8fafc',
+      '--dsw-alias-bg-layer-2': '#f1f5f9',
+      '--dsw-alias-interactive-bg-hover': 'rgba(15, 23, 42, 0.06)',
+      '--dsw-alias-label-primary': '#111827',
+      '--dsw-alias-label-secondary': '#4b5563',
+      '--dsw-alias-label-tertiary': '#9ca3af',
+      '--dsw-alias-border-l3': 'rgba(15, 23, 42, 0.1)',
+      '--dsw-alias-border-l2': 'rgba(15, 23, 42, 0.18)',
+      '--dsw-alias-brand-primary': '#4c6ef5',
+      '--dsw-alias-brand-text': '#ffffff',
+    }
+    const mergedTokens: Record<string, string> = {
+      ...(isDark ? defaultDarkTokens : defaultLightTokens),
+      ...(options.themeTokens ?? {}),
+    }
+    const tokenCssLines = Object.entries(mergedTokens)
+      .filter(([k, v]) => /^--[a-zA-Z0-9_-]+$/.test(k) && typeof v === 'string' && v.trim() && !/[;{}]/.test(v))
+      .map(([k, v]) => `      ${k}: ${v.trim()};`)
+      .join('\n')
+    const bgColor = mergedTokens['--dsw-alias-bg-base'] || (isDark ? '#16181d' : '#ffffff')
+    const fgColor = mergedTokens['--dsw-alias-label-primary'] || (isDark ? '#e4e4e7' : '#111827')
     const html = `<!doctype html>
 <html lang="zh-CN"${darkAttr}>
 <head>
@@ -65,7 +103,10 @@ export class PreviewServer {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${safeTitle}</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1220'/%3E%3Crect x='9' y='11' width='22' height='26' rx='5' fill='%234f46e5'/%3E%3Crect x='33' y='11' width='22' height='26' rx='5' fill='%2310b981'/%3E%3Crect x='21' y='31' width='22' height='22' rx='5' fill='%2338bdf8'/%3E%3C/svg%3E" />
-  <style>
+  <style id="dsh-standalone-theme-vars">
+    :root {
+${tokenCssLines}
+    }
     html, body, #dsh-latex-standalone-root {
       margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
       background: ${bgColor}; color: ${fgColor};

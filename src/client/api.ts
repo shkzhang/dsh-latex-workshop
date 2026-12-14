@@ -15,6 +15,7 @@ import type {
   DictionaryWordEntry,
   DshModelGroup,
   ExternalQuoteRelayPayload,
+  HostThemeSnapshot,
   HtmlSyncAnchor,
   HtmlSyncSourceResult,
   LatexAnnotation,
@@ -455,14 +456,35 @@ export const latexApi = {
   },
   popoutWindow: (payload: {
     workspace: string
+    sessionId?: string
     lang?: 'zh' | 'en'
     theme?: 'dark' | 'light'
+    themeSnapshot?: HostThemeSnapshot
     origin?: string
   }) =>
-    fetchJson<{ ok: boolean; mode: 'app-window' | 'browser'; browserName: string; url: string }>(API_ROUTES.popout, {
+    fetchJson<{
+      ok: boolean
+      mode: 'app-window' | 'browser'
+      browserName: string
+      url: string
+      alreadyOpen?: boolean
+      focused?: boolean
+    }>(API_ROUTES.popout, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }),
+  syncHostTheme: (theme: HostThemeSnapshot, workspace?: string) =>
+    fetchJson<{ ok: boolean; delivered: number }>(API_ROUTES.hostTheme, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, theme }),
+    }).catch(() => ({ ok: false, delivered: 0 })),
+  focusDshSession: (workspace: string, sessionId?: string, target: 'composer' | 'sidechat' = 'composer') =>
+    fetchJson<{ ok: boolean; delivered: number; activated?: boolean }>(API_ROUTES.focusDsh, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace, sessionId, target }),
     }),
   envCheck: (workspace?: string) => {
     const qs = workspace ? `?${new URLSearchParams({ workspace }).toString()}` : ''
@@ -769,7 +791,7 @@ class WorkspaceClientStore {
   private state: WorkspaceUiState
   private listeners = new Set<Listener>()
   private navigateListeners = new Set<(payload: NavigateHighlightPayload) => void>()
-  private externalQuoteListeners = new Set<(payload: { target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void>()
+  private externalQuoteListeners = new Set<(payload: { sessionId?: string; target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void>()
   private ws: WebSocket | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private seq = 1
@@ -928,7 +950,7 @@ class WorkspaceClientStore {
   }
 
   subscribeExternalQuote = (
-    listener: (payload: { target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void,
+    listener: (payload: { sessionId?: string; target: 'composer' | 'sidechat'; quote: ExternalQuoteRelayPayload }) => void,
   ): (() => void) => {
     this.cancelIdleDisconnect()
     this.externalQuoteListeners.add(listener)
@@ -1985,8 +2007,23 @@ class WorkspaceClientStore {
     }
     if (msg.type === 'external-quote') {
       for (const listener of this.externalQuoteListeners) {
-        try { listener({ target: msg.target, quote: msg.quote }) } catch { /* ignore */ }
+        try { listener({ sessionId: msg.sessionId, target: msg.target, quote: msg.quote }) } catch { /* ignore */ }
       }
+      return
+    }
+    if (msg.type === 'host-theme') {
+      const hooks = (globalThis as {
+        __DSH_LATEX_STANDALONE_HOOKS__?: { onHostTheme?: (theme: HostThemeSnapshot) => void }
+      }).__DSH_LATEX_STANDALONE_HOOKS__
+      try { hooks?.onHostTheme?.(msg.theme) } catch { /* ignore */ }
+      return
+    }
+    if (msg.type === 'focus-standalone') {
+      const hooks = (globalThis as {
+        __DSH_LATEX_STANDALONE_HOOKS__?: { onFocusStandalone?: (sessionId?: string) => void }
+      }).__DSH_LATEX_STANDALONE_HOOKS__
+      try { hooks?.onFocusStandalone?.(msg.sessionId) } catch { /* ignore */ }
+      this.showToast('已聚焦当前独立窗口', 1600)
     }
   }
 }
@@ -2106,6 +2143,76 @@ async function readNdjsonTranslationStream(
     try { reader.releaseLock() } catch { /* ignore */ }
   }
   return finalChunk
+}
+
+export function connectDshHostBridge(handlers: {
+  onExternalQuote: (payload: {
+    workspace: string
+    sessionId?: string
+    target: 'composer' | 'sidechat'
+    quote: ExternalQuoteRelayPayload
+  }) => void
+  onFocusDshSession: (payload: {
+    workspace: string
+    sessionId?: string
+    target: 'composer' | 'sidechat'
+  }) => void
+}): () => void {
+  if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return () => {}
+  if ((window as { __DSH_LATEX_STANDALONE_EXPORTS__?: unknown }).__DSH_LATEX_STANDALONE_EXPORTS__) {
+    return () => {}
+  }
+  let closed = false
+  let ws: WebSocket | null = null
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+  const open = (): void => {
+    if (closed) return
+    try {
+      const url = `${resolveHostWebSocketUrl(WS_PATH)}?surface=dsh-host`
+      const socket = new WebSocket(url)
+      ws = socket
+      socket.onmessage = ev => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as WsServerEvent
+          if (msg.type === 'external-quote') {
+            handlers.onExternalQuote({
+              workspace: msg.workspace,
+              sessionId: msg.sessionId,
+              target: msg.target,
+              quote: msg.quote,
+            })
+          } else if (msg.type === 'focus-dsh-session') {
+            handlers.onFocusDshSession({
+              workspace: msg.workspace,
+              sessionId: msg.sessionId,
+              target: msg.target,
+            })
+          }
+        } catch { /* ignore */ }
+      }
+      socket.onerror = () => {
+        try { socket.close() } catch { /* ignore */ }
+      }
+      socket.onclose = () => {
+        if (ws === socket) ws = null
+        if (!closed) {
+          reconnectTimer = setTimeout(open, 3000)
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  open()
+  return () => {
+    closed = true
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    if (ws) {
+      const s = ws
+      ws = null
+      try { s.close() } catch { /* ignore */ }
+    }
+  }
 }
 
 export function getWorkspaceStore(workspace: string): WorkspaceClientStore {

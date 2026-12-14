@@ -12,6 +12,8 @@ export interface PopoutLaunchResult {
   mode: 'app-window' | 'browser'
   browserName: string
   url: string
+  alreadyOpen?: boolean
+  focused?: boolean
 }
 
 interface BrowserCandidate {
@@ -134,4 +136,107 @@ export async function launchStandaloneWorkbenchWindow(url: string): Promise<Popo
   }
   await spawnDetached('xdg-open', [url])
   return { ok: true, mode: 'browser', browserName: 'Default Browser', url }
+}
+
+function escapeAppleScriptString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+}
+
+function runQuickCommand(command: string, args: string[], timeoutMs = 1500): Promise<boolean> {
+  return new Promise(resolve => {
+    try {
+      const child = spawn(command, args, { stdio: 'ignore' })
+      let done = false
+      const finish = (ok: boolean) => {
+        if (!done) {
+          done = true
+          clearTimeout(timer)
+          resolve(ok)
+        }
+      }
+      const timer = setTimeout(() => {
+        try { child.kill('SIGTERM') } catch { /* ignore */ }
+        finish(false)
+      }, timeoutMs)
+      child.once('error', () => finish(false))
+      child.once('exit', code => finish(code === 0))
+    } catch {
+      resolve(false)
+    }
+  })
+}
+
+/**
+ * Brings an already-open standalone LaTeX window to the foreground on the host OS.
+ */
+export async function focusExistingStandaloneWindow(
+  titleNeedle: string,
+  browserName?: string,
+): Promise<boolean> {
+  // Never spawn OS window-focusing scripts during unit tests.
+  if (process.env.VITEST) return false
+
+  if (process.platform === 'darwin') {
+    const appCandidates = browserName && browserName !== 'Default Browser'
+      ? [browserName]
+      : ['Google Chrome', 'Microsoft Edge', 'Brave Browser', 'Chromium', 'Vivaldi', 'Safari']
+    const safeNeedle = escapeAppleScriptString(titleNeedle)
+    const appListLiteral = appCandidates.map(name => `"${escapeAppleScriptString(name)}"`).join(', ')
+    const script = [
+      `tell application "System Events"`,
+      `  repeat with appName in {${appListLiteral}}`,
+      `    if exists process appName then`,
+      `      tell process appName`,
+      `        repeat with w in windows`,
+      `          try`,
+      `            if (name of w) contains "${safeNeedle}" then`,
+      `              set frontmost to true`,
+      `              try`,
+      `                perform action "AXRaise" of w`,
+      `              end try`,
+      `              return "focused"`,
+      `            end if`,
+      `          end try`,
+      `        end repeat`,
+      `      end tell`,
+      `    end if`,
+      `  end repeat`,
+      `end tell`,
+      `error "no matching window"`,
+    ].join('\n')
+    return runQuickCommand('osascript', ['-e', script], 2000)
+  }
+  if (process.platform === 'win32') {
+    const safeNeedle = titleNeedle.replace(/'/g, "''")
+    const ps = `$ws = New-Object -ComObject WScript.Shell; if (-not $ws.AppActivate('${safeNeedle}')) { exit 1 }`
+    return runQuickCommand('powershell', ['-NoProfile', '-Command', ps])
+  }
+  return false
+}
+
+/**
+ * Brings the DeepSeek Harness Desktop window to the foreground so cross-window
+ * quoting and AI orb focus jump smoothly straight into the DSH chat composer.
+ */
+export async function activateDshHostWindow(): Promise<boolean> {
+  // Never steal OS window focus during unit tests.
+  if (process.env.VITEST) return false
+
+  if (process.platform === 'darwin') {
+    const script = [
+      'try',
+      '  tell application "DeepSeek Harness" to activate',
+      'on error',
+      '  tell application "System Events"',
+      '    set frontmost of (first process whose name contains "DeepSeek") to true',
+      '  end tell',
+      'end try',
+    ].join('\n')
+    return runQuickCommand('osascript', ['-e', script])
+  }
+  if (process.platform === 'win32') {
+    const ps = `$ws = New-Object -ComObject WScript.Shell; if (-not $ws.AppActivate('DeepSeek Harness')) { exit 1 }`
+    return runQuickCommand('powershell', ['-NoProfile', '-Command', ps])
+  }
+  return false
 }

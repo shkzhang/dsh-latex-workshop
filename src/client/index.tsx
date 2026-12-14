@@ -16,7 +16,7 @@ import {
   buildSessionFileAddress,
   parseDshFileAddress,
 } from '../shared/routes.js'
-import { getWorkspaceStore } from './api.js'
+import { connectDshHostBridge, getWorkspaceStore } from './api.js'
 import { attachComposerAutoHide, focusActiveComposerElement } from './composer-auto-hide.js'
 import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
 import {
@@ -94,6 +94,10 @@ interface SidebarRightServiceLike {
   openTab?(kind: string, options?: Record<string, unknown>): void
 }
 
+interface UiWorkspaceServiceLike {
+  openSession?(target: string): void
+}
+
 function activateLatexConversationTab(): void {
   if (typeof document === 'undefined') return
   const tabs = document.querySelectorAll<HTMLElement>('[data-conversation-tabs] [role="tab"]')
@@ -169,6 +173,48 @@ function useSessionAiStatus(sessions?: SessionsServiceLike, sessionId?: string):
   return status
 }
 
+function focusSessionComposer(
+  sessions?: SessionsServiceLike,
+  conversation?: ConversationServiceLike,
+  sessionId?: string,
+  workspace?: string,
+): void {
+  if (workspace) {
+    getWorkspaceStore(workspace).setComposerVisible(true)
+  }
+  let focusApi: (() => void) | undefined
+  try {
+    if (sessionId && sessions?.scope && conversation?.input?.for) {
+      const facade = conversation.input.for(sessions.scope(sessionId))
+      if (typeof facade?.focus === 'function') {
+        focusApi = () => facade.focus?.()
+      }
+    }
+  } catch {
+    // Fall back to DOM focus below.
+  }
+  focusActiveComposerElement(focusApi)
+}
+
+function focusSideChatInput(): void {
+  if (typeof document === 'undefined') return
+  const selectors = [
+    '[data-better-sidebar] [contenteditable="true"]',
+    '[data-better-sidebar] textarea',
+    '[data-sidebar-right] [contenteditable="true"]',
+    '[data-sidebar-right] textarea',
+    '[data-sidechat] [contenteditable="true"]',
+    '[data-sidechat] textarea',
+  ]
+  for (const sel of selectors) {
+    const el = document.querySelector<HTMLElement>(sel)
+    if (el && el.offsetParent !== null) {
+      el.focus()
+      return
+    }
+  }
+}
+
 function appendQuoteToSideChat(
   quote: LatexQuotePayload,
   betterSidebar?: BetterSidebarServiceLike,
@@ -176,7 +222,7 @@ function appendQuoteToSideChat(
   sessionId?: string,
   cwd?: string,
 ): boolean {
-  return insertLatexQuoteIntoSideChat(quote, {
+  const ok = insertLatexQuoteIntoSideChat(quote, {
     openSideChat: () => {
       try {
         if (typeof betterSidebar?.openTab === 'function') {
@@ -193,6 +239,8 @@ function appendQuoteToSideChat(
       }
     },
   })
+  setTimeout(focusSideChatInput, 120)
+  return ok
 }
 
 function appendQuoteToComposer(
@@ -200,14 +248,19 @@ function appendQuoteToComposer(
   sessions?: SessionsServiceLike,
   conversation?: ConversationServiceLike,
   sessionId?: string,
+  workspace?: string,
 ): boolean {
   const cleaned = quote.text.trim()
   if (!cleaned) return false
+  if (workspace) {
+    getWorkspaceStore(workspace).setComposerVisible(true)
+  }
   // 1. Official DSH conversation.input facade (inserts native blue `“` ReferenceChip!)
   try {
     if (sessionId && sessions?.scope && conversation?.input?.for) {
       const facade = conversation.input.for(sessions.scope(sessionId))
       if (insertLatexQuoteIntoComposer(facade, quote)) {
+        focusSessionComposer(sessions, conversation, sessionId, workspace)
         return true
       }
     }
@@ -348,11 +401,12 @@ function ConversationLatexTab(props: {
   return (
     <LatexWorkbench
       workspace={cwd}
+      sessionId={props.sessionId}
       surface="tab"
       lang={lang}
       aiStatus={aiStatus}
       onFocusComposer={handleFocusComposer}
-      onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
+      onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId, cwd)}
       onQuoteToSideChat={text =>
         appendQuoteToSideChat(text, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)}
     />
@@ -379,11 +433,12 @@ function SidebarWorkbenchTab(props: {
   return (
     <LatexWorkbench
       workspace={cwd}
+      sessionId={props.sessionId}
       surface="sidebar"
       visible={tabInfo ? Boolean(tabInfo.tab.visible) : true}
       lang={lang}
       aiStatus={aiStatus}
-      onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId)}
+      onQuoteToComposer={text => appendQuoteToComposer(text, props.sessions, props.conversation, props.sessionId, cwd)}
       onQuoteToSideChat={text =>
         appendQuoteToSideChat(text, props.getBetterSidebar?.(), props.getSidebarRight?.(), props.sessionId, cwd)}
       onOpenExternalFile={(filePath, line) => {
@@ -450,6 +505,55 @@ export function apply(ctx: Context): void {
   const getConversation = () => ctx.get('conversation') as ConversationServiceLike | undefined
   const getBetterSidebar = () => ctx.get('betterSidebar') as BetterSidebarServiceLike | undefined
   const getSidebarRight = () => ctx.get('sidebarRight') as SidebarRightServiceLike | undefined
+  const getUiWorkspace = () => ctx.get('uiWorkspace') as UiWorkspaceServiceLike | undefined
+
+  // Top-level cross-conversation bridge so popped-out standalone windows can ALWAYS
+  // switch DSH back to the originating conversation and focus its composer / side-chat
+  // even after the user switched DSH to another conversation.
+  ctx.effect(() => connectDshHostBridge({
+    onFocusDshSession: ({ workspace, sessionId, target }) => {
+      const uiWorkspace = getUiWorkspace()
+      if (sessionId && typeof uiWorkspace?.openSession === 'function') {
+        try { uiWorkspace.openSession(sessionId) } catch { /* ignore */ }
+      }
+      if (workspace) {
+        getWorkspaceStore(workspace).setComposerVisible(true)
+      }
+      setTimeout(() => {
+        try { window.focus() } catch { /* ignore */ }
+        if (target === 'sidechat') {
+          try {
+            const bs = getBetterSidebar()
+            if (typeof bs?.openTab === 'function') {
+              bs.openTab({ type: 'sidechat' }, sessionId ? { sessionId, cwd: workspace } : undefined)
+            } else {
+              getSidebarRight()?.openTab?.('sidechat')
+            }
+          } catch { /* ignore */ }
+          setTimeout(focusSideChatInput, 120)
+        } else {
+          focusSessionComposer(getSessions(), getConversation(), sessionId, workspace)
+        }
+      }, 90)
+    },
+    onExternalQuote: ({ workspace, sessionId, target, quote }) => {
+      const uiWorkspace = getUiWorkspace()
+      if (sessionId && typeof uiWorkspace?.openSession === 'function') {
+        try { uiWorkspace.openSession(sessionId) } catch { /* ignore */ }
+      }
+      if (workspace && target === 'composer') {
+        getWorkspaceStore(workspace).setComposerVisible(true)
+      }
+      setTimeout(() => {
+        try { window.focus() } catch { /* ignore */ }
+        if (target === 'sidechat') {
+          appendQuoteToSideChat(quote, getBetterSidebar(), getSidebarRight(), sessionId, workspace)
+        } else {
+          appendQuoteToComposer(quote, getSessions(), getConversation(), sessionId, workspace)
+        }
+      }, 110)
+    },
+  }), 'dsh-latex-workshop: host popout bridge')
 
   // Inject plugin stylesheet
   ctx.effect(() => {

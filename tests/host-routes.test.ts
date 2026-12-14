@@ -417,6 +417,107 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
       await new Promise(r => setTimeout(r, 80))
       expect(dshEvents.some(e => (e as { type?: string }).type === 'external-quote')).toBe(true)
       expect(popoutEvents.some(e => (e as { type?: string }).type === 'external-quote')).toBe(false)
+
+      // Host theme sync broadcasts to standalone window AND embeds into /standalone HTML
+      const themeRes = await fetch(`${baseUrl}${API_ROUTES.hostTheme}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspace: tmpWs,
+          theme: {
+            dark: true,
+            tokens: {
+              '--dsw-alias-bg-base': '#1e1b18',
+              '--dsw-alias-brand-primary': '#d97757',
+            },
+          },
+        }),
+      })
+      expect(themeRes.status).toBe(200)
+      const themeData = (await themeRes.json()) as { ok: boolean; delivered: number }
+      expect(themeData.ok).toBe(true)
+      expect(themeData.delivered).toBe(1)
+
+      const themedHtml = await (await fetch(`${baseUrl}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}&theme=dark`)).text()
+      expect(themedHtml).toContain('--dsw-alias-bg-base: #1e1b18;')
+      expect(themedHtml).toContain('--dsw-alias-brand-primary: #d97757;')
+
+      // Deduplicate pop-out: since popoutWs is connected for tmpWs, POST /api/popout returns alreadyOpen=true & sends focus-standalone
+      const dedupRes = await fetch(`${baseUrl}${API_ROUTES.popout}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: tmpWs, sessionId: 'sess-42', lang: 'zh', theme: 'dark' }),
+      })
+      expect(dedupRes.status).toBe(200)
+      const dedupData = (await dedupRes.json()) as { ok: boolean; alreadyOpen?: boolean }
+      expect(dedupData.ok).toBe(true)
+      expect(dedupData.alreadyOpen).toBe(true)
+
+      // Global `dsh-host` WS receives focus-dsh-session with sessionId regardless of active workspace
+      const globalHostWs = new WebSocket(`${wsBase}${WS_PATH}?surface=dsh-host`)
+      await new Promise<void>((resolve, reject) => {
+        globalHostWs.once('open', () => resolve())
+        globalHostWs.once('error', reject)
+      })
+      const globalEvents: unknown[] = []
+      globalHostWs.on('message', raw => { globalEvents.push(JSON.parse(raw.toString('utf-8'))) })
+      try {
+        const focusRes = await fetch(`${baseUrl}${API_ROUTES.focusDsh}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workspace: tmpWs, sessionId: 'sess-42', target: 'composer' }),
+        })
+        expect(focusRes.status).toBe(200)
+        const focusData = (await focusRes.json()) as { ok: boolean; delivered: number }
+        expect(focusData.ok).toBe(true)
+        expect(focusData.delivered).toBe(1)
+        await new Promise(r => setTimeout(r, 80))
+        expect(
+          globalEvents.some(e => {
+            const ev = e as { type?: string; sessionId?: string; target?: string }
+            return ev.type === 'focus-dsh-session' && ev.sessionId === 'sess-42' && ev.target === 'composer'
+          }),
+        ).toBe(true)
+        expect(
+          popoutEvents.some(e => {
+            const ev = e as { type?: string; sessionId?: string }
+            return ev.type === 'focus-standalone' && ev.sessionId === 'sess-42'
+          }),
+        ).toBe(true)
+        expect(
+          popoutEvents.some(e => (e as { type?: string }).type === 'host-theme'),
+        ).toBe(true)
+
+        // Saving a file broadcasts `file-changed` immediately so standalone + sidebar/tab stay synced
+        const syncFile = path.join(tmpWs, 'main.tex')
+        const writeRes = await fetch(`${baseUrl}${API_ROUTES.fileWrite}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            workspace: tmpWs,
+            file: syncFile,
+            content: '\\documentclass{article}\n\\begin{document}\nSynced across windows.\n\\end{document}\n',
+            triggerBuild: false,
+            recordHistory: false,
+          }),
+        })
+        expect(writeRes.status).toBe(200)
+        await new Promise(r => setTimeout(r, 80))
+        expect(
+          dshEvents.some(e => {
+            const ev = e as { type?: string; file?: string }
+            return ev.type === 'file-changed' && ev.file === syncFile
+          }),
+        ).toBe(true)
+        expect(
+          popoutEvents.some(e => {
+            const ev = e as { type?: string; file?: string }
+            return ev.type === 'file-changed' && ev.file === syncFile
+          }),
+        ).toBe(true)
+      } finally {
+        globalHostWs.close()
+      }
     } finally {
       dshWs.close()
       popoutWs.close()

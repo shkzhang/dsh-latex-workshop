@@ -226,6 +226,7 @@ export class WorkspaceProject {
     this.clearStaleBuildDiagnostics(abs)
     this.lintDiagnostics = runLinters(abs, this.rootFile, config)
     this.refreshOutline()
+    this.emit({ type: 'file-changed', workspace: this.workspace, file: abs, mtimeMs: stat.mtimeMs })
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
 
     if (triggerBuild || config['latex.autoBuild.run'] === 'onSave') {

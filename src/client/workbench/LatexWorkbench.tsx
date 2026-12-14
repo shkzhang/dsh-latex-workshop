@@ -64,6 +64,7 @@ import {
   X,
 } from 'lucide-react'
 import type {
+  HostThemeSnapshot,
   HtmlSyncAnchor,
   HtmlSyncTarget,
   LatexAnnotation,
@@ -119,6 +120,7 @@ export interface AiWorkStatus {
 
 export interface LatexWorkbenchProps {
   workspace: string | undefined
+  sessionId?: string
   surface: 'sidebar' | 'tab' | 'standalone'
   visible?: boolean
   lang: PluginLang
@@ -211,6 +213,7 @@ function formatElapsed(sec: number): string {
 
 export function LatexWorkbench({
   workspace,
+  sessionId,
   surface,
   visible = true,
   lang,
@@ -1042,8 +1045,67 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
     }
   }
 
+  const captureHostThemeSnapshot = useCallback((): HostThemeSnapshot => {
+    const dark = detectHostDarkTheme()
+    const tokens: Record<string, string> = {}
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const el = rootRef.current ?? document.documentElement
+      const cs = window.getComputedStyle(el)
+      const rootCs = window.getComputedStyle(document.documentElement)
+      const tokenNames = [
+        '--dsw-alias-bg-base',
+        '--dsw-alias-bg-layer-1',
+        '--dsw-alias-bg-layer-2',
+        '--dsw-alias-interactive-bg-hover',
+        '--dsw-alias-label-primary',
+        '--dsw-alias-label-secondary',
+        '--dsw-alias-label-tertiary',
+        '--dsw-alias-border-l3',
+        '--dsw-alias-border-l2',
+        '--dsw-alias-brand-primary',
+        '--dsw-alias-brand-text',
+        '--dsw-font-family',
+        '--dsh-content-font-size-secondary',
+      ]
+      for (const name of tokenNames) {
+        const val = cs.getPropertyValue(name).trim() || rootCs.getPropertyValue(name).trim()
+        if (val) tokens[name] = val
+      }
+      const lwFallbackMap: Array<[string, string]> = [
+        ['--dsw-alias-bg-base', '--lw-bg'],
+        ['--dsw-alias-bg-layer-1', '--lw-bg-layer1'],
+        ['--dsw-alias-bg-layer-2', '--lw-bg-layer2'],
+        ['--dsw-alias-interactive-bg-hover', '--lw-hover'],
+        ['--dsw-alias-label-primary', '--lw-fg'],
+        ['--dsw-alias-label-secondary', '--lw-fg-secondary'],
+        ['--dsw-alias-label-tertiary', '--lw-fg-tertiary'],
+        ['--dsw-alias-border-l3', '--lw-border'],
+        ['--dsw-alias-border-l2', '--lw-border-strong'],
+        ['--dsw-alias-brand-primary', '--lw-accent'],
+        ['--dsw-alias-brand-text', '--lw-accent-text'],
+      ]
+      for (const [dswName, lwName] of lwFallbackMap) {
+        if (!tokens[dswName]) {
+          const val = cs.getPropertyValue(lwName).trim()
+          if (val) tokens[dswName] = val
+        }
+      }
+    }
+    return { dark, tokens }
+  }, [])
+
+  // Keep popped-out standalone windows dynamically synced whenever DSH host theme changes
+  useEffect(() => {
+    if (surface === 'standalone' || !workspace) return
+    const timer = setTimeout(() => {
+      void latexApi.syncHostTheme(captureHostThemeSnapshot(), workspace)
+    }, 60)
+    return () => clearTimeout(timer)
+  }, [hostDark, surface, workspace, captureHostThemeSnapshot])
+
   const handlePopoutWindow = async (): Promise<void> => {
-    const themeStr: 'dark' | 'light' = hostDark ? 'dark' : 'light'
+    const themeSnapshot = captureHostThemeSnapshot()
+    const themeStr: 'dark' | 'light' = themeSnapshot.dark ? 'dark' : 'light'
     const transport = (globalThis as { __DSH_TRANSPORT__?: { streamBaseUrl?: string } }).__DSH_TRANSPORT__
     const rawOrigin = (transport?.streamBaseUrl && /^https?:\/\//i.test(transport.streamBaseUrl))
       ? transport.streamBaseUrl.replace(/\/+$/, '')
@@ -1056,26 +1118,39 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
       window.location.hostname !== '::1'
 
     if (isRemoteBrowser) {
+      void latexApi.syncHostTheme(themeSnapshot, workspace)
       const qs = new URLSearchParams({ workspace, lang, theme: themeStr })
+      if (sessionId) qs.set('sessionId', sessionId)
       const url = `${window.location.origin}${API_ROUTES.standaloneHtml}?${qs.toString()}`
-      window.open(url, `dsh-latex-${workspace}`, 'popup=yes,width=1380,height=880')
-      store.showToast(isZh ? '已在独立窗口打开 LaTeX 工作区' : 'Opened LaTeX workbench in standalone window', 2200)
+      const winName = `dsh_latex_${workspace.replace(/[^a-zA-Z0-9]/g, '_').slice(-48)}`
+      const win = window.open(url, winName, 'popup=yes,width=1380,height=880')
+      try { win?.focus() } catch { /* ignore */ }
+      store.showToast(isZh ? '已在独立窗口打开并聚焦 LaTeX 工作区' : 'Opened & focused LaTeX workbench window', 2200)
       return
     }
 
     try {
       const res = await latexApi.popoutWindow({
         workspace,
+        sessionId,
         lang,
         theme: themeStr,
+        themeSnapshot,
         origin: rawOrigin || undefined,
       })
-      store.showToast(
-        res.mode === 'app-window'
-          ? (isZh ? `已弹出独立窗口（${res.browserName} 应用模式）` : `Popped out standalone window (${res.browserName})`)
-          : (isZh ? '已在系统浏览器独立打开 LaTeX 工作区' : 'Opened LaTeX workbench in browser'),
-        2400,
-      )
+      if (res.alreadyOpen) {
+        store.showToast(
+          isZh ? '该项目已在独立窗口打开，已为您切换聚焦' : 'Already open in standalone window — brought to front',
+          2400,
+        )
+      } else {
+        store.showToast(
+          res.mode === 'app-window'
+            ? (isZh ? `已弹出独立窗口（${res.browserName} 应用模式）` : `Popped out standalone window (${res.browserName})`)
+            : (isZh ? '已在系统浏览器独立打开 LaTeX 工作区' : 'Opened LaTeX workbench in browser'),
+          2400,
+        )
+      }
     } catch (err) {
       store.showToast(err instanceof Error ? err.message : String(err), 3200)
     }
@@ -3058,25 +3133,32 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
         </div>
       ) : null}
 
-      {/* Floating AI Progress Orb (toggles DSH composer overlay & shows live AI running state) */}
-      {surface === 'tab' ? (
+      {/* Floating AI Progress Orb: toggles DSH composer overlay on `tab`, or switches & focuses DSH chat on `standalone` */}
+      {surface === 'tab' || surface === 'standalone' ? (
         <button
           type="button"
-          className={`dsh-lw-ai-orb ${aiStatus?.running ? 'running' : ''} ${state.composerVisible ? 'open' : ''}`}
+          className={`dsh-lw-ai-orb ${aiStatus?.running ? 'running' : ''} ${surface === 'tab' && state.composerVisible ? 'open' : ''}`}
           onClick={() => {
+            if (surface === 'standalone') {
+              onFocusComposer?.()
+              store.showToast(isZh ? '已切回 DeepSeek Harness 对话输入框' : 'Focused DeepSeek Harness chat composer', 1800)
+              return
+            }
             const nextOpen = !state.composerVisible
             store.setComposerVisible(nextOpen)
             if (nextOpen) onFocusComposer?.()
           }}
-          title={aiStatus?.running
-            ? (isZh ? `AI 正在工作中 (${formatElapsed(aiStatus.elapsedSec)}) — 点击展开/收起对话输入框` : `AI working (${formatElapsed(aiStatus.elapsedSec)})`)
-            : (isZh ? (state.composerVisible ? '收起对话输入框' : '展开 DSH 对话输入框') : 'Toggle DSH Chat Composer')}
+          title={surface === 'standalone'
+            ? (isZh ? '切回 DeepSeek Harness 并聚焦当前论文对话输入框' : 'Switch to DeepSeek Harness & focus chat composer')
+            : (aiStatus?.running
+              ? (isZh ? `AI 正在工作中 (${formatElapsed(aiStatus.elapsedSec)}) — 点击展开/收起对话输入框` : `AI working (${formatElapsed(aiStatus.elapsedSec)})`)
+              : (isZh ? (state.composerVisible ? '收起对话输入框' : '展开 DSH 对话输入框') : 'Toggle DSH Chat Composer'))}
         >
           <span className="dsh-lw-ai-orb-ring" />
           <span className="dsh-lw-ai-orb-core">
             {aiStatus?.running ? (
               <Sparkles size={15} className="dsh-lw-orb-sparkle" />
-            ) : state.composerVisible ? (
+            ) : surface === 'tab' && state.composerVisible ? (
               <X size={15} />
             ) : (
               <MessageSquare size={15} />
@@ -3087,7 +3169,7 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
               {isZh ? 'AI' : 'AI'} · {formatElapsed(aiStatus.elapsedSec)}
             </span>
           ) : null}
-          {!aiStatus?.running && aiStatus?.justFinished && !state.composerVisible ? (
+          {!aiStatus?.running && aiStatus?.justFinished && (surface !== 'tab' || !state.composerVisible) ? (
             <span className="dsh-lw-ai-orb-done" />
           ) : null}
         </button>

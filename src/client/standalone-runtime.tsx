@@ -1,20 +1,24 @@
 /**
- * Minimal standalone browser runtime (~150 KB) for popped-out LaTeX Workbench windows.
+ * Minimal standalone browser runtime (~218 KB) for popped-out LaTeX Workbench windows.
  * Provides React 18 + ReactDOM + `window.__ModuleLoader__` so the existing `lib/client.js`
  * bundle executes directly without duplicating CodeMirror / KaTeX / UI code.
+ * Supports live DSH theme token sync, single-instance focus, AI orb focus-back to DSH,
+ * and cross-window Quote-to-Composer / Quote-to-SideChat relay.
  */
 import * as React from 'react'
 import * as ReactJsxRuntime from 'react/jsx-runtime'
 import { createRoot } from 'react-dom/client'
 import { API_ROUTES } from '../shared/routes.js'
-import type { ExternalQuoteRelayPayload } from '../shared/types.js'
+import type { ExternalQuoteRelayPayload, HostThemeSnapshot } from '../shared/types.js'
 import type { PluginLang } from './i18n.js'
 
 interface StandaloneClientExports {
   LatexWorkbench?: React.ComponentType<{
     workspace?: string
+    sessionId?: string
     surface: 'tab' | 'sidebar' | 'standalone'
     lang: PluginLang
+    onFocusComposer?: () => void
     onQuoteToComposer?: (quote: ExternalQuoteRelayPayload) => boolean
     onQuoteToSideChat?: (quote: ExternalQuoteRelayPayload) => boolean
   }>
@@ -27,7 +31,39 @@ declare global {
       load: (def: { id: string; factory: (req: (id: string) => unknown) => unknown }) => void
     }
     __DSH_LATEX_STANDALONE_EXPORTS__?: StandaloneClientExports
+    __DSH_LATEX_STANDALONE_HOOKS__?: {
+      onHostTheme?: (theme: HostThemeSnapshot) => void
+      onFocusStandalone?: (sessionId?: string) => void
+    }
   }
+}
+
+const DEFAULT_DARK_TOKENS: Record<string, string> = {
+  '--dsw-alias-bg-base': '#16181d',
+  '--dsw-alias-bg-layer-1': '#1c1f26',
+  '--dsw-alias-bg-layer-2': '#252932',
+  '--dsw-alias-interactive-bg-hover': 'rgba(255, 255, 255, 0.08)',
+  '--dsw-alias-label-primary': '#e4e4e7',
+  '--dsw-alias-label-secondary': '#a1a1aa',
+  '--dsw-alias-label-tertiary': '#71717a',
+  '--dsw-alias-border-l3': 'rgba(255, 255, 255, 0.1)',
+  '--dsw-alias-border-l2': 'rgba(255, 255, 255, 0.18)',
+  '--dsw-alias-brand-primary': '#4c6ef5',
+  '--dsw-alias-brand-text': '#ffffff',
+}
+
+const DEFAULT_LIGHT_TOKENS: Record<string, string> = {
+  '--dsw-alias-bg-base': '#ffffff',
+  '--dsw-alias-bg-layer-1': '#f8fafc',
+  '--dsw-alias-bg-layer-2': '#f1f5f9',
+  '--dsw-alias-interactive-bg-hover': 'rgba(15, 23, 42, 0.06)',
+  '--dsw-alias-label-primary': '#111827',
+  '--dsw-alias-label-secondary': '#4b5563',
+  '--dsw-alias-label-tertiary': '#9ca3af',
+  '--dsw-alias-border-l3': 'rgba(15, 23, 42, 0.1)',
+  '--dsw-alias-border-l2': 'rgba(15, 23, 42, 0.18)',
+  '--dsw-alias-brand-primary': '#4c6ef5',
+  '--dsw-alias-brand-text': '#ffffff',
 }
 
 const STANDALONE_BASE_CSS = `
@@ -37,36 +73,67 @@ html, body, #dsh-latex-standalone-root {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif);
   -webkit-font-smoothing: antialiased;
 }
 :root {
-  --bg-color: #ffffff;
-  --text-color: #18181b;
-  --border-color: rgba(15, 23, 42, 0.12);
+  color-scheme: light;
 }
 [data-ds-dark-theme] {
-  --bg-color: #16181d;
-  --text-color: #e4e4e7;
-  --border-color: rgba(255, 255, 255, 0.12);
   color-scheme: dark;
 }
 `
 
-function applyStandaloneTheme(themeParam: string | null): void {
+function applyHostThemeSnapshot(theme: HostThemeSnapshot): void {
+  const rootEl = document.documentElement
+  const bodyEl = document.body
+  if (theme.dark) {
+    rootEl.setAttribute('data-ds-dark-theme', 'true')
+    bodyEl?.setAttribute('data-ds-dark-theme', 'true')
+  } else {
+    rootEl.removeAttribute('data-ds-dark-theme')
+    bodyEl?.removeAttribute('data-ds-dark-theme')
+  }
+  const merged: Record<string, string> = {
+    ...(theme.dark ? DEFAULT_DARK_TOKENS : DEFAULT_LIGHT_TOKENS),
+    ...(theme.tokens ?? {}),
+  }
+  for (const [k, v] of Object.entries(merged)) {
+    if (/^--[a-zA-Z0-9_-]+$/.test(k) && typeof v === 'string' && v.trim()) {
+      rootEl.style.setProperty(k, v.trim())
+    }
+  }
+  if (merged['--dsw-alias-bg-base']) {
+    rootEl.style.background = merged['--dsw-alias-bg-base']
+    if (bodyEl) bodyEl.style.background = merged['--dsw-alias-bg-base']
+  }
+  if (merged['--dsw-alias-label-primary']) {
+    rootEl.style.color = merged['--dsw-alias-label-primary']
+    if (bodyEl) bodyEl.style.color = merged['--dsw-alias-label-primary']
+  }
+}
+
+function applyInitialStandaloneTheme(themeParam: string | null): void {
+  // Respect inline server-injected theme tokens first if present; only fill attribute & fallbacks
+  const alreadyDark = document.documentElement.hasAttribute('data-ds-dark-theme')
   const prefersDark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  const isDark = themeParam === 'dark' || (themeParam !== 'light' && prefersDark)
+  const isDark = themeParam === 'dark' || (themeParam !== 'light' && (alreadyDark || prefersDark))
   if (isDark) {
     document.documentElement.setAttribute('data-ds-dark-theme', 'true')
-    document.body.setAttribute('data-ds-dark-theme', 'true')
+    document.body?.setAttribute('data-ds-dark-theme', 'true')
   } else {
     document.documentElement.removeAttribute('data-ds-dark-theme')
-    document.body.removeAttribute('data-ds-dark-theme')
+    document.body?.removeAttribute('data-ds-dark-theme')
+  }
+  // If server did not inject inline theme vars, apply default dark/light tokens
+  if (!document.getElementById('dsh-standalone-theme-vars')) {
+    applyHostThemeSnapshot({ dark: isDark, tokens: {} })
   }
 }
 
 function relayQuoteToDsh(
   workspace: string,
+  sessionId: string | undefined,
   target: 'composer' | 'sidechat',
   quote: ExternalQuoteRelayPayload,
 ): boolean {
@@ -74,7 +141,7 @@ function relayQuoteToDsh(
   void fetch(API_ROUTES.quoteRelay, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ workspace, target, quote }),
+    body: JSON.stringify({ workspace, sessionId, target, quote }),
   })
     .then(async resp => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
@@ -89,13 +156,22 @@ function relayQuoteToDsh(
   return true
 }
 
+function focusDshComposer(workspace: string, sessionId: string | undefined): void {
+  void fetch(API_ROUTES.focusDsh, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ workspace, sessionId, target: 'composer' }),
+  }).catch(() => {})
+}
+
 function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
   const params = new URLSearchParams(window.location.search)
   const workspace = params.get('workspace') || ''
+  let activeSessionId = params.get('sessionId') || undefined
   const langParam = params.get('lang')
   const lang: PluginLang = langParam === 'en' ? 'en' : 'zh'
   const themeParam = params.get('theme')
-  applyStandaloneTheme(themeParam)
+  applyInitialStandaloneTheme(themeParam)
 
   const folderName = workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'LaTeX'
   document.title = `${folderName} — DSH LaTeX Workshop`
@@ -112,14 +188,26 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
     return
   }
 
+  window.__DSH_LATEX_STANDALONE_HOOKS__ = {
+    onHostTheme: theme => {
+      applyHostThemeSnapshot(theme)
+    },
+    onFocusStandalone: nextSessionId => {
+      if (nextSessionId) activeSessionId = nextSessionId
+      try { window.focus() } catch { /* ignore */ }
+    },
+  }
+
   const root = createRoot(container)
   root.render(
     React.createElement(Workbench, {
       workspace,
+      sessionId: activeSessionId,
       surface: 'standalone',
       lang,
-      onQuoteToComposer: quote => relayQuoteToDsh(workspace, 'composer', quote),
-      onQuoteToSideChat: quote => relayQuoteToDsh(workspace, 'sidechat', quote),
+      onFocusComposer: () => focusDshComposer(workspace, activeSessionId),
+      onQuoteToComposer: quote => relayQuoteToDsh(workspace, activeSessionId, 'composer', quote),
+      onQuoteToSideChat: quote => relayQuoteToDsh(workspace, activeSessionId, 'sidechat', quote),
     }),
   )
 }

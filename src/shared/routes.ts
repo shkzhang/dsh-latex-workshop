@@ -59,6 +59,8 @@ export const API_ROUTES = {
   navigate: `${ROUTE_PREFIX}/api/navigate`,
   popout: `${ROUTE_PREFIX}/api/popout`,
   quoteRelay: `${ROUTE_PREFIX}/api/quote-relay`,
+  focusDsh: `${ROUTE_PREFIX}/api/focus-dsh`,
+  hostTheme: `${ROUTE_PREFIX}/api/host-theme`,
   standaloneHtml: `${ROUTE_PREFIX}/standalone`,
   standaloneRuntimeJs: `${ROUTE_PREFIX}/standalone-runtime.js`,
   standaloneClientJs: `${ROUTE_PREFIX}/standalone-client.js`,
