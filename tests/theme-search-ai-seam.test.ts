@@ -153,5 +153,10 @@ describe('Auto preview theme, unified search-replace, AI trigger heuristics & se
     expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-rail-seam-btn')
     expect(LATEX_WORKSHOP_CSS).toContain('.dsh-lw-stat-card')
     expect(LATEX_WORKSHOP_CSS).not.toContain('--lw-bg-elevated')
+    // Official DSH themes define `--dsw-alias-brand-text` equal to `--dsw-alias-brand-primary`
+    // (causing black-on-black in light mode and white-on-white in dark mode); foreground text on
+    // primary buttons must use `--dsw-alias-label-primary-foreground`.
+    expect(LATEX_WORKSHOP_CSS).toContain('--lw-accent-text: var(--dsw-alias-label-primary-foreground, #ffffff);')
+    expect(LATEX_WORKSHOP_CSS).not.toContain('--dsw-alias-brand-text')
   })
 })

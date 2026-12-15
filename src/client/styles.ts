@@ -86,8 +86,8 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   --lw-fg-tertiary: var(--dsw-alias-label-tertiary, #9ca3af);
   --lw-border: var(--dsw-alias-border-l3, rgba(148, 163, 184, 0.2));
   --lw-border-strong: var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.34));
-  --lw-accent: var(--dsw-alias-brand-primary, var(--dsw-alias-state-active-primary, #4c6ef5));
-  --lw-accent-text: var(--dsw-alias-brand-text, #ffffff);
+  --lw-accent: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #4c6ef5));
+  --lw-accent-text: var(--dsw-alias-label-primary-foreground, #ffffff);
   --lw-accent-soft: color-mix(in srgb, var(--lw-accent) 14%, transparent);
   --lw-selection-bg: rgba(76, 110, 245, 0.22);
   --lw-selection-bg-unfocused: rgba(76, 110, 245, 0.14);
@@ -254,7 +254,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   width: 22px;
   height: 26px;
   border: none;
-  border-left: 1px solid rgba(255, 255, 255, 0.2);
+  border-left: 1px solid color-mix(in srgb, var(--lw-accent-text) 24%, transparent);
   border-radius: 0 7px 7px 0;
   background: var(--lw-accent);
   color: var(--lw-accent-text);
@@ -262,7 +262,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   transition: filter 0.14s ease, background-color 0.18s ease;
 }
 .dsh-lw-compile-caret:hover { filter: brightness(1.12); }
-.dsh-lw-compile-caret.danger { background: #dc2626; }
+.dsh-lw-compile-caret.danger { background: #dc2626; color: #ffffff; }
 
 @keyframes dshLwSpin {
   from { transform: rotate(0deg); }
@@ -1419,8 +1419,8 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
    6. Claude-Style Settings Page (Matches dsh-claude-style/settings.css)
    ============================================================================ */
 .dsh-lw-settings {
-  --lw-accent: var(--dsw-alias-brand-primary, var(--dsw-alias-state-active-primary, #4c6ef5));
-  --lw-accent-text: var(--dsw-alias-brand-text, #ffffff);
+  --lw-accent: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #4c6ef5));
+  --lw-accent-text: var(--dsw-alias-label-primary-foreground, #ffffff);
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -1574,6 +1574,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 }
 .dsh-lw-switch[aria-checked="true"] .dsh-lw-switch-thumb {
   transform: translateX(18px);
+  background: var(--lw-accent-text);
 }
 
 /* Segmented pills inside settings rows (like "随系统 | 0.8x | 1x | 1.25x") */
@@ -3551,7 +3552,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   padding: 0 3px;
   border-radius: 999px;
   background: var(--lw-accent);
-  color: #ffffff;
+  color: var(--lw-accent-text);
   font-size: 9px;
   font-weight: 700;
   display: inline-flex;

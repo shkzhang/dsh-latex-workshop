@@ -1103,8 +1103,9 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
     const dark = detectHostDarkTheme()
     const tokens: Record<string, string> = {}
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-      const el = rootRef.current ?? document.documentElement
+      const el = rootRef.current ?? document.body ?? document.documentElement
       const cs = window.getComputedStyle(el)
+      const bodyCs = document.body ? window.getComputedStyle(document.body) : cs
       const rootCs = window.getComputedStyle(document.documentElement)
       const tokenNames = [
         '--dsw-alias-bg-base',
@@ -1116,13 +1117,17 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
         '--dsw-alias-label-tertiary',
         '--dsw-alias-border-l3',
         '--dsw-alias-border-l2',
+        '--dsw-alias-button-primary-fill',
         '--dsw-alias-brand-primary',
-        '--dsw-alias-brand-text',
+        '--dsw-alias-label-primary-foreground',
         '--dsw-font-family',
         '--dsh-content-font-size-secondary',
       ]
       for (const name of tokenNames) {
-        const val = cs.getPropertyValue(name).trim() || rootCs.getPropertyValue(name).trim()
+        const val =
+          cs.getPropertyValue(name).trim() ||
+          bodyCs.getPropertyValue(name).trim() ||
+          rootCs.getPropertyValue(name).trim()
         if (val) tokens[name] = val
       }
       const lwFallbackMap: Array<[string, string]> = [
@@ -1135,8 +1140,9 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
         ['--dsw-alias-label-tertiary', '--lw-fg-tertiary'],
         ['--dsw-alias-border-l3', '--lw-border'],
         ['--dsw-alias-border-l2', '--lw-border-strong'],
+        ['--dsw-alias-button-primary-fill', '--lw-accent'],
         ['--dsw-alias-brand-primary', '--lw-accent'],
-        ['--dsw-alias-brand-text', '--lw-accent-text'],
+        ['--dsw-alias-label-primary-foreground', '--lw-accent-text'],
       ]
       for (const [dswName, lwName] of lwFallbackMap) {
         if (!tokens[dswName]) {

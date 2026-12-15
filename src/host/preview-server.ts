@@ -70,8 +70,9 @@ export class PreviewServer {
       '--dsw-alias-label-tertiary': '#71717a',
       '--dsw-alias-border-l3': 'rgba(255, 255, 255, 0.1)',
       '--dsw-alias-border-l2': 'rgba(255, 255, 255, 0.18)',
-      '--dsw-alias-brand-primary': '#4c6ef5',
-      '--dsw-alias-brand-text': '#ffffff',
+      '--dsw-alias-button-primary-fill': '#f9fafb',
+      '--dsw-alias-brand-primary': '#f9fafb',
+      '--dsw-alias-label-primary-foreground': '#0f1115',
     }
     const defaultLightTokens: Record<string, string> = {
       '--dsw-alias-bg-base': '#ffffff',
@@ -83,8 +84,9 @@ export class PreviewServer {
       '--dsw-alias-label-tertiary': '#9ca3af',
       '--dsw-alias-border-l3': 'rgba(15, 23, 42, 0.1)',
       '--dsw-alias-border-l2': 'rgba(15, 23, 42, 0.18)',
-      '--dsw-alias-brand-primary': '#4c6ef5',
-      '--dsw-alias-brand-text': '#ffffff',
+      '--dsw-alias-button-primary-fill': '#0f1115',
+      '--dsw-alias-brand-primary': '#0f1115',
+      '--dsw-alias-label-primary-foreground': '#ffffff',
     }
     const mergedTokens: Record<string, string> = {
       ...(isDark ? defaultDarkTokens : defaultLightTokens),

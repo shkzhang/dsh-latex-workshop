@@ -56,8 +56,9 @@ const DEFAULT_DARK_TOKENS: Record<string, string> = {
   '--dsw-alias-label-tertiary': '#71717a',
   '--dsw-alias-border-l3': 'rgba(255, 255, 255, 0.1)',
   '--dsw-alias-border-l2': 'rgba(255, 255, 255, 0.18)',
-  '--dsw-alias-brand-primary': '#4c6ef5',
-  '--dsw-alias-brand-text': '#ffffff',
+  '--dsw-alias-button-primary-fill': '#f9fafb',
+  '--dsw-alias-brand-primary': '#f9fafb',
+  '--dsw-alias-label-primary-foreground': '#0f1115',
 }
 
 const DEFAULT_LIGHT_TOKENS: Record<string, string> = {
@@ -70,8 +71,9 @@ const DEFAULT_LIGHT_TOKENS: Record<string, string> = {
   '--dsw-alias-label-tertiary': '#9ca3af',
   '--dsw-alias-border-l3': 'rgba(15, 23, 42, 0.1)',
   '--dsw-alias-border-l2': 'rgba(15, 23, 42, 0.18)',
-  '--dsw-alias-brand-primary': '#4c6ef5',
-  '--dsw-alias-brand-text': '#ffffff',
+  '--dsw-alias-button-primary-fill': '#0f1115',
+  '--dsw-alias-brand-primary': '#0f1115',
+  '--dsw-alias-label-primary-foreground': '#ffffff',
 }
 
 const STANDALONE_BASE_CSS = `
@@ -466,8 +468,8 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
                       padding: '6px 14px',
                       borderRadius: 7,
                       border: 'none',
-                      background: 'var(--dsw-alias-brand-primary, #4c6ef5)',
-                      color: 'var(--dsw-alias-brand-text, #ffffff)',
+                      background: 'var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #4c6ef5))',
+                      color: 'var(--dsw-alias-label-primary-foreground, #ffffff)',
                       fontSize: 12,
                       fontWeight: 500,
                       cursor: 'pointer',
