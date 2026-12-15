@@ -5,6 +5,7 @@
  */
 import { API_ROUTES, ROUTE_PREFIX, WS_PATH, isMediaVisiblePath, isTexFamilyPath } from '../shared/routes.js'
 import { DEFAULT_CONFIG } from '../shared/defaults.js'
+import { buildExternalConflictDiff } from '../shared/line-diff.js'
 import type {
   AnnotationAuthor,
   AnnotationCategory,
@@ -29,6 +30,7 @@ import type {
   PreviewTheme,
   ProjectSearchResponse,
   SideChatProviderId,
+  StandaloneWindowBounds,
   SyncTexBackwardResult,
   SyncTexBox,
   SyncTexForwardResult,
@@ -87,6 +89,7 @@ export interface InlineDiffSession {
   entry: LatexHistoryEntry
   diff: LatexHistoryDiff
   file: string
+  mode?: 'history' | 'external-conflict'
 }
 
 export type PaneKey = 'latex' | 'html' | 'pdf'
@@ -510,6 +513,11 @@ export const latexApi = {
   getHostCapabilities: () =>
     fetchJson<{ sideChatProviders: SideChatProviderId[] }>(API_ROUTES.hostCapabilities)
       .catch(() => ({ sideChatProviders: [] as SideChatProviderId[] })),
+  getPopoutBounds: (workspace?: string) => {
+    const qs = workspace ? `?${new URLSearchParams({ workspace }).toString()}` : ''
+    return fetchJson<{ bounds: StandaloneWindowBounds | null }>(`${API_ROUTES.popoutBounds}${qs}`)
+      .catch(() => ({ bounds: null }))
+  },
   focusDshSession: (
     workspace: string,
     sessionId?: string,
@@ -1411,6 +1419,10 @@ class WorkspaceClientStore {
       const res = await latexApi.readFile(this.state.workspace, filePath)
       this.setState(s => ({
         ...s,
+        inlineDiff:
+          s.inlineDiff?.mode === 'external-conflict' && s.inlineDiff.file === filePath
+            ? null
+            : s.inlineDiff,
         buffers: {
           ...s.buffers,
           [filePath]: {
@@ -1903,7 +1915,75 @@ class WorkspaceClientStore {
       await this.openFile(entry.file)
       this.setState(s => ({
         ...s,
-        inlineDiff: { entry, diff, file: entry.file },
+        inlineDiff: { entry, diff, file: entry.file, mode: 'history' },
+      }))
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 3500)
+    }
+  }
+
+  async openExternalConflictDiff(filePath: string, lang: 'zh' | 'en' = 'zh'): Promise<void> {
+    const buf = this.state.buffers[filePath]
+    if (!buf) return
+    try {
+      const diskRes = await latexApi.readFile(this.state.workspace, filePath)
+      const rel = this.state.snapshot?.files.find(f => f.path === filePath)?.relativePath
+        ?? filePath.split(/[\\/]/).pop()
+        ?? filePath
+      const diff = buildExternalConflictDiff({
+        file: filePath,
+        relativePath: rel,
+        diskContent: diskRes.content,
+        editorContent: buf.content,
+        diskTimestamp: diskRes.mtimeMs || Date.now(),
+        baseLabel: lang === 'zh' ? '磁盘最新（外部/Agent）' : 'Disk (External/Agent)',
+        targetLabel: lang === 'zh' ? '我的未保存编辑' : 'My Unsaved Edits',
+      })
+      if (diff.added === 0 && diff.removed === 0) {
+        this.setState(s => {
+          const cur = s.buffers[filePath]
+          if (!cur) return s
+          return {
+            ...s,
+            inlineDiff:
+              s.inlineDiff?.mode === 'external-conflict' && s.inlineDiff.file === filePath
+                ? null
+                : s.inlineDiff,
+            buffers: {
+              ...s.buffers,
+              [filePath]: {
+                ...cur,
+                savedContent: diskRes.content,
+                mtimeMs: diskRes.mtimeMs,
+                dirty: false,
+                externalChanged: false,
+              },
+            },
+          }
+        })
+        this.showToast(lang === 'zh' ? '当前内容已与磁盘文件一致' : 'Editor already matches disk file', 1800)
+        return
+      }
+      const syntheticEntry: LatexHistoryEntry = {
+        id: 'disk-latest',
+        file: filePath,
+        relativePath: rel,
+        timestamp: diskRes.mtimeMs || Date.now(),
+        source: 'ai-change',
+        label: diff.baseLabel,
+        hash: '',
+        bytes: diskRes.content.length,
+        added: diff.added,
+        removed: diff.removed,
+      }
+      this.setState(s => ({
+        ...s,
+        inlineDiff: {
+          entry: syntheticEntry,
+          diff,
+          file: filePath,
+          mode: 'external-conflict',
+        },
       }))
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 3500)
@@ -1913,6 +1993,46 @@ class WorkspaceClientStore {
   async refreshInlineDiff(): Promise<void> {
     const active = this.state.inlineDiff
     if (!active) return
+    if (active.mode === 'external-conflict') {
+      const buf = this.state.buffers[active.file]
+      if (!buf) return
+      try {
+        const diskRes = await latexApi.readFile(this.state.workspace, active.file)
+        const diff = buildExternalConflictDiff({
+          file: active.file,
+          relativePath: active.diff.relativePath,
+          diskContent: diskRes.content,
+          editorContent: buf.content,
+          baseLabel: active.diff.baseLabel,
+          targetLabel: active.diff.targetLabel,
+        })
+        if (diff.added === 0 && diff.removed === 0) {
+          this.setState(s => {
+            const cur = s.buffers[active.file]
+            return {
+              ...s,
+              inlineDiff: null,
+              buffers: cur
+                ? {
+                    ...s.buffers,
+                    [active.file]: {
+                      ...cur,
+                      savedContent: diskRes.content,
+                      mtimeMs: diskRes.mtimeMs,
+                      dirty: false,
+                      externalChanged: false,
+                    },
+                  }
+                : s.buffers,
+            }
+          })
+          this.showToast('所有差异已合并，与磁盘一致', 1800)
+          return
+        }
+        this.setState(s => (s.inlineDiff ? { ...s, inlineDiff: { ...s.inlineDiff, diff } } : s))
+      } catch { /* ignore */ }
+      return
+    }
     try {
       const diff = await latexApi.historyDiff(this.state.workspace, active.entry.id, 'current')
       this.setState(s => (s.inlineDiff ? { ...s, inlineDiff: { ...s.inlineDiff, diff } } : s))

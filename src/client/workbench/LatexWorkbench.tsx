@@ -30,6 +30,7 @@ import {
   FileText,
   FolderOpen,
   FolderPlus,
+  GitCompareArrows,
   GripHorizontal,
   History,
   ImagePlus,
@@ -1172,11 +1173,15 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
 
     if (isRemoteBrowser) {
       void latexApi.syncHostTheme(themeSnapshot, workspace)
+      const savedBounds = (await latexApi.getPopoutBounds(workspace)).bounds
       const qs = new URLSearchParams({ workspace, lang, theme: themeStr })
       if (sessionId) qs.set('sessionId', sessionId)
       const url = `${window.location.origin}${API_ROUTES.standaloneHtml}?${qs.toString()}`
       const winName = `dsh_latex_${workspace.replace(/[^a-zA-Z0-9]/g, '_').slice(-48)}`
-      const win = window.open(url, winName, 'popup=yes,width=1380,height=880')
+      const features = savedBounds
+        ? `popup=yes,width=${savedBounds.width},height=${savedBounds.height},left=${savedBounds.x},top=${savedBounds.y}`
+        : 'popup=yes,width=1380,height=880'
+      const win = window.open(url, winName, features)
       try { win?.focus() } catch { /* ignore */ }
       store.showToast(isZh ? '已在独立窗口打开并聚焦 LaTeX 工作区' : 'Opened & focused LaTeX workbench window', 2200)
       return
@@ -1682,11 +1687,30 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
             entry={state.inlineDiff.entry}
             diff={state.inlineDiff.diff}
             lang={lang}
+            mode={state.inlineDiff.mode ?? 'history'}
             onApplyContent={async nextContent => {
               store.updateBufferContent(activeFile, nextContent)
-              await store.saveFile(activeFile, false)
+              if (state.inlineDiff?.mode !== 'external-conflict') {
+                await store.saveFile(activeFile, false)
+              }
               await store.refreshInlineDiff()
             }}
+            onAcceptAllBase={
+              state.inlineDiff.mode === 'external-conflict'
+                ? async () => {
+                    await store.reloadFileFromDisk(activeFile)
+                    store.closeInlineDiff()
+                  }
+                : undefined
+            }
+            onKeepAllCurrent={
+              state.inlineDiff.mode === 'external-conflict'
+                ? () => {
+                    store.dismissExternalChange(activeFile)
+                    store.closeInlineDiff()
+                  }
+                : undefined
+            }
             onClose={() => store.closeInlineDiff()}
           />
         ) : (
@@ -1695,6 +1719,15 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
               <div className="dsh-lw-conflict-banner">
                 <span>{tText(lang, 'externalChangedBanner')}</span>
                 <div className="dsh-lw-toolbar-group">
+                  <button
+                    type="button"
+                    className="dsh-lw-btn subtle"
+                    onClick={() => { void store.openExternalConflictDiff(activeFile, lang) }}
+                    title={isZh ? '逐行对比磁盘最新版本与当前未保存编辑，支持按块采用' : 'Compare disk version against unsaved edits with per-hunk merge'}
+                  >
+                    <GitCompareArrows size={13} />
+                    <span>{tText(lang, 'compareDiff')}</span>
+                  </button>
                   <button type="button" className="dsh-lw-btn primary" onClick={() => { void store.reloadFileFromDisk(activeFile) }}>
                     {tText(lang, 'reloadFromDisk')}
                   </button>

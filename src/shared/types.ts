@@ -600,6 +600,16 @@ export interface HostThemeSnapshot {
   tokens: Record<string, string>
 }
 
+export interface StandaloneWindowBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+  screenWidth?: number
+  screenHeight?: number
+  updatedAt?: number
+}
+
 export type WsServerEvent =
   | { type: 'snapshot'; workspace: string; snapshot: WorkspaceProjectSnapshot }
   | { type: 'log'; workspace: string; line: string; channel: 'pdf' | 'html' | 'system' }

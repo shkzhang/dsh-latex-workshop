@@ -13,7 +13,10 @@ export interface InlineSourceDiffViewProps {
   entry: LatexHistoryEntry
   diff: LatexHistoryDiff
   lang: PluginLang
+  mode?: 'history' | 'external-conflict'
   onApplyContent: (nextContent: string) => Promise<void>
+  onAcceptAllBase?: () => Promise<void>
+  onKeepAllCurrent?: () => void
   onClose: () => void
 }
 
@@ -86,14 +89,19 @@ export function InlineSourceDiffView({
   entry,
   diff,
   lang,
+  mode = 'history',
   onApplyContent,
+  onAcceptAllBase,
+  onKeepAllCurrent,
   onClose,
 }: InlineSourceDiffViewProps) {
   const isZh = lang === 'zh'
+  const isConflict = mode === 'external-conflict'
   const segments = useMemo(() => buildSegments(diff.lines), [diff.lines])
   const hunks = useMemo(() => segments.filter((s): s is Extract<DiffSegment, { kind: 'hunk' }> => s.kind === 'hunk'), [segments])
   const [keptHunks, setKeptHunks] = useState<Record<number, boolean>>({})
   const [busyHunk, setBusyHunk] = useState<number | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
   const [cursorHunk, setCursorHunk] = useState(0)
   const hunkRefs = useRef<Record<number, HTMLDivElement | null>>({})
 
@@ -127,10 +135,12 @@ export function InlineSourceDiffView({
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
           <GitCompareArrows size={14} style={{ color: 'var(--lw-accent)', flexShrink: 0 }} />
           <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {isZh ? '源内对比' : 'In-Source Diff'} · {diff.relativePath}
+            {isConflict ? (isZh ? '冲突对比' : 'Conflict Diff') : (isZh ? '源内对比' : 'In-Source Diff')} · {diff.relativePath}
           </span>
           <span style={{ fontSize: 11, color: 'var(--lw-fg-tertiary)', whiteSpace: 'nowrap' }}>
-            {entry.label || diff.baseLabel} → {isZh ? '当前' : 'Current'}
+            {isConflict
+              ? (isZh ? '磁盘最新（红-）→ 我的编辑（绿+）' : 'Disk (red -) → My Edits (green +)')
+              : `${entry.label || diff.baseLabel} → ${isZh ? '当前' : 'Current'}`}
           </span>
           <span style={{ fontSize: 11.5, color: '#22c55e' }}>+{diff.added}</span>
           <span style={{ fontSize: 11.5, color: '#ef4444' }}>-{diff.removed}</span>
@@ -140,6 +150,33 @@ export function InlineSourceDiffView({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          {isConflict && onAcceptAllBase ? (
+            <button
+              type="button"
+              className="dsh-lw-btn primary"
+              style={{ height: 24, fontSize: 11.5 }}
+              disabled={bulkBusy}
+              onClick={() => {
+                setBulkBusy(true)
+                void onAcceptAllBase().finally(() => setBulkBusy(false))
+              }}
+              title={isZh ? '放弃当前未保存修改，全部采用磁盘最新内容' : 'Discard unsaved edits and reload disk version'}
+            >
+              <span>{isZh ? '全部采用磁盘' : 'Use Disk'}</span>
+            </button>
+          ) : null}
+          {isConflict && onKeepAllCurrent ? (
+            <button
+              type="button"
+              className="dsh-lw-btn subtle"
+              style={{ height: 24, fontSize: 11.5 }}
+              disabled={bulkBusy}
+              onClick={onKeepAllCurrent}
+              title={isZh ? '保留当前编辑器中的内容（含已逐块合并的修改）并退出对比' : 'Keep current editor content (including merged hunks) and dismiss conflict'}
+            >
+              <span>{isZh ? '全部保留我的' : 'Keep Mine'}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="dsh-lw-btn icon-only"
@@ -175,7 +212,9 @@ export function InlineSourceDiffView({
       <div className="dsh-lw-inline-diff-scroll">
         {hunks.length === 0 ? (
           <div className="dsh-lw-history-empty">
-            {isZh ? '当前源文件与该历史快照已完全一致。' : 'Current file matches this snapshot.'}
+            {isConflict
+              ? (isZh ? '当前编辑内容与磁盘文件已完全一致。' : 'Editor content already matches disk file.')
+              : (isZh ? '当前源文件与该历史快照已完全一致。' : 'Current file matches this snapshot.')}
           </div>
         ) : (
           segments.map((seg, segIdx) => {
@@ -206,7 +245,7 @@ export function InlineSourceDiffView({
                   <div className="dsh-lw-hunk-actions">
                     {isKept ? (
                       <span className="dsh-lw-hunk-kept">
-                        ✓ {isZh ? '已保留当前' : 'Kept current'}
+                        ✓ {isConflict ? (isZh ? '已保留我的' : 'Kept mine') : (isZh ? '已保留当前' : 'Kept current')}
                       </span>
                     ) : (
                       <>
@@ -217,7 +256,7 @@ export function InlineSourceDiffView({
                           onClick={() => handleKeepHunk(seg.hunkIndex)}
                         >
                           <Check size={11} />
-                          <span>{isZh ? '保留当前' : 'Keep'}</span>
+                          <span>{isConflict ? (isZh ? '保留我的此块' : 'Keep mine') : (isZh ? '保留当前' : 'Keep')}</span>
                         </button>
                         <button
                           type="button"
@@ -226,7 +265,7 @@ export function InlineSourceDiffView({
                           onClick={() => { void handleRevertHunk(seg.hunkIndex) }}
                         >
                           <RotateCcw size={11} />
-                          <span>{isZh ? '还原此块' : 'Revert'}</span>
+                          <span>{isConflict ? (isZh ? '采用磁盘此块' : 'Use disk') : (isZh ? '还原此块' : 'Revert')}</span>
                         </button>
                       </>
                     )}

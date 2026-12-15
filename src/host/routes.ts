@@ -24,6 +24,7 @@ import type {
   LatexWorkshopConfig,
   PdfTranslationRequestPayload,
   SideChatProviderId,
+  StandaloneWindowBounds,
   TranslationEngineName,
   TranslationRequestPayload,
   WsServerEvent,
@@ -57,9 +58,11 @@ import type { LatexConfigStore } from './config-store.js'
 import type { PreviewServer } from './preview-server.js'
 import {
   activateDshHostWindow,
+  applyStandaloneWindowBoundsOnHost,
   closeStandaloneWindowsOnHost,
   focusExistingStandaloneWindow,
   launchStandaloneWorkbenchWindow,
+  PopoutBoundsStore,
   type StandaloneWindowTarget,
 } from './popout.js'
 
@@ -308,6 +311,8 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     sideChatProviders: [] as SideChatProviderId[],
     browserByWorkspace: new Map<string, string>(),
     launchingUntilByWorkspace: new Map<string, number>(),
+    pendingBoundsByWorkspace: new Map<string, StandaloneWindowBounds>(),
+    boundsStore: new PopoutBoundsStore(process.env.DSH_HOME),
     hasActiveStandalone: (workspaceAbs: string): boolean => {
       for (const [ws, meta] of clients) {
         if (ws.readyState === 1 && meta.surface === 'standalone' && meta.workspace === workspaceAbs) {
@@ -361,6 +366,13 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     if (resolvedWs) syncWorkspaceClientCounts()
     if (surface === 'standalone' && resolvedWs) {
       popoutState.launchingUntilByWorkspace.delete(resolvedWs)
+      const pendingBounds = popoutState.pendingBoundsByWorkspace.get(resolvedWs)
+      if (pendingBounds) {
+        popoutState.pendingBoundsByWorkspace.delete(resolvedWs)
+        const folder = path.basename(resolvedWs)
+        const knownBrowser = popoutState.browserByWorkspace.get(resolvedWs)
+        void applyStandaloneWindowBoundsOnHost(`${folder} — DSH LaTeX Workshop`, pendingBounds, knownBrowser)
+      }
     }
     if (surface === 'standalone' && popoutState.lastHostTheme) {
       try {
@@ -551,6 +563,8 @@ interface HostPopoutState {
   sideChatProviders: SideChatProviderId[]
   browserByWorkspace: Map<string, string>
   launchingUntilByWorkspace: Map<string, number>
+  pendingBoundsByWorkspace: Map<string, StandaloneWindowBounds>
+  boundsStore: PopoutBoundsStore
   hasActiveStandalone: (workspaceAbs: string) => boolean
 }
 
@@ -716,6 +730,20 @@ async function handleHttp(
     }
   }
 
+  if (pathname === API_ROUTES.popoutBounds) {
+    if (method === 'GET') {
+      const workspace = url.searchParams.get('workspace') ?? undefined
+      const bounds = popoutState.boundsStore.get(workspace)
+      return sendJson(res, 200, { bounds })
+    }
+    if (method === 'POST') {
+      const body = await readJsonBody<{ workspace?: string; bounds?: StandaloneWindowBounds }>(req)
+      const saved = popoutState.boundsStore.save(body.workspace, body.bounds)
+      if (!saved) return sendJson(res, 400, { error: 'valid window bounds are required' })
+      return sendJson(res, 200, { ok: true, bounds: saved })
+    }
+  }
+
   if (pathname === API_ROUTES.popout && method === 'POST') {
     const body = await readJsonBody<{
       workspace: string
@@ -773,13 +801,18 @@ async function handleHttp(
       })
     }
 
+    const savedBounds = popoutState.boundsStore.get(proj.workspace)
     popoutState.launchingUntilByWorkspace.set(proj.workspace, Date.now() + 5000)
+    if (savedBounds) {
+      popoutState.pendingBoundsByWorkspace.set(proj.workspace, savedBounds)
+    }
     try {
-      const result = await launchStandaloneWorkbenchWindow(standaloneUrl)
+      const result = await launchStandaloneWorkbenchWindow(standaloneUrl, savedBounds)
       popoutState.browserByWorkspace.set(proj.workspace, result.browserName)
-      return sendJson(res, 200, { ...result, alreadyOpen: false })
+      return sendJson(res, 200, { ...result, alreadyOpen: false, bounds: savedBounds ?? undefined })
     } catch (err) {
       popoutState.launchingUntilByWorkspace.delete(proj.workspace)
+      popoutState.pendingBoundsByWorkspace.delete(proj.workspace)
       throw err
     }
   }

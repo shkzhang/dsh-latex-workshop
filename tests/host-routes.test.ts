@@ -11,10 +11,11 @@ import { TranslationService } from '../src/engine/translate/translation.js'
 import { WorkspaceManager } from '../src/engine/workspace-manager.js'
 import { LatexConfigStore } from '../src/host/config-store.js'
 import { PreviewServer } from '../src/host/preview-server.js'
-import { resolveChromiumAppBrowser } from '../src/host/popout.js'
+import { buildChromiumAppArgs, PopoutBoundsStore, resolveChromiumAppBrowser, sanitizeStandaloneWindowBounds } from '../src/host/popout.js'
 import { mountHostRoutes } from '../src/host/routes.js'
 import { resolveHostWebSocketUrl } from '../src/client/api.js'
 import { insertLatexQuoteIntoDshSideChat } from '../src/client/quote-bridge.js'
+import { buildExternalConflictDiff } from '../src/shared/line-diff.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -670,5 +671,57 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
 
     mgr.disposeAll()
     await new Promise<void>(resolve => tempServer.close(() => resolve()))
+  })
+
+  it('persists standalone window bounds across restarts, builds Chromium args, and computes external conflict diffs', async () => {
+    // Sanitize bounds: clamps minimum size, rejects OS-minimized sentinel coords
+    expect(sanitizeStandaloneWindowBounds({ x: -32000, y: -32000, width: 1000, height: 800 })).toBeNull()
+    expect(sanitizeStandaloneWindowBounds({ x: 100, y: 80, width: 200, height: 150 })).toBeNull()
+    const clamped = sanitizeStandaloneWindowBounds({ x: -1200, y: 40, width: 500, height: 400 })
+    expect(clamped?.x).toBe(-1200)
+    expect(clamped?.width).toBe(640)
+    expect(clamped?.height).toBe(480)
+
+    // HTTP POST & GET /api/popout-bounds persist per workspace and fall back to global `last`
+    const saveRes = await fetch(`${baseUrl}${API_ROUTES.popoutBounds}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace: tmpWs,
+        bounds: { x: 180, y: 95, width: 1520, height: 940, screenWidth: 1920, screenHeight: 1080 },
+      }),
+    })
+    expect(saveRes.status).toBe(200)
+    const getRes = (await (await fetch(`${baseUrl}${API_ROUTES.popoutBounds}?workspace=${encodeURIComponent(tmpWs)}`)).json()) as {
+      bounds: { x: number; y: number; width: number; height: number } | null
+    }
+    expect(getRes.bounds?.x).toBe(180)
+    expect(getRes.bounds?.y).toBe(95)
+    expect(getRes.bounds?.width).toBe(1520)
+    expect(getRes.bounds?.height).toBe(940)
+
+    // A fresh store instance reloads persisted bounds from disk (survives DSH restart & port change)
+    const reloadedStore = new PopoutBoundsStore(tmpHome)
+    const restored = reloadedStore.get(tmpWs)
+    expect(restored?.width).toBe(1520)
+    // Unseen workspace inherits `last`
+    expect(reloadedStore.get('/nonexistent/other-paper')?.x).toBe(180)
+
+    // Chromium launch args include saved --window-size and --window-position
+    const args = buildChromiumAppArgs('http://127.0.0.1:55555/dsh-latex-workshop/standalone', restored)
+    expect(args).toContain('--window-size=1520,940')
+    expect(args).toContain('--window-position=180,95')
+
+    // External conflict diff accurately compares disk (Agent) version vs unsaved editor edits
+    const conflict = buildExternalConflictDiff({
+      file: path.join(tmpWs, 'main.tex'),
+      relativePath: 'main.tex',
+      diskContent: 'line1\nAgent updated line2\nline3\nAgent added line4',
+      editorContent: 'line1\nMy edited line2\nline3',
+    })
+    expect(conflict.added).toBe(1)
+    expect(conflict.removed).toBe(2)
+    expect(conflict.lines.some(l => l.type === 'del' && l.text === 'Agent updated line2')).toBe(true)
+    expect(conflict.lines.some(l => l.type === 'add' && l.text === 'My edited line2')).toBe(true)
   })
 })

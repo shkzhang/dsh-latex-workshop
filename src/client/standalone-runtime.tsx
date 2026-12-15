@@ -9,7 +9,12 @@ import * as React from 'react'
 import * as ReactJsxRuntime from 'react/jsx-runtime'
 import { createRoot } from 'react-dom/client'
 import { API_ROUTES } from '../shared/routes.js'
-import type { ExternalQuoteRelayPayload, HostThemeSnapshot, SideChatProviderId } from '../shared/types.js'
+import type {
+  ExternalQuoteRelayPayload,
+  HostThemeSnapshot,
+  SideChatProviderId,
+  StandaloneWindowBounds,
+} from '../shared/types.js'
 import type { PluginLang } from './i18n.js'
 
 interface StandaloneClientExports {
@@ -168,6 +173,128 @@ function focusDshComposer(workspace: string, sessionId: string | undefined): voi
   }).catch(() => {})
 }
 
+function captureCurrentWindowBounds(): StandaloneWindowBounds | null {
+  if (typeof window === 'undefined') return null
+  const x = Math.round(window.screenX)
+  const y = Math.round(window.screenY)
+  const width = Math.round(window.outerWidth)
+  const height = Math.round(window.outerHeight)
+  // Ignore minimized or invalid coordinates
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < -10_000 || y < -10_000) return null
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 320 || height < 240) return null
+  return {
+    x,
+    y,
+    width,
+    height,
+    screenWidth: typeof window.screen?.availWidth === 'number' ? Math.round(window.screen.availWidth) : undefined,
+    screenHeight: typeof window.screen?.availHeight === 'number' ? Math.round(window.screen.availHeight) : undefined,
+  }
+}
+
+function attachWindowBoundsPersistence(workspace: string): () => void {
+  if (typeof window === 'undefined') return () => {}
+  let disposed = false
+  let readyToRecord = false
+  let lastSentKey = ''
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null
+
+  const postBounds = (useBeacon = false): void => {
+    if (!readyToRecord) return
+    const bounds = captureCurrentWindowBounds()
+    if (!bounds) return
+    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`
+    if (!useBeacon && key === lastSentKey) return
+    lastSentKey = key
+    const payload = JSON.stringify({ workspace, bounds })
+    if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      try {
+        navigator.sendBeacon(API_ROUTES.popoutBounds, new Blob([payload], { type: 'application/json' }))
+        return
+      } catch {
+        // Fall through to keepalive fetch.
+      }
+    }
+    void fetch(API_ROUTES.popoutBounds, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: useBeacon,
+    }).catch(() => {})
+  }
+
+  // Restore saved bounds best-effort in-page (complements Chromium CLI args & host OS placement)
+  const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : ''
+  void fetch(`${API_ROUTES.popoutBounds}${qs}`, { cache: 'no-store' })
+    .then(r => (r.ok ? r.json() : null))
+    .then((data: { bounds?: StandaloneWindowBounds | null } | null) => {
+      if (disposed || !data?.bounds) return
+      const b = data.bounds
+      const cur = captureCurrentWindowBounds()
+      const needsResize = !cur || Math.abs(cur.width - b.width) > 8 || Math.abs(cur.height - b.height) > 8
+      const needsMove = !cur || Math.abs(cur.x - b.x) > 8 || Math.abs(cur.y - b.y) > 8
+      if (needsResize) {
+        try { window.resizeTo(b.width, b.height) } catch { /* ignore */ }
+      }
+      if (needsMove) {
+        try { window.moveTo(b.x, b.y) } catch { /* ignore */ }
+      }
+    })
+    .catch(() => {})
+
+  // Allow initial OS/in-page placement to settle before recording user drags/resizes
+  const settleTimer = setTimeout(() => {
+    if (disposed) return
+    readyToRecord = true
+    const init = captureCurrentWindowBounds()
+    if (init) {
+      lastSentKey = `${init.x},${init.y},${init.width},${init.height}`
+    }
+  }, 900)
+
+  const scheduleSave = (): void => {
+    if (!readyToRecord) return
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      postBounds(false)
+    }, 380)
+  }
+
+  const onResize = (): void => { scheduleSave() }
+  const onUnload = (): void => {
+    if (debounceTimer) {
+      clearTimeout(debounceTimer)
+      debounceTimer = null
+    }
+    postBounds(true)
+  }
+
+  window.addEventListener('resize', onResize)
+  window.addEventListener('pagehide', onUnload)
+  window.addEventListener('beforeunload', onUnload)
+  // Browsers do not emit a DOM `move` event on window drag; poll lightweight screenX/screenY changes
+  const movePoll = setInterval(() => {
+    if (!readyToRecord || document.visibilityState === 'hidden') return
+    const cur = captureCurrentWindowBounds()
+    if (!cur) return
+    const key = `${cur.x},${cur.y},${cur.width},${cur.height}`
+    if (key !== lastSentKey) {
+      scheduleSave()
+    }
+  }, 1000)
+
+  return () => {
+    disposed = true
+    clearTimeout(settleTimer)
+    if (debounceTimer) clearTimeout(debounceTimer)
+    clearInterval(movePoll)
+    window.removeEventListener('resize', onResize)
+    window.removeEventListener('pagehide', onUnload)
+    window.removeEventListener('beforeunload', onUnload)
+  }
+}
+
 function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
   const params = new URLSearchParams(window.location.search)
   const workspace = params.get('workspace') || ''
@@ -230,6 +357,7 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
     React.useEffect(() => {
       capabilitiesListener = next => setAvailableSideChats(next)
       shutdownListener = reason => setClosedReason(reason)
+      const detachBounds = attachWindowBoundsPersistence(workspace)
       void fetch(API_ROUTES.hostCapabilities)
         .then(r => (r.ok ? r.json() : null))
         .then((data: { sideChatProviders?: SideChatProviderId[] } | null) => {
@@ -240,6 +368,7 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
         })
         .catch(() => {})
       return () => {
+        detachBounds()
         if (capabilitiesListener) capabilitiesListener = null
         if (shutdownListener) shutdownListener = null
       }
