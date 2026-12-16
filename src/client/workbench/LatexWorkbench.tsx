@@ -80,6 +80,7 @@ import { extractSourceSyncTarget, locateHtmlAnchorInFiles } from '../../shared/h
 import { protectLatexForTranslation, restoreLatexAfterTranslation } from '../../shared/latex-rich-text.js'
 import { API_ROUTES, isImagePreviewPath, isMediaVisiblePath, isPdfPath } from '../../shared/routes.js'
 import {
+  captureHostThemeSnapshot as captureSharedHostThemeSnapshot,
   detectHostDarkTheme,
   getWorkspaceStore,
   latexApi,
@@ -1085,74 +1086,12 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
     const order: PreviewTheme[] = ['auto', 'normal', 'dark', 'sepia']
     const next = order[(order.indexOf(state.previewTheme) + 1) % order.length]!
     store.setPreviewTheme(next)
-    if (surface === 'standalone' && typeof document !== 'undefined') {
-      const dark = next === 'dark'
-      if (next === 'dark' || next === 'normal' || next === 'sepia') {
-        if (dark) {
-          document.documentElement.setAttribute('data-ds-dark-theme', 'true')
-          document.body.setAttribute('data-ds-dark-theme', 'true')
-        } else {
-          document.documentElement.removeAttribute('data-ds-dark-theme')
-          document.body.removeAttribute('data-ds-dark-theme')
-        }
-      }
-    }
   }
 
-  const captureHostThemeSnapshot = useCallback((): HostThemeSnapshot => {
-    const dark = detectHostDarkTheme()
-    const tokens: Record<string, string> = {}
-    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-      const el = rootRef.current ?? document.body ?? document.documentElement
-      const cs = window.getComputedStyle(el)
-      const bodyCs = document.body ? window.getComputedStyle(document.body) : cs
-      const rootCs = window.getComputedStyle(document.documentElement)
-      const tokenNames = [
-        '--dsw-alias-bg-base',
-        '--dsw-alias-bg-layer-1',
-        '--dsw-alias-bg-layer-2',
-        '--dsw-alias-interactive-bg-hover',
-        '--dsw-alias-label-primary',
-        '--dsw-alias-label-secondary',
-        '--dsw-alias-label-tertiary',
-        '--dsw-alias-border-l3',
-        '--dsw-alias-border-l2',
-        '--dsw-alias-button-primary-fill',
-        '--dsw-alias-brand-primary',
-        '--dsw-alias-label-primary-foreground',
-        '--dsw-font-family',
-        '--dsh-content-font-size-secondary',
-      ]
-      for (const name of tokenNames) {
-        const val =
-          cs.getPropertyValue(name).trim() ||
-          bodyCs.getPropertyValue(name).trim() ||
-          rootCs.getPropertyValue(name).trim()
-        if (val) tokens[name] = val
-      }
-      const lwFallbackMap: Array<[string, string]> = [
-        ['--dsw-alias-bg-base', '--lw-bg'],
-        ['--dsw-alias-bg-layer-1', '--lw-bg-layer1'],
-        ['--dsw-alias-bg-layer-2', '--lw-bg-layer2'],
-        ['--dsw-alias-interactive-bg-hover', '--lw-hover'],
-        ['--dsw-alias-label-primary', '--lw-fg'],
-        ['--dsw-alias-label-secondary', '--lw-fg-secondary'],
-        ['--dsw-alias-label-tertiary', '--lw-fg-tertiary'],
-        ['--dsw-alias-border-l3', '--lw-border'],
-        ['--dsw-alias-border-l2', '--lw-border-strong'],
-        ['--dsw-alias-button-primary-fill', '--lw-accent'],
-        ['--dsw-alias-brand-primary', '--lw-accent'],
-        ['--dsw-alias-label-primary-foreground', '--lw-accent-text'],
-      ]
-      for (const [dswName, lwName] of lwFallbackMap) {
-        if (!tokens[dswName]) {
-          const val = cs.getPropertyValue(lwName).trim()
-          if (val) tokens[dswName] = val
-        }
-      }
-    }
-    return { dark, tokens }
-  }, [])
+  const captureHostThemeSnapshot = useCallback(
+    (): HostThemeSnapshot => captureSharedHostThemeSnapshot(rootRef.current),
+    [],
+  )
 
   // Keep popped-out standalone windows dynamically synced whenever DSH host theme changes
   useEffect(() => {
@@ -2053,8 +1992,8 @@ function saveTranslateCardPos(pos: TranslateCardPos | null): void {
               if (!next) closeTranslateCard()
             }}
             title={state.translationEnabled
-              ? (isZh ? '点按翻译模式已开启（点击或选中 PDF / HTML / LaTeX 段落即可块翻译，再次点击关闭）' : 'Click-to-Translate active (click/select in PDF, HTML, or LaTeX)')
-              : (isZh ? '开启点按翻译模式（点击或选中 PDF / HTML / LaTeX 段落触发流式块翻译）' : 'Enable Click-to-Translate Mode')}
+              ? (isZh ? '双语翻译已开启（HTML 自动中英对照，点击或选中 PDF / HTML / LaTeX 段落即可流式块翻译，再次点击关闭）' : 'Bilingual Translation active (inline HTML bilingual view + click/select in PDF, HTML, or LaTeX)')
+              : (isZh ? '开启双语翻译（HTML 自动中英对照 + PDF / HTML / LaTeX 点击或选中流式块翻译）' : 'Enable Bilingual Translation (inline HTML + 3-pane click/select)')}
           >
             <Languages size={14} />
           </button>

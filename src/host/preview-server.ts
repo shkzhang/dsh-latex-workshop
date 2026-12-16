@@ -60,6 +60,7 @@ export class PreviewServer {
       .replace(/>/g, '&gt;')
     const isDark = options.theme === 'dark'
     const darkAttr = isDark ? ' data-ds-dark-theme="true"' : ''
+    const scheme = isDark ? 'dark' : 'light'
     const defaultDarkTokens: Record<string, string> = {
       '--dsw-alias-bg-base': '#16181d',
       '--dsw-alias-bg-layer-1': '#1c1f26',
@@ -99,7 +100,7 @@ export class PreviewServer {
     const bgColor = mergedTokens['--dsw-alias-bg-base'] || (isDark ? '#16181d' : '#ffffff')
     const fgColor = mergedTokens['--dsw-alias-label-primary'] || (isDark ? '#e4e4e7' : '#111827')
     const html = `<!doctype html>
-<html lang="zh-CN"${darkAttr}>
+<html lang="zh-CN" data-theme="${scheme}" style="color-scheme: ${scheme};"${darkAttr}>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -111,11 +112,11 @@ ${tokenCssLines}
     }
     html, body, #dsh-latex-standalone-root {
       margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-      background: ${bgColor}; color: ${fgColor};
+      background: var(--dsw-alias-bg-base, ${bgColor}); color: var(--dsw-alias-label-primary, ${fgColor});
     }
   </style>
 </head>
-<body${darkAttr}>
+<body data-theme="${scheme}"${darkAttr}>
   <div id="dsh-latex-standalone-root"></div>
   <script src="${API_ROUTES.standaloneRuntimeJs}"></script>
   <script src="${API_ROUTES.standaloneClientJs}"></script>
@@ -2649,7 +2650,10 @@ export function buildHtmlPreviewHead(
     if (urgentBatch.length === 0) return;
     urgentBatchCount++;
     try {
-      await translateBatch(urgentBatch, runId);
+      const ok = await translateBatch(urgentBatch, runId);
+      if (!ok && translationActive && runId === translationRunId) {
+        urgentBatch.forEach(item => { item.done = true; });
+      }
     } finally {
       urgentBatchCount--;
       if (translationActive && translating && runId === translationRunId) {
@@ -2685,6 +2689,7 @@ export function buildHtmlPreviewHead(
         .map(el => ({ el, payload: extractTranslatablePayload(el), done: false }))
         .filter(item => item.payload.hasProse);
       const batchSize = 4;
+      let consecutiveFailures = 0;
       while (translationActive && runId === translationRunId) {
         const batch = pickNextTranslationBatch(batchSize, false);
         if (batch.length === 0) {
@@ -2697,9 +2702,15 @@ export function buildHtmlPreviewHead(
         const ok = await translateBatch(batch, runId);
         if (!ok) {
           if (!translationActive || runId !== translationRunId) break;
-          // Avoid tight retry loop on server/network failure
-          break;
+          batch.forEach(item => { item.done = true; });
+          consecutiveFailures++;
+          if (consecutiveFailures >= 3) {
+            // Avoid tight retry loop on repeated server/network failures
+            break;
+          }
+          continue;
         }
+        consecutiveFailures = 0;
       }
     } catch (e) {
       console.warn('[dsh-latex-workshop] HTML translation error:', e);
@@ -2733,6 +2744,7 @@ export function buildHtmlPreviewHead(
   window.addEventListener('DOMContentLoaded', () => {
     applyTheme(${JSON.stringify(theme)});
     document.body.classList.toggle('dsh-html-tr-mode-active', translationActive);
+    if (translationActive) void runTranslation();
     let lastHtmlSelTranslateAt = 0;
     const clearHtmlTranslateHighlights = () => {
       document.querySelectorAll('.dsh-html-tr-source-highlight').forEach(el => el.classList.remove('dsh-html-tr-source-highlight'));
@@ -3039,7 +3051,9 @@ export function buildHtmlPreviewHead(
     } else if (msg.type === 'dsh-lw-translation-mode') {
       translationActive = Boolean(msg.enabled);
       document.body.classList.toggle('dsh-html-tr-mode-active', translationActive);
-      if (!translationActive) {
+      if (translationActive) {
+        void runTranslation();
+      } else {
         clearTranslation();
         if (window.__dshClearHtmlTranslateHighlights) window.__dshClearHtmlTranslateHighlights();
       }

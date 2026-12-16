@@ -257,6 +257,8 @@ describe('dynamic viewport-first HTML translation script', () => {
       expect(body).toContain('function scheduleViewportReprioritize(')
       expect(body).toContain('function mutatePreservingScrollAbove(')
       expect(body).toContain("window.addEventListener('scroll', scheduleViewportReprioritize, { passive: true })")
+      expect(body).toContain('if (translationActive) void runTranslation();')
+      expect(body).toContain('consecutiveFailures >= 3')
 
       const scripts = Array.from(body.matchAll(/<script>([\s\S]*?)<\/script>/g))
       expect(scripts.length).toBeGreaterThan(0)

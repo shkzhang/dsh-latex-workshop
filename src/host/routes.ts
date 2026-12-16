@@ -62,18 +62,31 @@ import {
   closeStandaloneWindowsOnHost,
   focusExistingStandaloneWindow,
   launchStandaloneWorkbenchWindow,
+  POPOUT_TOKEN_QUERY,
+  PopoutAuthManager,
   PopoutBoundsStore,
   type StandaloneWindowTarget,
 } from './popout.js'
+
+export type DshWebAuthPolicy = 'anonymous' | 'required' | 'deny'
+
+export interface DshWebAuthRequestLike {
+  headers: Record<string, string | string[] | undefined> | Headers
+  method?: string
+  url: URL
+  transport?: 'http' | 'upgrade'
+}
 
 export interface DshWebServerLike {
   register(route: {
     kind: 'exact' | 'prefix'
     path: string
+    auth?: DshWebAuthPolicy | ((request: DshWebAuthRequestLike) => DshWebAuthPolicy)
     handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
   }): () => void
   registerUpgrade?(route: {
     path: string
+    auth?: DshWebAuthPolicy | ((request: DshWebAuthRequestLike) => DshWebAuthPolicy)
     handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void | Promise<void>
   }): () => void
 }
@@ -107,6 +120,7 @@ export interface HostRouteDeps {
   completionCatalog: CompletionCatalog
   dictionaryService?: WordDictionaryService
   dshLlm?: DshLlmBridge
+  popoutLauncher?: typeof launchStandaloneWorkbenchWindow
 }
 
 const AI_CACHE_TTL_MS = 10 * 60_000
@@ -313,6 +327,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
     launchingUntilByWorkspace: new Map<string, number>(),
     pendingBoundsByWorkspace: new Map<string, StandaloneWindowBounds>(),
     boundsStore: new PopoutBoundsStore(process.env.DSH_HOME),
+    auth: new PopoutAuthManager(),
     hasActiveStandalone: (workspaceAbs: string): boolean => {
       for (const [ws, meta] of clients) {
         if (ws.readyState === 1 && meta.surface === 'standalone' && meta.workspace === workspaceAbs) {
@@ -468,6 +483,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   if (typeof deps.webServer.registerUpgrade === 'function') {
     disposers.push(deps.webServer.registerUpgrade({
       path: WS_PATH,
+      auth: request => (popoutState.auth.hasValidSessionCookie(request.headers) ? 'anonymous' : 'required'),
       handler: (req, socket, head) => {
         wss.handleUpgrade(req, socket, head, ws => {
           wss.emit('connection', ws, req)
@@ -480,6 +496,20 @@ export function mountHostRoutes(deps: HostRouteDeps): {
   disposers.push(deps.webServer.register({
     kind: 'prefix',
     path: ROUTE_PREFIX,
+    auth: request => {
+      const pathname = request.url.pathname
+      // Pop-out minting always requires primary DSH host authentication
+      if (pathname === API_ROUTES.popout) return 'required'
+      if (popoutState.auth.hasValidSessionCookie(request.headers)) return 'anonymous'
+      if (
+        (request.method ?? 'GET').toUpperCase() === 'GET' &&
+        pathname === API_ROUTES.standaloneHtml &&
+        popoutState.auth.hasValidLaunchToken(request.url.searchParams.get(POPOUT_TOKEN_QUERY))
+      ) {
+        return 'anonymous'
+      }
+      return 'required'
+    },
     handler: async (req, res) => {
       try {
         await handleHttp(req, res, resolvedDeps, broadcast, aiCaches, popoutState)
@@ -542,6 +572,7 @@ export function mountHostRoutes(deps: HostRouteDeps): {
       process.off('SIGINT', onHostSigint)
       process.off('beforeExit', onHostBeforeExit)
       shutdownStandaloneWindows('dsh-dispose')
+      popoutState.auth.clear()
       for (const dispose of disposers) dispose()
       for (const [ws, meta] of clients) {
         try {
@@ -565,6 +596,7 @@ interface HostPopoutState {
   launchingUntilByWorkspace: Map<string, number>
   pendingBoundsByWorkspace: Map<string, StandaloneWindowBounds>
   boundsStore: PopoutBoundsStore
+  auth: PopoutAuthManager
   hasActiveStandalone: (workspaceAbs: string) => boolean
 }
 
@@ -646,7 +678,12 @@ async function handleHttp(
       ? proj.assertInsideWorkspace(fileParam)
       : (rootFile ? getHtmlPath(rootFile, cfg, workspace) : '')
     const theme = url.searchParams.get('theme') ?? cfg['html.theme'] ?? 'normal'
-    const translate = url.searchParams.get('translate') === '1' || cfg['html.translation.enabled']
+    const translateParam = url.searchParams.get('translate')
+    const translate = translateParam === '1'
+      ? true
+      : translateParam === '0'
+        ? false
+        : Boolean(cfg['html.translation.enabled'])
     const synctexKeybinding = (url.searchParams.get('synctex') === 'double-click'
       ? 'double-click'
       : url.searchParams.get('synctex') === 'ctrl-click'
@@ -670,11 +707,48 @@ async function handleHttp(
 
   // Standalone Pop-Out Workbench Shell & Bundles
   if (pathname === API_ROUTES.standaloneHtml && method === 'GET') {
+    const incomingToken = url.searchParams.get(POPOUT_TOKEN_QUERY)
+    if (incomingToken !== null) {
+      const hostHeader = typeof req.headers.host === 'string' ? req.headers.host : undefined
+      const cleanParams = new URLSearchParams(url.searchParams)
+      cleanParams.delete(POPOUT_TOKEN_QUERY)
+      const cleanLocation = cleanParams.toString()
+        ? `${API_ROUTES.standaloneHtml}?${cleanParams.toString()}`
+        : API_ROUTES.standaloneHtml
+      const sessionSecret = popoutState.auth.redeemLaunchToken(incomingToken)
+      if (sessionSecret) {
+        const isSecure = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted)
+          || String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https'
+        res.writeHead(303, {
+          Location: cleanLocation,
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+          'Set-Cookie': popoutState.auth.buildSetCookieHeader(hostHeader, sessionSecret, isSecure),
+        })
+        res.end()
+        return
+      }
+      if (popoutState.auth.hasValidSessionCookie(req.headers)) {
+        res.writeHead(303, {
+          Location: cleanLocation,
+          'Cache-Control': 'no-store',
+          'Referrer-Policy': 'no-referrer',
+        })
+        res.end()
+        return
+      }
+      res.writeHead(401, {
+        'Cache-Control': 'no-store',
+        'Content-Type': 'text/plain; charset=utf-8',
+      })
+      res.end('unauthorized')
+      return
+    }
     const workspace = url.searchParams.get('workspace') ?? ''
     const themeParam = url.searchParams.get('theme')
-    const effectiveTheme = themeParam === 'light' || themeParam === 'dark'
-      ? themeParam
-      : (popoutState.lastHostTheme?.dark ? 'dark' : 'light')
+    const effectiveTheme: 'dark' | 'light' = popoutState.lastHostTheme
+      ? (popoutState.lastHostTheme.dark ? 'dark' : 'light')
+      : (themeParam === 'light' || themeParam === 'dark' ? themeParam : 'light')
     const folder = workspace ? path.basename(path.resolve(workspace)) : 'LaTeX'
     const matchingTokens = popoutState.lastHostTheme && (popoutState.lastHostTheme.dark === (effectiveTheme === 'dark'))
       ? popoutState.lastHostTheme.tokens
@@ -697,21 +771,26 @@ async function handleHttp(
     return
   }
 
-  if (pathname === API_ROUTES.hostTheme && method === 'POST') {
-    const body = await readJsonBody<{ workspace?: string; theme: HostThemeSnapshot }>(req)
-    if (!body.theme || typeof body.theme.dark !== 'boolean') {
-      return sendJson(res, 400, { error: 'theme snapshot is required' })
+  if (pathname === API_ROUTES.hostTheme) {
+    if (method === 'GET') {
+      return sendJson(res, 200, { theme: popoutState.lastHostTheme })
     }
-    popoutState.lastHostTheme = {
-      dark: body.theme.dark,
-      tokens: body.theme.tokens && typeof body.theme.tokens === 'object' ? body.theme.tokens : {},
+    if (method === 'POST') {
+      const body = await readJsonBody<{ workspace?: string; theme: HostThemeSnapshot }>(req)
+      if (!body.theme || typeof body.theme.dark !== 'boolean') {
+        return sendJson(res, 400, { error: 'theme snapshot is required' })
+      }
+      popoutState.lastHostTheme = {
+        dark: body.theme.dark,
+        tokens: body.theme.tokens && typeof body.theme.tokens === 'object' ? body.theme.tokens : {},
+      }
+      const delivered = broadcast({
+        type: 'host-theme',
+        workspace: body.workspace ? path.resolve(body.workspace) : undefined,
+        theme: popoutState.lastHostTheme,
+      })
+      return sendJson(res, 200, { ok: true, delivered })
     }
-    const delivered = broadcast({
-      type: 'host-theme',
-      workspace: body.workspace ? path.resolve(body.workspace) : undefined,
-      theme: popoutState.lastHostTheme,
-    })
-    return sendJson(res, 200, { ok: true, delivered })
   }
 
   if (pathname === API_ROUTES.hostCapabilities) {
@@ -767,8 +846,10 @@ async function handleHttp(
     const hostHeader = typeof req.headers.host === 'string' && req.headers.host.trim()
       ? req.headers.host.trim()
       : ''
+    const isSecureReq = Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted)
+      || String(req.headers['x-forwarded-proto'] ?? '').toLowerCase() === 'https'
     const baseOrigin = hostHeader
-      ? `http://${hostHeader}`
+      ? `${isSecureReq ? 'https' : 'http'}://${hostHeader}`
       : (body.origin && /^https?:\/\//i.test(body.origin) ? body.origin.replace(/\/+$/, '') : 'http://127.0.0.1')
     const resolvedTheme = body.themeSnapshot
       ? (body.themeSnapshot.dark ? 'dark' : 'light')
@@ -806,10 +887,14 @@ async function handleHttp(
     if (savedBounds) {
       popoutState.pendingBoundsByWorkspace.set(proj.workspace, savedBounds)
     }
+    const launchQs = new URLSearchParams(qs)
+    launchQs.set(POPOUT_TOKEN_QUERY, popoutState.auth.mintLaunchToken(proj.workspace))
+    const launchUrl = `${baseOrigin}${API_ROUTES.standaloneHtml}?${launchQs.toString()}`
+    const launcher = deps.popoutLauncher ?? launchStandaloneWorkbenchWindow
     try {
-      const result = await launchStandaloneWorkbenchWindow(standaloneUrl, savedBounds)
+      const result = await launcher(launchUrl, savedBounds)
       popoutState.browserByWorkspace.set(proj.workspace, result.browserName)
-      return sendJson(res, 200, { ...result, alreadyOpen: false, bounds: savedBounds ?? undefined })
+      return sendJson(res, 200, { ...result, url: standaloneUrl, alreadyOpen: false, bounds: savedBounds ?? undefined })
     } catch (err) {
       popoutState.launchingUntilByWorkspace.delete(proj.workspace)
       popoutState.pendingBoundsByWorkspace.delete(proj.workspace)

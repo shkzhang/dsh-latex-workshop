@@ -17,7 +17,13 @@ import {
   parseDshFileAddress,
 } from '../shared/routes.js'
 import type { SideChatProviderId } from '../shared/types.js'
-import { connectDshHostBridge, getWorkspaceStore, latexApi } from './api.js'
+import {
+  captureHostThemeSnapshot,
+  connectDshHostBridge,
+  getWorkspaceStore,
+  latexApi,
+  serializeHostThemeSnapshot,
+} from './api.js'
 import { attachComposerAutoHide, focusActiveComposerElement } from './composer-auto-hide.js'
 import { getLang, tText, type LocaleServiceLike, type PluginLang } from './i18n.js'
 import {
@@ -666,6 +672,152 @@ function SettingsSectionWrapper(props: {
   return <SettingsPage lang={lang} credentials={props.credentials} />
 }
 
+interface DshThemeServiceLike {
+  getTheme?(): { active?: { colorScheme?: 'dark' | 'light' } }
+}
+
+function attachGlobalHostThemeSync(ctx: Context): {
+  syncNow(force?: boolean, darkHint?: boolean): void
+  dispose(): void
+} {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return { syncNow: () => {}, dispose: () => {} }
+  }
+  if ((window as { __DSH_LATEX_STANDALONE_EXPORTS__?: unknown }).__DSH_LATEX_STANDALONE_EXPORTS__) {
+    return { syncNow: () => {}, dispose: () => {} }
+  }
+
+  let disposed = false
+  let lastKey = ''
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let followUpTimer: ReturnType<typeof setTimeout> | null = null
+
+  const readServiceDarkHint = (): boolean | undefined => {
+    try {
+      const themeSvc = ctx.get('theme') as DshThemeServiceLike | undefined
+      const scheme = themeSvc?.getTheme?.()?.active?.colorScheme
+      if (scheme === 'dark') return true
+      if (scheme === 'light') return false
+    } catch {
+      // Ignore if theme service is unavailable.
+    }
+    return undefined
+  }
+
+  const syncNow = (force = false, darkHint?: boolean): void => {
+    if (disposed) return
+    const resolvedHint = typeof darkHint === 'boolean' ? darkHint : readServiceDarkHint()
+    const snapshot = captureHostThemeSnapshot(null, resolvedHint)
+    const key = serializeHostThemeSnapshot(snapshot)
+    if (!force && key === lastKey) return
+    lastKey = key
+    void latexApi.syncHostTheme(snapshot)
+  }
+
+  const scheduleSync = (delayMs = 50, darkHint?: boolean, withFollowUp = false): void => {
+    if (disposed) return
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      if (disposed) return
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => syncNow(false, darkHint))
+      } else {
+        syncNow(false, darkHint)
+      }
+    }, delayMs)
+    if (withFollowUp) {
+      if (followUpTimer) clearTimeout(followUpTimer)
+      followUpTimer = setTimeout(() => {
+        followUpTimer = null
+        syncNow(false, darkHint)
+      }, 260)
+    }
+  }
+
+  // 1. Official DSH ui-theme `theme/change` event (fires on manual switch, skin override, and automatic `system` OS switch)
+  let offThemeChange: (() => void) | null = null
+  try {
+    const onFn = ctx.on as unknown as (
+      event: string,
+      listener: (snapshot?: { active?: { colorScheme?: 'dark' | 'light' } }) => void,
+    ) => (() => void) | void
+    const off = onFn.call(ctx, 'theme/change', snapshot => {
+      const scheme = snapshot?.active?.colorScheme
+      const hint = scheme === 'dark' ? true : scheme === 'light' ? false : undefined
+      scheduleSync(35, hint, true)
+    })
+    if (typeof off === 'function') offThemeChange = off
+  } catch {
+    // Fallback to DOM & matchMedia observers below on older/custom DSH builds.
+  }
+
+  // 2. DOM attribute & inline-style observers (catches ThemePresenter, dsh-appearance, and custom skins)
+  const attrFilter = ['data-ds-dark-theme', 'data-ds-theme-source', 'data-theme', 'class', 'style']
+  const domObs = typeof MutationObserver !== 'undefined'
+    ? new MutationObserver(() => scheduleSync(45, undefined, false))
+    : null
+  if (domObs) {
+    domObs.observe(document.documentElement, { attributes: true, attributeFilter: attrFilter })
+    if (document.body) {
+      domObs.observe(document.body, { attributes: true, attributeFilter: attrFilter })
+    }
+  }
+
+  const headObs = typeof MutationObserver !== 'undefined' && document.head
+    ? new MutationObserver(records => {
+      for (const rec of records) {
+        for (const node of [...rec.addedNodes, ...rec.removedNodes]) {
+          if (!(node instanceof Element)) continue
+          const tag = node.tagName.toLowerCase()
+          if (tag !== 'style' && tag !== 'link') continue
+          if (node.getAttribute('data-plugin')?.startsWith('dsh-latex-workshop')) continue
+          scheduleSync(60, undefined, true)
+          return
+        }
+      }
+    })
+    : null
+  headObs?.observe(document.head, { childList: true })
+
+  // 3. OS `prefers-color-scheme` automatic change (macOS/Windows/Linux Auto Dark/Light)
+  const mq = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null
+  const onMqChange = (): void => {
+    scheduleSync(60, undefined, true)
+  }
+  mq?.addEventListener?.('change', onMqChange)
+
+  // 4. Re-check on window focus / visibility restore (covers sleep/wake auto-theme switches)
+  const onFocus = (): void => { scheduleSync(40, undefined, false) }
+  const onVisibility = (): void => {
+    if (document.visibilityState === 'visible') scheduleSync(40, undefined, false)
+  }
+  window.addEventListener('focus', onFocus)
+  document.addEventListener('visibilitychange', onVisibility)
+
+  // Initial sync + delayed sync once DSH ThemePresenter mounts
+  syncNow(true)
+  const initTimer = setTimeout(() => syncNow(false), 450)
+
+  return {
+    syncNow,
+    dispose: () => {
+      disposed = true
+      if (debounceTimer) clearTimeout(debounceTimer)
+      if (followUpTimer) clearTimeout(followUpTimer)
+      clearTimeout(initTimer)
+      try { offThemeChange?.() } catch { /* ignore */ }
+      domObs?.disconnect()
+      headObs?.disconnect()
+      mq?.removeEventListener?.('change', onMqChange)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
+    },
+  }
+}
+
 export function apply(ctx: Context): void {
   const locale = ctx.get('locale') as LocaleServiceLike | undefined
   const slots = ctx.get('slots') as SlotsApiLike | undefined
@@ -684,10 +836,18 @@ export function apply(ctx: Context): void {
   const sideChatStore = createSideChatAvailabilityStore(ctx, getDshSideChat, getBetterSidebar)
   ctx.effect(() => () => { sideChatStore.dispose() }, 'dsh-latex-workshop: sidechat availability monitor')
 
+  // Top-level DSH host theme monitor so popped-out standalone windows always follow
+  // automatic/manual DSH theme & skin changes even when no inline LaTeX workbench is mounted.
+  const hostThemeSync = attachGlobalHostThemeSync(ctx)
+  ctx.effect(() => () => { hostThemeSync.dispose() }, 'dsh-latex-workshop: host theme sync')
+
   // Top-level cross-conversation bridge so popped-out standalone windows can ALWAYS
   // switch DSH back to the originating conversation and focus its composer / side-chat
   // even after the user switched DSH to another conversation.
   ctx.effect(() => connectDshHostBridge({
+    onOpen: () => {
+      hostThemeSync.syncNow(true)
+    },
     onFocusDshSession: ({ workspace, sessionId, target, sideChatProvider }) => {
       const uiWorkspace = getUiWorkspace()
       if (sessionId && typeof uiWorkspace?.openSession === 'function') {

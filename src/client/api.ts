@@ -501,6 +501,9 @@ export const latexApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ workspace, theme }),
     }).catch(() => ({ ok: false, delivered: 0 })),
+  getHostTheme: () =>
+    fetchJson<{ theme: HostThemeSnapshot | null }>(API_ROUTES.hostTheme, { cache: 'no-store' })
+      .catch(() => ({ theme: null })),
   syncHostCapabilities: (sideChatProviders: SideChatProviderId[]) =>
     fetchJson<{ ok: boolean; sideChatProviders: SideChatProviderId[]; delivered: number }>(
       API_ROUTES.hostCapabilities,
@@ -759,26 +762,115 @@ export const latexApi = {
     }),
 }
 
+export const HOST_THEME_CHANGE_EVENT = 'dsh-latex-host-theme'
+
+const HOST_THEME_TOKEN_NAMES = [
+  '--dsw-alias-bg-base',
+  '--dsw-alias-bg-layer-1',
+  '--dsw-alias-bg-layer-2',
+  '--dsw-alias-interactive-bg-hover',
+  '--dsw-alias-label-primary',
+  '--dsw-alias-label-secondary',
+  '--dsw-alias-label-tertiary',
+  '--dsw-alias-border-l3',
+  '--dsw-alias-border-l2',
+  '--dsw-alias-button-primary-fill',
+  '--dsw-alias-brand-primary',
+  '--dsw-alias-label-primary-foreground',
+  '--dsw-font-family',
+  '--dsh-content-font-size-secondary',
+] as const
+
+const HOST_THEME_LW_FALLBACK_MAP: ReadonlyArray<readonly [string, string]> = [
+  ['--dsw-alias-bg-base', '--lw-bg'],
+  ['--dsw-alias-bg-layer-1', '--lw-bg-layer1'],
+  ['--dsw-alias-bg-layer-2', '--lw-bg-layer2'],
+  ['--dsw-alias-interactive-bg-hover', '--lw-hover'],
+  ['--dsw-alias-label-primary', '--lw-fg'],
+  ['--dsw-alias-label-secondary', '--lw-fg-secondary'],
+  ['--dsw-alias-label-tertiary', '--lw-fg-tertiary'],
+  ['--dsw-alias-border-l3', '--lw-border'],
+  ['--dsw-alias-border-l2', '--lw-border-strong'],
+  ['--dsw-alias-button-primary-fill', '--lw-accent'],
+  ['--dsw-alias-brand-primary', '--lw-accent'],
+  ['--dsw-alias-label-primary-foreground', '--lw-accent-text'],
+]
+
+function isDarkAttributeActive(el: Element | null | undefined, attr: string): boolean {
+  if (!el) return false
+  const val = el.getAttribute(attr)
+  return val !== null && val.toLowerCase() !== 'false'
+}
+
 export function detectHostDarkTheme(): boolean {
   if (typeof document === 'undefined') return false
+  const root = document.documentElement
+  const body = document.body
   if (
-    document.documentElement.hasAttribute('data-ds-dark-theme')
-    || document.body?.hasAttribute('data-ds-dark-theme')
-    || document.documentElement.classList.contains('dark')
-    || document.body?.classList.contains('dark')
-    || document.documentElement.getAttribute('data-theme') === 'dark'
+    isDarkAttributeActive(root, 'data-ds-dark-theme')
+    || isDarkAttributeActive(body, 'data-ds-dark-theme')
+    || root.classList.contains('dark')
+    || body?.classList.contains('dark')
+    || root.getAttribute('data-theme') === 'dark'
+    || body?.getAttribute('data-theme') === 'dark'
   ) {
     return true
   }
+  const rootColorScheme = root.style?.colorScheme?.trim().toLowerCase()
+  const themeSource = root.getAttribute('data-ds-theme-source')?.trim().toLowerCase()
   if (
-    document.documentElement.getAttribute('data-theme') === 'light'
-    || document.documentElement.classList.contains('light')
+    root.getAttribute('data-ds-dark-theme')?.toLowerCase() === 'false'
+    || body?.getAttribute('data-ds-dark-theme')?.toLowerCase() === 'false'
+    || root.getAttribute('data-theme') === 'light'
+    || body?.getAttribute('data-theme') === 'light'
+    || root.classList.contains('light')
+    || body?.classList.contains('light')
+    || rootColorScheme === 'light'
+    || themeSource === 'light'
   ) {
     return false
+  }
+  if (rootColorScheme === 'dark' || themeSource === 'dark') {
+    return true
   }
   return typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-color-scheme: dark)').matches
+}
+
+export function captureHostThemeSnapshot(
+  rootEl?: Element | null,
+  darkOverride?: boolean,
+): HostThemeSnapshot {
+  const dark = typeof darkOverride === 'boolean' ? darkOverride : detectHostDarkTheme()
+  const tokens: Record<string, string> = {}
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const el = rootEl ?? document.body ?? document.documentElement
+    const cs = window.getComputedStyle(el)
+    const bodyCs = document.body ? window.getComputedStyle(document.body) : cs
+    const rootCs = window.getComputedStyle(document.documentElement)
+    for (const name of HOST_THEME_TOKEN_NAMES) {
+      const val =
+        cs.getPropertyValue(name).trim() ||
+        bodyCs.getPropertyValue(name).trim() ||
+        rootCs.getPropertyValue(name).trim()
+      if (val) tokens[name] = val
+    }
+    for (const [dswName, lwName] of HOST_THEME_LW_FALLBACK_MAP) {
+      if (!tokens[dswName]) {
+        const val = cs.getPropertyValue(lwName).trim()
+        if (val) tokens[dswName] = val
+      }
+    }
+  }
+  return { dark, tokens }
+}
+
+export function serializeHostThemeSnapshot(snapshot: HostThemeSnapshot): string {
+  const sortedEntries = Object.entries(snapshot.tokens ?? {})
+    .filter(([, v]) => typeof v === 'string' && v.trim().length > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify({ dark: Boolean(snapshot.dark), tokens: sortedEntries })
 }
 
 export function resolvePreviewTheme(
@@ -797,25 +889,28 @@ export function resolvePreviewTheme(
 export function subscribeHostDarkTheme(onChange: (dark: boolean) => void): () => void {
   if (typeof document === 'undefined') return () => {}
   let last = detectHostDarkTheme()
-  const check = (): void => {
-    const next = detectHostDarkTheme()
+  const emit = (next: boolean): void => {
     if (next !== last) {
       last = next
       onChange(next)
     }
   }
+  const check = (): void => {
+    emit(detectHostDarkTheme())
+  }
+  const attrFilter = ['data-ds-dark-theme', 'data-ds-theme-source', 'data-theme', 'class', 'style']
   const obs = typeof MutationObserver !== 'undefined'
     ? new MutationObserver(check)
     : null
   if (obs) {
     obs.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-ds-dark-theme', 'class', 'data-theme'],
+      attributeFilter: attrFilter,
     })
     if (document.body) {
       obs.observe(document.body, {
         attributes: true,
-        attributeFilter: ['data-ds-dark-theme', 'class', 'data-theme'],
+        attributeFilter: attrFilter,
       })
     }
   }
@@ -824,9 +919,23 @@ export function subscribeHostDarkTheme(onChange: (dark: boolean) => void): () =>
     : null
   const onMq = (): void => check()
   mq?.addEventListener?.('change', onMq)
+  const onHostThemeEvent = (ev: Event): void => {
+    const detail = (ev as CustomEvent<{ dark?: boolean } | undefined>).detail
+    if (detail && typeof detail.dark === 'boolean') {
+      emit(detail.dark)
+    } else {
+      check()
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener(HOST_THEME_CHANGE_EVENT, onHostThemeEvent)
+  }
   return () => {
     obs?.disconnect()
     mq?.removeEventListener?.('change', onMq)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(HOST_THEME_CHANGE_EVENT, onHostThemeEvent)
+    }
   }
 }
 
@@ -858,10 +967,12 @@ class WorkspaceClientStore {
   private restoredOpenFiles: string[] = []
   private restoredActiveFile: string | null = null
   private hadSavedPreviewTheme = false
+  private hadSavedTranslationEnabled = false
 
   constructor(workspace: string) {
     const saved = readPersistedLayout(workspace)
     this.hadSavedPreviewTheme = Boolean(saved?.previewTheme)
+    this.hadSavedTranslationEnabled = typeof saved?.translationEnabled === 'boolean'
     const initialPanes: VisiblePanes = saved?.visiblePanes
       ?? (saved?.viewMode ? viewModeToPanes(saved.viewMode) : { latex: true, html: false, pdf: true })
 
@@ -954,7 +1065,15 @@ class WorkspaceClientStore {
   }
 
   applyConfigSnapshot(nextConfig: LatexWorkshopConfig): void {
-    this.setState(s => ({ ...s, config: nextConfig }))
+    const prevHtmlTrans = Boolean(this.state.config['html.translation.enabled'])
+    const nextHtmlTrans = Boolean(nextConfig['html.translation.enabled'])
+    this.setState(s => ({
+      ...s,
+      config: nextConfig,
+      translationEnabled: prevHtmlTrans !== nextHtmlTrans
+        ? nextHtmlTrans
+        : (!this.hadSavedTranslationEnabled ? nextHtmlTrans : s.translationEnabled),
+    }))
     const mode = nextConfig['dsh.editor.autoSave'] ?? 'afterDelay'
     if (mode !== 'afterDelay') {
       this.clearAllAutoSaveTimers()
@@ -1087,6 +1206,9 @@ class WorkspaceClientStore {
         previewTheme: this.hadSavedPreviewTheme
           ? s.previewTheme
           : (cfgRes.config['view.pdf.theme'] ?? 'auto'),
+        translationEnabled: this.hadSavedTranslationEnabled
+          ? s.translationEnabled
+          : Boolean(cfgRes.config['html.translation.enabled']),
         snapshot: snap,
         logs: snap.recentLogs,
         completions: comps,
@@ -1711,6 +1833,7 @@ class WorkspaceClientStore {
   }
 
   setTranslationEnabled(translationEnabled: boolean): void {
+    this.hadSavedTranslationEnabled = true
     this.setState(s => ({ ...s, translationEnabled }))
     this.persistLayout()
   }
@@ -2398,6 +2521,7 @@ async function readNdjsonTranslationStream(
 }
 
 export function connectDshHostBridge(handlers: {
+  onOpen?: () => void
   onExternalQuote: (payload: {
     workspace: string
     sessionId?: string
@@ -2426,6 +2550,9 @@ export function connectDshHostBridge(handlers: {
       const url = `${resolveHostWebSocketUrl(WS_PATH)}?surface=dsh-host`
       const socket = new WebSocket(url)
       ws = socket
+      socket.onopen = () => {
+        try { handlers.onOpen?.() } catch { /* ignore */ }
+      }
       socket.onmessage = ev => {
         try {
           const msg = JSON.parse(String(ev.data)) as WsServerEvent

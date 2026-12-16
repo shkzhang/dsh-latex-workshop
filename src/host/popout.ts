@@ -3,11 +3,13 @@
  * using an installed Chromium-family browser (`--app=<url>`), with automatic fallback
  * to the OS default browser when none is installed.
  */
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { spawn } from 'node:child_process'
 import type { StandaloneWindowBounds } from '../shared/types.js'
+import { ROUTE_PREFIX } from '../shared/routes.js'
 
 const DEFAULT_POPOUT_WIDTH = 1380
 const DEFAULT_POPOUT_HEIGHT = 880
@@ -154,6 +156,157 @@ export function buildChromiumAppArgs(url: string, bounds?: StandaloneWindowBound
   return args
 }
 
+export const POPOUT_TOKEN_QUERY = 'popout_token'
+export const POPOUT_COOKIE_PREFIX = 'dsh-latex-popout-'
+const POPOUT_LAUNCH_TOKEN_TTL_MS = 120_000
+const MAX_POPOUT_TOKENS = 64
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  return bufA.byteLength === bufB.byteLength && crypto.timingSafeEqual(bufA, bufB)
+}
+
+function readHeaderValue(
+  headers: Record<string, string | string[] | undefined> | Headers | undefined,
+  name: string,
+): string | undefined {
+  if (!headers) return undefined
+  if (typeof (headers as Headers).get === 'function') {
+    return (headers as Headers).get(name) ?? undefined
+  }
+  const record = headers as Record<string, string | string[] | undefined>
+  const direct = record[name] ?? record[name.toLowerCase()]
+  if (typeof direct === 'string') return direct
+  if (Array.isArray(direct) && direct.length > 0) return direct.join('; ')
+  return undefined
+}
+
+function extractCookieValues(rawCookie: string, name: string): string[] {
+  const out: string[] = []
+  for (const part of rawCookie.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    if (part.slice(0, eq).trim() === name) {
+      const val = part.slice(eq + 1).trim()
+      if (val) out.push(val)
+    }
+  }
+  return out
+}
+
+/**
+ * Manages scoped authentication for popped-out standalone LaTeX windows on DSH 0.3+,
+ * where `ctx.webServer` enforces auth by default and external browsers do not share
+ * Electron's private `dsh-desktop-session` cookie.
+ *
+ * Flow:
+ * 1. Only an already-authenticated DSH client can call `POST /dsh-latex-workshop/api/popout`,
+ *    which mints a short-lived, single-use `popout_token`.
+ * 2. The standalone window opens `/dsh-latex-workshop/standalone?...&popout_token=<tok>`,
+ *    exchanges it for an `HttpOnly; SameSite=Strict; Path=/dsh-latex-workshop` cookie,
+ *    and immediately 303-redirects to the clean URL without the token.
+ * 3. Subsequent `/dsh-latex-workshop/*` HTTP and `/dsh-latex-workshop/ws` requests from
+ *    that standalone window authenticate via the cookie while remaining behind DSH's
+ *    Host/Origin trust fence.
+ */
+export class PopoutAuthManager {
+  private readonly launchTokens = new Map<string, { workspace: string; expiresAt: number }>()
+  private readonly sessionTokens = new Set<string>()
+  private readonly launchTtlMs: number
+
+  constructor(launchTtlMs = POPOUT_LAUNCH_TOKEN_TTL_MS) {
+    this.launchTtlMs = launchTtlMs
+  }
+
+  private pruneExpired(now: number): void {
+    for (const [token, entry] of this.launchTokens) {
+      if (entry.expiresAt <= now) this.launchTokens.delete(token)
+    }
+  }
+
+  cookieName(hostHeader?: string): string {
+    const normalized = (hostHeader ?? '').trim().toLowerCase() || '127.0.0.1'
+    const digest = crypto.createHash('sha256').update(normalized).digest('base64url').slice(0, 12)
+    return `${POPOUT_COOKIE_PREFIX}${digest}`
+  }
+
+  mintLaunchToken(workspace: string, now = Date.now()): string {
+    this.pruneExpired(now)
+    const token = crypto.randomBytes(32).toString('base64url')
+    this.launchTokens.set(token, { workspace, expiresAt: now + this.launchTtlMs })
+    while (this.launchTokens.size > MAX_POPOUT_TOKENS) {
+      const oldest = this.launchTokens.keys().next().value
+      if (oldest !== undefined) this.launchTokens.delete(oldest)
+      else break
+    }
+    return token
+  }
+
+  hasValidLaunchToken(token: string | null | undefined, now = Date.now()): boolean {
+    if (!token || token.length < 16 || token.length > 128) return false
+    this.pruneExpired(now)
+    for (const key of this.launchTokens.keys()) {
+      if (constantTimeEqual(token, key)) return true
+    }
+    return false
+  }
+
+  redeemLaunchToken(token: string | null | undefined, now = Date.now()): string | null {
+    if (!token || token.length < 16 || token.length > 128) return null
+    this.pruneExpired(now)
+    let matchedKey: string | null = null
+    for (const key of this.launchTokens.keys()) {
+      if (constantTimeEqual(token, key)) {
+        matchedKey = key
+        break
+      }
+    }
+    if (!matchedKey) return null
+    this.launchTokens.delete(matchedKey)
+    const sessionSecret = crypto.randomBytes(32).toString('base64url')
+    this.sessionTokens.add(sessionSecret)
+    while (this.sessionTokens.size > MAX_POPOUT_TOKENS) {
+      const oldest = this.sessionTokens.values().next().value
+      if (oldest !== undefined) this.sessionTokens.delete(oldest)
+      else break
+    }
+    return sessionSecret
+  }
+
+  hasValidSessionCookie(
+    headers: Record<string, string | string[] | undefined> | Headers | undefined,
+  ): boolean {
+    if (this.sessionTokens.size === 0) return false
+    const rawCookie = readHeaderValue(headers, 'cookie')
+    if (!rawCookie) return false
+    const host = readHeaderValue(headers, 'host')
+    const values = extractCookieValues(rawCookie, this.cookieName(host))
+    for (const val of values) {
+      for (const secret of this.sessionTokens) {
+        if (constantTimeEqual(val, secret)) return true
+      }
+    }
+    return false
+  }
+
+  buildSetCookieHeader(hostHeader: string | undefined, sessionSecret: string, secure: boolean): string {
+    const parts = [
+      `${this.cookieName(hostHeader)}=${sessionSecret}`,
+      'HttpOnly',
+      `Path=${ROUTE_PREFIX}`,
+      'SameSite=Strict',
+    ]
+    if (secure) parts.push('Secure')
+    return parts.join('; ')
+  }
+
+  clear(): void {
+    this.launchTokens.clear()
+    this.sessionTokens.clear()
+  }
+}
+
 export interface PopoutLaunchResult {
   ok: boolean
   mode: 'app-window' | 'browser'
@@ -168,18 +321,67 @@ interface BrowserCandidate {
   bin: string
 }
 
+const DARWIN_CHROMIUM_APPS = [
+  { name: 'Google Chrome', app: 'Google Chrome.app', exe: 'Google Chrome', bundleId: 'com.google.Chrome' },
+  { name: 'Microsoft Edge', app: 'Microsoft Edge.app', exe: 'Microsoft Edge', bundleId: 'com.microsoft.edgemac' },
+  { name: 'Brave Browser', app: 'Brave Browser.app', exe: 'Brave Browser', bundleId: 'com.brave.Browser' },
+  { name: 'Chromium', app: 'Chromium.app', exe: 'Chromium', bundleId: 'org.chromium.Chromium' },
+  { name: 'Vivaldi', app: 'Vivaldi.app', exe: 'Vivaldi', bundleId: 'com.vivaldi.Vivaldi' },
+] as const
+
+const DARWIN_SKIP_VOLUMES = new Set(['Preboot', 'VM', 'Update', 'Recovery', 'xarts', 'iSCPreboot', 'Hardware'])
+
+function listMountedDarwinVolumeAppDirs(): string[] {
+  try {
+    const entries = fs.readdirSync('/Volumes')
+    const dirs: string[] = []
+    for (const entry of entries) {
+      if (!entry || entry.startsWith('.') || DARWIN_SKIP_VOLUMES.has(entry)) continue
+      dirs.push(path.join('/Volumes', entry, 'Applications'))
+    }
+    return dirs
+  } catch {
+    return []
+  }
+}
+
+function resolveEnvBrowserOverride(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): BrowserCandidate | null {
+  const raw = (env.DSH_LATEX_POPOUT_BROWSER || env.CHROME_BIN || '').trim()
+  if (!raw) return null
+  if (platform === 'darwin' && raw.endsWith('.app')) {
+    const base = path.basename(raw, '.app')
+    return { name: base, bin: path.join(raw, 'Contents', 'MacOS', base) }
+  }
+  const base = path.basename(raw).replace(/\.exe$/i, '')
+  return { name: base || 'Chromium', bin: raw }
+}
+
 export function findChromiumAppCandidates(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
+  extraDarwinAppDirs?: string[],
 ): BrowserCandidate[] {
+  const out: BrowserCandidate[] = []
+  const override = resolveEnvBrowserOverride(env, platform)
+  if (override) out.push(override)
+
   if (platform === 'darwin') {
-    return [
-      { name: 'Google Chrome', bin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' },
-      { name: 'Microsoft Edge', bin: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge' },
-      { name: 'Brave Browser', bin: '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser' },
-      { name: 'Chromium', bin: '/Applications/Chromium.app/Contents/MacOS/Chromium' },
-      { name: 'Vivaldi', bin: '/Applications/Vivaldi.app/Contents/MacOS/Vivaldi' },
+    const homeDir = env.HOME || os.homedir()
+    const rawDirs = [
+      '/Applications',
+      ...(homeDir ? [path.join(homeDir, 'Applications')] : []),
+      ...(extraDarwinAppDirs ?? listMountedDarwinVolumeAppDirs()),
     ]
+    const appDirs = [...new Set(rawDirs.filter(Boolean))]
+    for (const spec of DARWIN_CHROMIUM_APPS) {
+      for (const dir of appDirs) {
+        out.push({
+          name: spec.name,
+          bin: path.join(dir, spec.app, 'Contents', 'MacOS', spec.exe),
+        })
+      }
+    }
+    return out
   }
   if (platform === 'win32') {
     const roots = [
@@ -192,7 +394,6 @@ export function findChromiumAppCandidates(
       { name: 'Microsoft Edge', rel: path.join('Microsoft', 'Edge', 'Application', 'msedge.exe') },
       { name: 'Brave Browser', rel: path.join('BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe') },
     ]
-    const out: BrowserCandidate[] = []
     for (const item of rels) {
       for (const root of roots) {
         out.push({ name: item.name, bin: path.join(root, item.rel) })
@@ -200,27 +401,102 @@ export function findChromiumAppCandidates(
     }
     return out
   }
-  return [
+  out.push(
     { name: 'Google Chrome', bin: '/usr/bin/google-chrome' },
     { name: 'Google Chrome', bin: '/usr/bin/google-chrome-stable' },
     { name: 'Chromium', bin: '/usr/bin/chromium' },
     { name: 'Chromium', bin: '/usr/bin/chromium-browser' },
+    { name: 'Chromium', bin: '/snap/bin/chromium' },
     { name: 'Microsoft Edge', bin: '/usr/bin/microsoft-edge' },
     { name: 'Brave Browser', bin: '/usr/bin/brave-browser' },
-  ]
+  )
+  return out
 }
 
 export function resolveChromiumAppBrowser(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
   existsFn: (p: string) => boolean = fs.existsSync,
+  extraDarwinAppDirs?: string[],
 ): BrowserCandidate | null {
-  for (const cand of findChromiumAppCandidates(platform, env)) {
+  for (const cand of findChromiumAppCandidates(platform, env, extraDarwinAppDirs)) {
     try {
       if (existsFn(cand.bin)) return cand
     } catch {
       // Ignore inaccessible path.
     }
+  }
+  return null
+}
+
+let cachedSpotlightBrowser: BrowserCandidate | null | undefined
+
+function runCaptureCommand(command: string, args: string[], timeoutMs = 1200): Promise<string> {
+  return new Promise(resolve => {
+    try {
+      const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] })
+      let stdout = ''
+      let done = false
+      const finish = (text: string) => {
+        if (!done) {
+          done = true
+          clearTimeout(timer)
+          resolve(text)
+        }
+      }
+      const timer = setTimeout(() => {
+        try { child.kill('SIGTERM') } catch { /* ignore */ }
+        finish('')
+      }, timeoutMs)
+      child.stdout?.setEncoding('utf8')
+      child.stdout?.on('data', (chunk: string) => {
+        if (stdout.length < 4096) stdout += chunk
+      })
+      child.once('error', () => finish(''))
+      child.once('exit', code => finish(code === 0 ? stdout : ''))
+    } catch {
+      resolve('')
+    }
+  })
+}
+
+async function resolveDarwinBrowserViaSpotlight(
+  existsFn: (p: string) => boolean = fs.existsSync,
+): Promise<BrowserCandidate | null> {
+  if (process.env.VITEST) return null
+  if (cachedSpotlightBrowser && existsFn(cachedSpotlightBrowser.bin)) {
+    return cachedSpotlightBrowser
+  }
+  for (const spec of DARWIN_CHROMIUM_APPS) {
+    const out = await runCaptureCommand('mdfind', [`kMDItemCFBundleIdentifier == '${spec.bundleId}'`], 1200)
+    const appPaths = out
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(line => line.endsWith('.app'))
+    for (const appPath of appPaths) {
+      const bin = path.join(appPath, 'Contents', 'MacOS', spec.exe)
+      try {
+        if (existsFn(bin)) {
+          cachedSpotlightBrowser = { name: spec.name, bin }
+          return cachedSpotlightBrowser
+        }
+      } catch {
+        // Ignore inaccessible path.
+      }
+    }
+  }
+  return null
+}
+
+export async function resolveChromiumAppBrowserAsync(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  existsFn: (p: string) => boolean = fs.existsSync,
+): Promise<BrowserCandidate | null> {
+  const direct = resolveChromiumAppBrowser(platform, env, existsFn)
+  if (direct) return direct
+  if (platform === 'darwin') {
+    return resolveDarwinBrowserViaSpotlight(existsFn)
   }
   return null
 }
@@ -257,7 +533,7 @@ export async function launchStandaloneWorkbenchWindow(
   url: string,
   bounds?: StandaloneWindowBounds | null,
 ): Promise<PopoutLaunchResult> {
-  const chromium = resolveChromiumAppBrowser()
+  const chromium = await resolveChromiumAppBrowserAsync()
   if (chromium) {
     try {
       await spawnDetached(chromium.bin, buildChromiumAppArgs(url, bounds))

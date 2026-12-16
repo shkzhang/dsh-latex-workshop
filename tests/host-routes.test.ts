@@ -11,9 +11,16 @@ import { TranslationService } from '../src/engine/translate/translation.js'
 import { WorkspaceManager } from '../src/engine/workspace-manager.js'
 import { LatexConfigStore } from '../src/host/config-store.js'
 import { PreviewServer } from '../src/host/preview-server.js'
-import { buildChromiumAppArgs, PopoutBoundsStore, resolveChromiumAppBrowser, sanitizeStandaloneWindowBounds } from '../src/host/popout.js'
-import { mountHostRoutes } from '../src/host/routes.js'
-import { resolveHostWebSocketUrl } from '../src/client/api.js'
+import {
+  buildChromiumAppArgs,
+  POPOUT_TOKEN_QUERY,
+  PopoutAuthManager,
+  PopoutBoundsStore,
+  resolveChromiumAppBrowser,
+  sanitizeStandaloneWindowBounds,
+} from '../src/host/popout.js'
+import { mountHostRoutes, type DshWebAuthPolicy, type DshWebAuthRequestLike } from '../src/host/routes.js'
+import { detectHostDarkTheme, resolveHostWebSocketUrl, serializeHostThemeSnapshot } from '../src/client/api.js'
 import { insertLatexQuoteIntoDshSideChat } from '../src/client/quote-bridge.js'
 import { buildExternalConflictDiff } from '../src/shared/line-diff.js'
 
@@ -723,5 +730,411 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     expect(conflict.removed).toBe(2)
     expect(conflict.lines.some(l => l.type === 'del' && l.text === 'Agent updated line2')).toBe(true)
     expect(conflict.lines.some(l => l.type === 'add' && l.text === 'My edited line2')).toBe(true)
+  })
+
+  it('discovers Chromium browsers on external macOS volumes, user ~/Applications, and env overrides, falling back to default browser when absent', () => {
+    const extChrome = '/Volumes/MacExtData/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    const foundExt = resolveChromiumAppBrowser(
+      'darwin',
+      { HOME: '/Users/jiahangli' },
+      p => p === extChrome,
+      ['/Volumes/MacExtData/Applications'],
+    )
+    expect(foundExt).toEqual({ name: 'Google Chrome', bin: extChrome })
+
+    // User ~/Applications discovery
+    const userEdge = '/Users/jiahangli/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+    const foundUser = resolveChromiumAppBrowser(
+      'darwin',
+      { HOME: '/Users/jiahangli' },
+      p => p === userEdge,
+      [],
+    )
+    expect(foundUser).toEqual({ name: 'Microsoft Edge', bin: userEdge })
+
+    // Explicit env override (.app bundle path auto-resolves Contents/MacOS/<name>)
+    const customChrome = '/Custom/Apps/Google Chrome.app/Contents/MacOS/Google Chrome'
+    const foundEnv = resolveChromiumAppBrowser(
+      'darwin',
+      { HOME: '/Users/jiahangli', DSH_LATEX_POPOUT_BROWSER: '/Custom/Apps/Google Chrome.app' },
+      p => p === customChrome,
+      [],
+    )
+    expect(foundEnv).toEqual({ name: 'Google Chrome', bin: customChrome })
+
+    // Returns null (triggers OS default browser fallback) when no Chromium browser exists anywhere
+    const notFound = resolveChromiumAppBrowser(
+      'darwin',
+      { HOME: '/Users/jiahangli' },
+      () => false,
+      ['/Volumes/MacExtData/Applications'],
+    )
+    expect(notFound).toBeNull()
+  })
+
+  it('authenticates popped-out standalone windows via one-time token -> HttpOnly cookie for DSH 0.3 webServer auth gates', async () => {
+    const authMgr = new PopoutAuthManager(5000)
+    const t0 = 1_700_000_000_000
+    const tok = authMgr.mintLaunchToken(tmpWs, t0)
+    expect(authMgr.hasValidLaunchToken(tok, t0 + 1000)).toBe(true)
+    expect(authMgr.hasValidLaunchToken(tok, t0 + 6000)).toBe(false)
+
+    // Single-use redemption mints a host-scoped session cookie secret
+    const tok2 = authMgr.mintLaunchToken(tmpWs, t0)
+    const secret = authMgr.redeemLaunchToken(tok2, t0 + 100)
+    expect(secret).toBeTruthy()
+    expect(authMgr.redeemLaunchToken(tok2, t0 + 200)).toBeNull()
+
+    const cookieA = authMgr.buildSetCookieHeader('127.0.0.1:61655', secret!, false)
+    expect(cookieA).toContain('HttpOnly')
+    expect(cookieA).toContain('Path=/dsh-latex-workshop')
+    expect(cookieA).toContain('SameSite=Strict')
+    expect(cookieA).not.toContain('Secure')
+
+    const cookiePair = cookieA.split(';', 1)[0]!
+    expect(authMgr.hasValidSessionCookie({ host: '127.0.0.1:61655', cookie: cookiePair })).toBe(true)
+    // Scoped per port/authority so multiple DSH instances on loopback do not collide
+    expect(authMgr.hasValidSessionCookie({ host: '127.0.0.1:57544', cookie: cookiePair })).toBe(false)
+
+    authMgr.clear()
+    expect(authMgr.hasValidSessionCookie({ host: '127.0.0.1:61655', cookie: cookiePair })).toBe(false)
+
+    // End-to-end DSH 0.3 webServer auth gate simulation (default auth='required', rejects unauthenticated with 401 'unauthorized')
+    const configStore = new LatexConfigStore(tmpHome)
+    const previewServer = new PreviewServer(PLUGIN_ROOT)
+    const completionCatalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
+    const translationService = new TranslationService()
+    const localWsManager = new WorkspaceManager(ws => configStore.getConfig(ws), () => {})
+
+    type RegisteredHttp = {
+      path: string
+      auth?: DshWebAuthPolicy | ((req: DshWebAuthRequestLike) => DshWebAuthPolicy)
+      handler: (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>
+    }
+    type RegisteredUpgrade = {
+      path: string
+      auth?: DshWebAuthPolicy | ((req: DshWebAuthRequestLike) => DshWebAuthPolicy)
+      handler: (req: http.IncomingMessage, socket: any, head: Buffer) => void | Promise<void>
+    }
+    let httpRoute: RegisteredHttp | undefined
+    let upgradeRoute: RegisteredUpgrade | undefined
+    let capturedLaunchUrl = ''
+
+    const mounted = mountHostRoutes({
+      webServer: {
+        register: r => {
+          httpRoute = r
+          return () => { httpRoute = undefined }
+        },
+        registerUpgrade: r => {
+          upgradeRoute = r
+          return () => { upgradeRoute = undefined }
+        },
+      },
+      workspaceManager: localWsManager,
+      configStore,
+      previewServer,
+      translationService,
+      completionCatalog,
+      popoutLauncher: async url => {
+        capturedLaunchUrl = url
+        return { ok: true, mode: 'app-window', browserName: 'Google Chrome', url }
+      },
+    })
+
+    const DESKTOP_COOKIE = 'dsh-desktop-session=test-owner-secret'
+    const evaluateAuth = (
+      policyOrFn: DshWebAuthPolicy | ((req: DshWebAuthRequestLike) => DshWebAuthPolicy) | undefined,
+      req: http.IncomingMessage,
+      target: URL,
+      transport: 'http' | 'upgrade',
+    ): boolean => {
+      const policy = typeof policyOrFn === 'function'
+        ? policyOrFn({ headers: req.headers, method: req.method, url: target, transport })
+        : (policyOrFn ?? 'required')
+      if (policy === 'anonymous') return true
+      if (policy === 'deny') return false
+      return String(req.headers.cookie ?? '').includes(DESKTOP_COOKIE)
+    }
+
+    const gatedServer = http.createServer(async (req, res) => {
+      const target = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (httpRoute && (target.pathname === httpRoute.path || target.pathname.startsWith(httpRoute.path + '/'))) {
+        if (!evaluateAuth(httpRoute.auth, req, target, 'http')) {
+          res.writeHead(401, { 'Cache-Control': 'no-store' })
+          res.end('unauthorized')
+          return
+        }
+        await httpRoute.handler(req, res)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    gatedServer.on('upgrade', (req, socket, head) => {
+      const target = new URL(req.url ?? '/', 'http://127.0.0.1')
+      if (upgradeRoute && target.pathname === upgradeRoute.path) {
+        if (!evaluateAuth(upgradeRoute.auth, req, target, 'upgrade')) {
+          socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized')
+          return
+        }
+        void upgradeRoute.handler(req, socket, head)
+        return
+      }
+      socket.destroy()
+    })
+
+    await new Promise<void>(resolve => gatedServer.listen(0, '127.0.0.1', () => resolve()))
+    const addr = gatedServer.address() as { port: number }
+    const gatedOrigin = `http://127.0.0.1:${addr.port}`
+    const gatedHost = `127.0.0.1:${addr.port}`
+    try {
+      // 1. Unauthenticated standalone request is blocked with 401 unauthorized (exact DSH 0.3 behavior)
+      const unauthStandalone = await fetch(`${gatedOrigin}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}`)
+      expect(unauthStandalone.status).toBe(401)
+      expect(await unauthStandalone.text()).toBe('unauthorized')
+
+      // 2. Unauthenticated API request is blocked with 401
+      const unauthProject = await fetch(`${gatedOrigin}${API_ROUTES.project}?workspace=${encodeURIComponent(tmpWs)}`)
+      expect(unauthProject.status).toBe(401)
+
+      // 3. Unauthenticated POST /api/popout is rejected (cannot mint popout token)
+      const unauthPopout = await fetch(`${gatedOrigin}${API_ROUTES.popout}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: tmpWs }),
+      })
+      expect(unauthPopout.status).toBe(401)
+
+      // 4. Authenticated DSH Desktop calls POST /api/popout -> mints one-time popout_token for external browser
+      const popoutRes = await fetch(`${gatedOrigin}${API_ROUTES.popout}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie: DESKTOP_COOKIE },
+        body: JSON.stringify({ workspace: tmpWs, lang: 'zh', theme: 'light' }),
+      })
+      expect(popoutRes.status).toBe(200)
+      const popoutBody = (await popoutRes.json()) as { ok: boolean; url: string; mode: string }
+      expect(popoutBody.ok).toBe(true)
+      // Returned JSON URL never leaks the one-time token; launched URL carries it
+      expect(popoutBody.url).not.toContain(POPOUT_TOKEN_QUERY)
+      expect(capturedLaunchUrl).toContain(`${POPOUT_TOKEN_QUERY}=`)
+
+      // 5. External browser opens launchUrl -> 303 redirect strips token & sets HttpOnly popout cookie
+      const exchangeRes = await fetch(capturedLaunchUrl, { redirect: 'manual' })
+      expect(exchangeRes.status).toBe(303)
+      const location = exchangeRes.headers.get('location') ?? ''
+      expect(location).toContain(API_ROUTES.standaloneHtml)
+      expect(location).not.toContain(POPOUT_TOKEN_QUERY)
+      const setCookie = exchangeRes.headers.get('set-cookie') ?? ''
+      expect(setCookie).toContain('HttpOnly')
+      expect(setCookie).toContain('SameSite=Strict')
+      expect(setCookie).toContain('Path=/dsh-latex-workshop')
+      const popoutCookie = setCookie.split(';', 1)[0]!
+
+      // 6. Replaying the consumed launch token WITHOUT the cookie fails (401); WITH the cookie redirects cleanly (303)
+      const replayNoCookie = await fetch(capturedLaunchUrl, { redirect: 'manual' })
+      expect(replayNoCookie.status).toBe(401)
+      const replayWithCookie = await fetch(capturedLaunchUrl, {
+        redirect: 'manual',
+        headers: { cookie: popoutCookie },
+      })
+      expect(replayWithCookie.status).toBe(303)
+
+      // 7. Subsequent standalone HTML, API requests, and WebSocket upgrade succeed with the popout cookie
+      const standaloneHtmlRes = await fetch(`${gatedOrigin}${location}`, {
+        headers: { cookie: popoutCookie },
+      })
+      expect(standaloneHtmlRes.status).toBe(200)
+      expect(await standaloneHtmlRes.text()).toContain('dsh-latex-standalone-root')
+
+      const projectWithPopoutCookie = await fetch(
+        `${gatedOrigin}${API_ROUTES.project}?workspace=${encodeURIComponent(tmpWs)}`,
+        { headers: { cookie: popoutCookie } },
+      )
+      expect(projectWithPopoutCookie.status).toBe(200)
+
+      // Popout cookie CANNOT re-mint popouts via POST /api/popout (always requires primary DSH auth)
+      const popoutFromStandalone = await fetch(`${gatedOrigin}${API_ROUTES.popout}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie: popoutCookie },
+        body: JSON.stringify({ workspace: tmpWs }),
+      })
+      expect(popoutFromStandalone.status).toBe(401)
+
+      // WebSocket upgrade succeeds with popout cookie and is rejected without it
+      const gatedWsOrigin = gatedOrigin.replace(/^http:/, 'ws:')
+      await expect(
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`${gatedWsOrigin}${WS_PATH}?workspace=${encodeURIComponent(tmpWs)}&surface=standalone`)
+          ws.once('open', () => { ws.close(); resolve() })
+          ws.once('error', reject)
+        }),
+      ).rejects.toThrow()
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${gatedWsOrigin}${WS_PATH}?workspace=${encodeURIComponent(tmpWs)}&surface=standalone`, {
+          headers: { cookie: popoutCookie },
+        })
+        ws.once('open', () => { ws.close(); resolve() })
+        ws.once('error', reject)
+      })
+      expect(gatedHost).toContain('127.0.0.1:')
+
+      // Trigger token redemption end-to-end by calling POST /api/popout with invalid/valid? No — test full HTTP exchange using a dedicated PopoutAuthManager-backed route via a fresh mount? Better: invoke GET /standalone?popout_token=bad -> 401
+      const badTokenRes = await fetch(
+        `${gatedOrigin}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}&${POPOUT_TOKEN_QUERY}=not-a-valid-token`,
+        { redirect: 'manual' },
+      )
+      expect(badTokenRes.status).toBe(401)
+
+      // Authenticated DSH Desktop session can still load /standalone directly (e.g. iframe / Electron)
+      const desktopRes = await fetch(`${gatedOrigin}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}`, {
+        headers: { cookie: DESKTOP_COOKIE },
+      })
+      expect(desktopRes.status).toBe(200)
+      expect(await desktopRes.text()).toContain('dsh-latex-standalone-root')
+    } finally {
+      mounted.dispose()
+      localWsManager.disposeAll()
+      await new Promise<void>(resolve => gatedServer.close(() => resolve()))
+    }
+  })
+
+  it('serves live host theme via GET /api/host-theme, prefers live theme over stale standalone URL query, and detects DSH light mode even when OS prefers dark', async () => {
+    // 1. Update host theme to dark, then verify GET /api/host-theme & standalone SSR
+    const postDark = await fetch(`${baseUrl}${API_ROUTES.hostTheme}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        theme: {
+          dark: true,
+          tokens: { '--dsw-alias-bg-base': '#12141a', '--dsw-alias-label-primary': '#f4f4f5' },
+        },
+      }),
+    })
+    expect(postDark.status).toBe(200)
+
+    const gotDark = (await (await fetch(`${baseUrl}${API_ROUTES.hostTheme}`)).json()) as {
+      theme: { dark: boolean; tokens: Record<string, string> } | null
+    }
+    expect(gotDark.theme?.dark).toBe(true)
+    expect(gotDark.theme?.tokens['--dsw-alias-bg-base']).toBe('#12141a')
+
+    // Reloading standalone URL with stale `?theme=light` still renders the live dark theme!
+    const htmlDark = await (await fetch(`${baseUrl}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}&theme=light`)).text()
+    expect(htmlDark).toContain('data-theme="dark"')
+    expect(htmlDark).toContain('color-scheme: dark;')
+    expect(htmlDark).toContain('data-ds-dark-theme="true"')
+    expect(htmlDark).toContain('background: var(--dsw-alias-bg-base, #12141a)')
+
+    // Flip host theme back to light -> GET /api/host-theme and standalone SSR flip to light
+    await fetch(`${baseUrl}${API_ROUTES.hostTheme}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        theme: {
+          dark: false,
+          tokens: { '--dsw-alias-bg-base': '#ffffff', '--dsw-alias-label-primary': '#111827' },
+        },
+      }),
+    })
+    const htmlLight = await (await fetch(`${baseUrl}${API_ROUTES.standaloneHtml}?workspace=${encodeURIComponent(tmpWs)}&theme=dark`)).text()
+    expect(htmlLight).toContain('data-theme="light"')
+    expect(htmlLight).toContain('color-scheme: light;')
+    expect(htmlLight).not.toContain('data-ds-dark-theme="true"')
+
+    // 2. Verify detectHostDarkTheme handles DSH ThemePresenter & standalone light DOM even when OS prefers dark
+    const origDoc = (globalThis as { document?: unknown }).document
+    const origWin = (globalThis as { window?: unknown }).window
+    const makeEl = (attrs: Record<string, string> = {}, classes: string[] = [], colorScheme = '') => ({
+      getAttribute: (k: string) => (k in attrs ? attrs[k]! : null),
+      hasAttribute: (k: string) => k in attrs,
+      classList: { contains: (c: string) => classes.includes(c) },
+      style: { colorScheme },
+    })
+    try {
+      ;(globalThis as { window?: unknown }).window = {
+        matchMedia: () => ({ matches: true }),
+      }
+      // DSH ThemePresenter light mode: body has no data-ds-dark-theme, html.style.colorScheme = 'light'
+      ;(globalThis as { document?: unknown }).document = {
+        documentElement: makeEl({ 'data-ds-theme-source': 'system' }, [], 'light'),
+        body: makeEl({}, []),
+      }
+      expect(detectHostDarkTheme()).toBe(false)
+
+      // DSH ThemePresenter dark mode: body has data-ds-dark-theme="" (empty string!)
+      ;(globalThis as { document?: unknown }).document = {
+        documentElement: makeEl({ 'data-ds-theme-source': 'system' }, [], 'dark'),
+        body: makeEl({ 'data-ds-dark-theme': '' }, []),
+      }
+      expect(detectHostDarkTheme()).toBe(true)
+
+      // Explicit data-ds-dark-theme="false" must be treated as light, never dark
+      ;(globalThis as { document?: unknown }).document = {
+        documentElement: makeEl({ 'data-ds-dark-theme': 'false' }, []),
+        body: makeEl({}, []),
+      }
+      expect(detectHostDarkTheme()).toBe(false)
+
+      // Standalone light mode sets data-theme="light" -> stays light even when OS prefers dark
+      ;(globalThis as { document?: unknown }).document = {
+        documentElement: makeEl({ 'data-theme': 'light' }, [], 'light'),
+        body: makeEl({ 'data-theme': 'light' }, []),
+      }
+      expect(detectHostDarkTheme()).toBe(false)
+    } finally {
+      ;(globalThis as { document?: unknown }).document = origDoc
+      ;(globalThis as { window?: unknown }).window = origWin
+    }
+
+    // 3. serializeHostThemeSnapshot produces stable keys regardless of token insertion order
+    expect(
+      serializeHostThemeSnapshot({ dark: true, tokens: { '--b': '2', '--a': '1' } }),
+    ).toBe(
+      serializeHostThemeSnapshot({ dark: true, tokens: { '--a': '1', '--b': '2' } }),
+    )
+  })
+
+  it('auto-starts inline HTML bilingual translation when enabled and respects explicit translate=0/1 query params', async () => {
+    const outDir = path.join(tmpWs, '.output')
+    fs.mkdirSync(outDir, { recursive: true })
+    const htmlFile = path.join(outDir, 'main.html')
+    fs.writeFileSync(
+      htmlFile,
+      '<!doctype html><html><head><title>Paper</title></head><body><h1>Introduction</h1><p>This is a bilingual test paragraph.</p></body></html>',
+      'utf-8',
+    )
+
+    // Enable html.translation.enabled in config
+    const cfgSave = await fetch(`${baseUrl}${API_ROUTES.config}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scope: 'workspace',
+        workspace: tmpWs,
+        patch: { 'html.translation.enabled': true },
+      }),
+    })
+    expect(cfgSave.status).toBe(200)
+
+    // 1. Omitted translate param inherits config html.translation.enabled=true
+    const htmlDefault = await (
+      await fetch(`${baseUrl}${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(tmpWs)}&file=${encodeURIComponent(htmlFile)}`)
+    ).text()
+    expect(htmlDefault).toContain('let translationActive = true;')
+    expect(htmlDefault).toContain('if (translationActive) void runTranslation();')
+
+    // 2. Explicit translate=0 turns off translation even when config default is true
+    const htmlOff = await (
+      await fetch(`${baseUrl}${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(tmpWs)}&file=${encodeURIComponent(htmlFile)}&translate=0`)
+    ).text()
+    expect(htmlOff).toContain('let translationActive = false;')
+
+    // 3. Explicit translate=1 turns on translation
+    const htmlOn = await (
+      await fetch(`${baseUrl}${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(tmpWs)}&file=${encodeURIComponent(htmlFile)}&translate=1`)
+    ).text()
+    expect(htmlOn).toContain('let translationActive = true;')
   })
 })

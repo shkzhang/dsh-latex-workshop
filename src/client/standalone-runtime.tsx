@@ -94,9 +94,15 @@ html, body, #dsh-latex-standalone-root {
 }
 `
 
+const appliedThemeTokens = new Set<string>()
+
 function applyHostThemeSnapshot(theme: HostThemeSnapshot): void {
   const rootEl = document.documentElement
   const bodyEl = document.body
+  const scheme = theme.dark ? 'dark' : 'light'
+  rootEl.setAttribute('data-theme', scheme)
+  rootEl.style.colorScheme = scheme
+  bodyEl?.setAttribute('data-theme', scheme)
   if (theme.dark) {
     rootEl.setAttribute('data-ds-dark-theme', 'true')
     bodyEl?.setAttribute('data-ds-dark-theme', 'true')
@@ -108,9 +114,16 @@ function applyHostThemeSnapshot(theme: HostThemeSnapshot): void {
     ...(theme.dark ? DEFAULT_DARK_TOKENS : DEFAULT_LIGHT_TOKENS),
     ...(theme.tokens ?? {}),
   }
+  for (const prevKey of appliedThemeTokens) {
+    if (!(prevKey in merged)) {
+      rootEl.style.removeProperty(prevKey)
+      appliedThemeTokens.delete(prevKey)
+    }
+  }
   for (const [k, v] of Object.entries(merged)) {
     if (/^--[a-zA-Z0-9_-]+$/.test(k) && typeof v === 'string' && v.trim()) {
       rootEl.style.setProperty(k, v.trim())
+      appliedThemeTokens.add(k)
     }
   }
   if (merged['--dsw-alias-bg-base']) {
@@ -121,13 +134,24 @@ function applyHostThemeSnapshot(theme: HostThemeSnapshot): void {
     rootEl.style.color = merged['--dsw-alias-label-primary']
     if (bodyEl) bodyEl.style.color = merged['--dsw-alias-label-primary']
   }
+  try {
+    window.dispatchEvent(new CustomEvent('dsh-latex-host-theme', { detail: theme }))
+  } catch { /* ignore */ }
 }
 
 function applyInitialStandaloneTheme(themeParam: string | null): void {
-  // Respect inline server-injected theme tokens first if present; only fill attribute & fallbacks
+  // Respect inline server-injected theme first (it reflects live DSH host theme even across reloads)
+  const hasServerInjectedVars = Boolean(document.getElementById('dsh-standalone-theme-vars'))
+  const ssrDataTheme = document.documentElement.getAttribute('data-theme')
   const alreadyDark = document.documentElement.hasAttribute('data-ds-dark-theme')
   const prefersDark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches
-  const isDark = themeParam === 'dark' || (themeParam !== 'light' && (alreadyDark || prefersDark))
+  const isDark = hasServerInjectedVars && (ssrDataTheme === 'dark' || ssrDataTheme === 'light')
+    ? ssrDataTheme === 'dark'
+    : themeParam === 'dark' || (themeParam !== 'light' && (alreadyDark || prefersDark))
+  const scheme = isDark ? 'dark' : 'light'
+  document.documentElement.setAttribute('data-theme', scheme)
+  document.documentElement.style.colorScheme = scheme
+  document.body?.setAttribute('data-theme', scheme)
   if (isDark) {
     document.documentElement.setAttribute('data-ds-dark-theme', 'true')
     document.body?.setAttribute('data-ds-dark-theme', 'true')
@@ -136,7 +160,7 @@ function applyInitialStandaloneTheme(themeParam: string | null): void {
     document.body?.removeAttribute('data-ds-dark-theme')
   }
   // If server did not inject inline theme vars, apply default dark/light tokens
-  if (!document.getElementById('dsh-standalone-theme-vars')) {
+  if (!hasServerInjectedVars) {
     applyHostThemeSnapshot({ dark: isDark, tokens: {} })
   }
 }
@@ -360,6 +384,33 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
       capabilitiesListener = next => setAvailableSideChats(next)
       shutdownListener = reason => setClosedReason(reason)
       const detachBounds = attachWindowBoundsPersistence(workspace)
+      const pullHostTheme = (): void => {
+        void fetch(API_ROUTES.hostTheme, { cache: 'no-store' })
+          .then(r => (r.ok ? r.json() : null))
+          .then((data: { theme?: HostThemeSnapshot | null } | null) => {
+            if (data?.theme && typeof data.theme.dark === 'boolean') {
+              applyHostThemeSnapshot(data.theme)
+            }
+          })
+          .catch(() => {})
+      }
+      pullHostTheme()
+      const mqTimers: Array<ReturnType<typeof setTimeout>> = []
+      const onFocus = (): void => { pullHostTheme() }
+      const onVisibility = (): void => {
+        if (document.visibilityState === 'visible') pullHostTheme()
+      }
+      const mq = typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null
+      const onMqChange = (): void => {
+        // Let DSH host process the OS auto-theme flip and POST /api/host-theme, then pull as fallback
+        mqTimers.push(setTimeout(pullHostTheme, 250))
+        mqTimers.push(setTimeout(pullHostTheme, 750))
+      }
+      window.addEventListener('focus', onFocus)
+      document.addEventListener('visibilitychange', onVisibility)
+      mq?.addEventListener?.('change', onMqChange)
       void fetch(API_ROUTES.hostCapabilities)
         .then(r => (r.ok ? r.json() : null))
         .then((data: { sideChatProviders?: SideChatProviderId[] } | null) => {
@@ -371,6 +422,10 @@ function mountStandaloneApp(exportsObj: StandaloneClientExports): void {
         .catch(() => {})
       return () => {
         detachBounds()
+        for (const t of mqTimers) clearTimeout(t)
+        window.removeEventListener('focus', onFocus)
+        document.removeEventListener('visibilitychange', onVisibility)
+        mq?.removeEventListener?.('change', onMqChange)
         if (capabilitiesListener) capabilitiesListener = null
         if (shutdownListener) shutdownListener = null
       }

@@ -63,10 +63,18 @@ export function HtmlPreviewPane({
   onTranslateRequest,
 }: HtmlPreviewPaneProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const loadedKeyRef = useRef<string>('')
+  const iframeSrcRef = useRef<string>('')
 
-  const src = htmlPath && htmlExists
-    ? `${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(htmlPath)}&theme=${encodeURIComponent(theme)}&translate=${translationEnabled ? '1' : '0'}&synctex=${encodeURIComponent(synctexKeybinding)}&v=${htmlRev}`
-    : ''
+  const reloadKey = htmlPath && htmlExists ? `${workspace}::${htmlPath}::${htmlRev}` : ''
+  if (!reloadKey) {
+    loadedKeyRef.current = ''
+    iframeSrcRef.current = ''
+  } else if (loadedKeyRef.current !== reloadKey) {
+    loadedKeyRef.current = reloadKey
+    iframeSrcRef.current = `${API_ROUTES.htmlPreview}?workspace=${encodeURIComponent(workspace)}&file=${encodeURIComponent(htmlPath!)}&theme=${encodeURIComponent(theme)}&translate=${translationEnabled ? '1' : '0'}&synctex=${encodeURIComponent(synctexKeybinding)}&v=${htmlRev}`
+  }
+  const src = iframeSrcRef.current
 
   useEffect(() => {
     iframeRef.current?.contentWindow?.postMessage({ type: 'dsh-lw-theme', theme }, '*')
@@ -196,6 +204,13 @@ export function HtmlPreviewPane({
         className="dsh-lw-iframe"
         src={src}
         title="LaTeX HTML Preview"
+        onLoad={() => {
+          const cw = iframeRef.current?.contentWindow
+          if (!cw) return
+          cw.postMessage({ type: 'dsh-lw-theme', theme }, '*')
+          cw.postMessage({ type: 'dsh-lw-translation-mode', enabled: translationEnabled }, '*')
+          cw.postMessage({ type: 'dsh-lw-synctex-keybinding', keybinding: synctexKeybinding }, '*')
+        }}
       />
     </div>
   )
