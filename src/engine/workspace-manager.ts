@@ -8,6 +8,7 @@
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { redactConfigForClient } from '../shared/config-schema.js'
 import { filterHistoryEntriesByFile, normalizeHistoryRelPath } from '../shared/history-filter.js'
 import type {
   AnnotationAuthor,
@@ -47,6 +48,14 @@ const SELF_WRITE_TTL_MS = 15_000
 
 export type WorkspaceEventListener = (event: WsServerEvent) => void
 
+type SaveWorkspaceConfig = (workspace: string, patch: Partial<LatexWorkshopConfig>) => LatexWorkshopConfig
+
+interface RootBindingUpdate {
+  rootFile?: string | null
+  locked?: boolean
+  paperDir?: string
+}
+
 export class WorkspaceProject {
   readonly workspace: string
   readonly builder = new LatexBuilder()
@@ -79,6 +88,7 @@ export class WorkspaceProject {
     workspace: string,
     private readonly getConfig: (workspace: string) => LatexWorkshopConfig,
     private readonly emit: WorkspaceEventListener,
+    private readonly saveWorkspaceConfig?: SaveWorkspaceConfig,
   ) {
     this.workspace = path.resolve(workspace)
     this.history = new LatexHistoryStore(this.workspace)
@@ -106,6 +116,7 @@ export class WorkspaceProject {
     this.touchActivity()
     this.refreshDerivedState()
     this.syncWatcher()
+    this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: this.getSnapshot() })
   }
 
   touchActivity(): void {
@@ -152,19 +163,71 @@ export class WorkspaceProject {
   }
 
   setRootFile(filePath: string | null, locked = true): WorkspaceProjectSnapshot {
-    if (filePath === null) {
-      this.rootLocked = false
-      this.discoverInitialRoot()
-    } else {
-      const abs = this.assertInsideWorkspace(filePath)
-      this.rootFile = abs
-      this.rootLocked = locked
+    return this.updateRootBinding({ rootFile: filePath, locked })
+  }
+
+  /** Persist and publish a workspace root/paper-directory update shared by the UI and Agent tools. */
+  updateRootBinding(update: RootBindingUpdate): WorkspaceProjectSnapshot {
+    const changesRoot = update.rootFile !== undefined || update.locked !== undefined
+    const root = update.rootFile === undefined ? this.rootFile : update.rootFile
+    const nextRoot = changesRoot && root !== null ? this.validateBindingPath(root, 'file') : root
+    const locked = nextRoot !== null && (update.locked ?? (update.rootFile !== undefined || this.rootLocked))
+    const patch: Partial<LatexWorkshopConfig> = {}
+    if (changesRoot) {
+      patch['dsh.rootFile'] = nextRoot ? this.workspaceRelative(nextRoot) : ''
+      patch['dsh.rootLocked'] = locked
     }
+    if (update.paperDir !== undefined) {
+      const paperDir = update.paperDir.trim()
+      patch['dsh.paperDir'] = paperDir ? this.workspaceRelative(this.validateBindingPath(paperDir, 'directory')) : ''
+    }
+    this.persistBinding(patch)
+    if (changesRoot) {
+      this.rootFile = nextRoot
+      this.rootLocked = locked
+      if (!nextRoot) this.discoverInitialRoot()
+    }
+    this.touchActivity()
     this.refreshDerivedState()
     this.syncWatcher()
     const snap = this.getSnapshot()
     this.emit({ type: 'snapshot', workspace: this.workspace, snapshot: snap })
     return snap
+  }
+
+  private workspaceRelative(file: string): string {
+    return path.relative(this.workspace, file).split(path.sep).join('/') || '.'
+  }
+
+  private validateBindingPath(filePath: string, kind: 'file' | 'directory'): string {
+    const abs = this.assertInsideWorkspace(filePath)
+    const stat = fs.statSync(abs, { throwIfNoEntry: false })
+    if (kind === 'file' ? !stat?.isFile() || path.extname(abs).toLowerCase() !== '.tex' : !stat?.isDirectory()) {
+      throw new Error(`Expected ${kind === 'file' ? 'an existing .tex file' : 'an existing directory'}: ${filePath}`)
+    }
+    const realRelative = path.relative(fs.realpathSync(this.workspace), fs.realpathSync(abs))
+    if (realRelative === '..' || realRelative.startsWith(`..${path.sep}`) || path.isAbsolute(realRelative)) {
+      throw new Error(`Path "${filePath}" points outside workspace "${this.workspace}"`)
+    }
+    return abs
+  }
+
+  private persistBinding(patch: Partial<LatexWorkshopConfig>): void {
+    if (!this.saveWorkspaceConfig || Object.keys(patch).length === 0) return
+    const config = this.saveWorkspaceConfig(this.workspace, patch)
+    this.emit({ type: 'config-updated', workspace: this.workspace, config: redactConfigForClient(config) })
+  }
+
+  private updateSavedRootAfterFileChange(previousRoot: string, nextRoot: string | null): void {
+    const configured = this.getConfig(this.workspace)['dsh.rootFile']
+    if (!configured || path.resolve(this.workspace, configured) !== previousRoot) return
+    try {
+      this.persistBinding(nextRoot ? { 'dsh.rootFile': this.workspaceRelative(nextRoot) } : { 'dsh.rootFile': '', 'dsh.rootLocked': false })
+    } catch (err) {
+      const line = `Could not save the changed LaTeX root binding: ${String(err)}`
+      this.appendLog(line)
+      this.emit({ type: 'log', workspace: this.workspace, line, channel: 'system' })
+    }
   }
 
   setActiveFile(filePath: string): WorkspaceProjectSnapshot {
@@ -393,7 +456,13 @@ export class WorkspaceProject {
       if (p.startsWith(oldPath + path.sep)) return newPath + p.slice(oldPath.length)
       return p
     }
-    if (this.rootFile) this.rootFile = remap(this.rootFile)
+    if (this.rootFile) {
+      const previous = this.rootFile
+      this.rootFile = remap(previous)
+      if (previous !== this.rootFile) {
+        this.updateSavedRootAfterFileChange(previous, this.rootFile)
+      }
+    }
     if (this.activeFile) this.activeFile = remap(this.activeFile)
     const nextKnown = new Set<string>()
     for (const f of this.knownTexFiles) nextKnown.add(remap(f))
@@ -408,6 +477,7 @@ export class WorkspaceProject {
       p === deletedPath || p.startsWith(deletedPath + path.sep)
     if (this.activeFile && isAffected(this.activeFile)) this.activeFile = null
     if (this.rootFile && isAffected(this.rootFile)) {
+      this.updateSavedRootAfterFileChange(this.rootFile, null)
       this.rootFile = null
       this.rootLocked = false
       this.discoverInitialRoot()
@@ -804,7 +874,7 @@ export class WorkspaceProject {
     rootFile?: string
   } = {}): Promise<BuildRunResult> {
     if (options.rootFile) {
-      this.rootFile = this.assertInsideWorkspace(options.rootFile)
+      this.setRootFile(options.rootFile, this.rootLocked)
     }
     if (!this.rootFile) {
       this.discoverInitialRoot()
@@ -939,6 +1009,22 @@ export class WorkspaceProject {
   }
 
   private discoverInitialRoot(): void {
+    const config = this.getConfig(this.workspace)
+    if (config['dsh.rootFile']) {
+      let root: string | null = null
+      try {
+        root = this.validateBindingPath(config['dsh.rootFile'], 'file')
+      } catch (err) {
+        // A saved root may have been deleted or moved while the workbench was closed.
+      }
+      if (root) {
+        this.rootFile = root
+        this.rootLocked = config['dsh.rootLocked'] === true
+        if (!this.activeFile) this.activeFile = root
+        return
+      }
+    }
+    this.rootLocked = false
     const candidates = this.findRootCandidates()
     if (candidates.length === 0) {
       this.rootFile = null
@@ -1301,6 +1387,7 @@ export class WorkspaceProject {
       this.knownFileStats.delete(abs)
       this.lastSelfWrites.delete(abs)
       if (this.rootFile && path.resolve(abs) === path.resolve(this.rootFile)) {
+        this.updateSavedRootAfterFileChange(this.rootFile, null)
         this.rootFile = null
         this.rootLocked = false
         this.discoverInitialRoot()
@@ -1395,6 +1482,7 @@ export class WorkspaceManager {
   constructor(
     private readonly getConfig: (workspace: string) => LatexWorkshopConfig,
     private readonly emit: WorkspaceEventListener,
+    private readonly saveWorkspaceConfig?: SaveWorkspaceConfig,
   ) {
     this.idleSweepTimer = setInterval(() => {
       this.suspendIdleProjects()
@@ -1408,7 +1496,7 @@ export class WorkspaceManager {
     const abs = path.resolve(workspace)
     let project = this.projects.get(abs)
     if (!project) {
-      project = new WorkspaceProject(abs, this.getConfig, this.emit)
+      project = new WorkspaceProject(abs, this.getConfig, this.emit, this.saveWorkspaceConfig)
       this.projects.set(abs, project)
     } else {
       project.touchActivity()

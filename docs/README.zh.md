@@ -152,7 +152,7 @@ dsh plugin add ./dsh-latex-workshop-<version>.tgz
 | | `latex_read_log` | 按需读取编译日志尾部用于深度排错 |
 | | `latex_clean` | 清理 `.aux` / `.bbl` / `.fls` 等临时辅助文件 |
 | **结构与计量** | `latex_project_info` | 探测主入口 `.tex`、论文目录、文件清单与编译状态 |
-| | `latex_set_root` | 锁定或切换当前项目的编译主文件 |
+| | `latex_set_root` | 保存并同步工作区的编译主文件、锁定状态与论文目录 |
 | | `latex_outline` | 解析章节层级、图表与标签大纲 |
 | | `latex_wordcount` | 运行 TeXcount 统计正文、标题、图注与公式字数 |
 | | `latex_checkcites` | 检查未引用文献与未定义 `\cite{}` 键 |
@@ -165,6 +165,10 @@ dsh plugin add ./dsh-latex-workshop-<version>.tgz
 | **版本历史** | `latex_history` | 列出整篇论文历史快照与存储占用统计 |
 | | `latex_diff` | 对比任意两个快照或当前工作区的行级差异 |
 | | `latex_checkpoint` | 在大幅修改前主动创建带标签的论文安全检查点 |
+
+可直接在对话中要求 Agent 将主文件切换为 `paper/ICML/main.tex`。`latex_set_root` 与工作台主文件选择器使用保存在 `.dsh-latex.json` 中的同一份工作区绑定，`latex_project_info` 可读取当前绑定。将 `root_file` 设为 `null` 可恢复自动识别主文件，将 `paper_dir` 设为空字符串可自动跟随主文件目录。已打开的工作台会立即收到绑定更新。
+
+这 18 个工具向 DSH 返回结构化数据和文本内容块。尚无值的可选字段（如首次编译前的 PDF 修改时间）不出现在结果中。
 
 ---
 

@@ -1,6 +1,6 @@
 /**
  * Reclaims empty vertical dead space in DSH's conversation `<header>` when a skin
- * (e.g. `dsh-claude-style` / `dsh-style-plus`) lifts view tabs onto Row 1 via
+ * (e.g. `dsh-style-plus`) lifts view tabs onto Row 1 via
  * `translateY(--dsh-view-tabs-shift)` or lifts header clusters into the titlebar
  * band while leaving `<header>`'s `min-height: 76px` flow unchanged.
  *
@@ -145,8 +145,8 @@ export function findConversationHeader(convRoot: HTMLElement | null, contentEl: 
   if (!convRoot) return null
   const selectors = [
     '[data-slot="conversation.header"] header',
-    '[data-slot="conversation.header"] [data-dsh-claude-part~="conversation-header"]',
-    '[data-dsh-claude-part~="conversation-header"]',
+    '[data-slot="conversation.header"] [data-dsh-style-plus-part~="conversation-header"]',
+    '[data-dsh-style-plus-part~="conversation-header"]',
     ':scope > header',
     'header',
   ]
@@ -176,7 +176,7 @@ export function measureHeaderDeadSpace(headerEl: HTMLElement): number {
 
   const row1Bottom = measureNonTabContentBottom(headerEl, tabsRow)
 
-  // In `dsh-claude-style`'s row shape, `transform: translateY(...)` is applied to
+  // In `dsh-style-plus`'s row shape, `transform: translateY(...)` is applied to
   // `[data-dsh-view-tabs-row] > *` (the pill plate & overflow button), while the
   // row wrapper itself stays in Row 2 flow. Measuring visible direct children gives
   // the actual rendered visual bottom for BOTH lifted and unlifted states.
@@ -287,8 +287,8 @@ export function attachHeaderDeadSpaceReclaim(rootEl: HTMLElement): () => void {
         'data-dsh-view-tabs-row',
         'data-dsh-view-tabs',
         'data-dsh-header-band',
-        'data-dsh-claude-part',
-        'data-dsh-claude-holds',
+        'data-dsh-style-plus-part',
+        'data-dsh-style-plus-holds',
       ],
     })
   }
