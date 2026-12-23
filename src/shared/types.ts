@@ -130,6 +130,8 @@ export interface LatexWorkshopConfig {
 
   /** DSH UI & Multi-file Integration */
   'dsh.paperDir': string
+  'dsh.rootFile': string
+  'dsh.rootLocked': boolean
   'dsh.sidebar.openMode': SidebarOpenMode
   'dsh.sidebar.defaultView': ViewMode
   'dsh.tab.defaultView': ViewMode

@@ -277,6 +277,7 @@ export function apply(ctx: Context): void {
   const workspaceManager = new WorkspaceManager(
     ws => configStore.getConfig(ws),
     event => broadcastFn(event),
+    (ws, patch) => configStore.saveWorkspaceConfig(ws, patch),
   )
 
   ctx.effect(() => () => {

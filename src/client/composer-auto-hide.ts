@@ -62,7 +62,7 @@ export function blurActiveComposerElement(): void {
   if (!active || typeof active.blur !== 'function') return
   if (
     active.closest?.('[data-composer-seat]') ||
-    active.closest?.('[data-dsh-claude-part~="composer-seat"]') ||
+    active.closest?.('[data-dsh-style-plus-part~="composer-seat"]') ||
     active.matches?.('[data-composer-input]')
   ) {
     active.blur()

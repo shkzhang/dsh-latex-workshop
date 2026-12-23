@@ -3,13 +3,17 @@ import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { once } from 'node:events'
+import { Context } from '@deepseek-ai/cordis'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
 import { API_ROUTES, WS_PATH } from '../src/shared/routes.js'
 import { CompletionCatalog } from '../src/engine/completion/catalog.js'
 import { TranslationService } from '../src/engine/translate/translation.js'
 import { WorkspaceManager } from '../src/engine/workspace-manager.js'
 import { LatexConfigStore } from '../src/host/config-store.js'
+import { registerLatexAgentTools } from '../src/host/agent-tools.js'
+import type { WsServerEvent } from '../src/shared/types.js'
 import { PreviewServer } from '../src/host/preview-server.js'
 import {
   buildChromiumAppArgs,
@@ -36,6 +40,7 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
   let prevDshHome: string | undefined
   let disposeRoutes: () => void
   let wsManager: WorkspaceManager
+  let configStore: LatexConfigStore
 
   beforeAll(async () => {
     tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-lw-home-'))
@@ -44,7 +49,7 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     process.env.DSH_HOME = tmpHome
     fs.writeFileSync(path.join(tmpWs, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n\\section{Intro}\nHello\\label{sec:intro}\n\\end{document}\n')
 
-    const configStore = new LatexConfigStore(tmpHome)
+    configStore = new LatexConfigStore(tmpHome)
     const previewServer = new PreviewServer(PLUGIN_ROOT)
     const completionCatalog = new CompletionCatalog(path.join(PLUGIN_ROOT, 'assets', 'data'))
     const translationService = new TranslationService()
@@ -53,7 +58,8 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     const upgradeHandlers = new Map<string, (req: http.IncomingMessage, socket: any, head: Buffer) => void | Promise<void>>()
 
     let broadcastFn: any = () => {}
-    wsManager = new WorkspaceManager(ws => configStore.getConfig(ws), ev => broadcastFn(ev))
+    wsManager = new WorkspaceManager(ws => configStore.getConfig(ws), ev => broadcastFn(ev),
+      (ws, patch) => configStore.saveWorkspaceConfig(ws, patch))
 
     const mounted = mountHostRoutes({
       webServer: {
@@ -155,6 +161,86 @@ describe('Host HTTP & WebSocket routes end-to-end', () => {
     })
     expect(msg.type).toBe('snapshot')
     expect(msg.snapshot.rootFile).toContain('main.tex')
+  })
+
+  it('shares persisted project bindings between Agent tools and workbench root selection', async () => {
+    const workspace = path.join(tmpHome, 'binding-workspace')
+    const paperDir = path.join(workspace, 'paper')
+    const main = path.join(workspace, 'main.tex')
+    const alternative = path.join(paperDir, 'other.tex')
+    fs.mkdirSync(paperDir, { recursive: true })
+    for (const file of [main, alternative]) {
+      fs.writeFileSync(file, '\\documentclass{article}\n\\begin{document}\nHello\n\\end{document}\n')
+    }
+    type ExecuteTool = (args: Record<string, unknown>, exec: { agent: { session: { header: { cwd: string } } } }) => Promise<unknown>
+    const registered = new Map<string, ExecuteTool>()
+    const guard = new Context()
+    const provide = guard.provide('tools', {
+      register(tool: { name: string; execute: ExecuteTool }) {
+        registered.set(tool.name, tool.execute)
+        return () => registered.delete(tool.name)
+      },
+    })
+    const disposeTools = registerLatexAgentTools(guard, wsManager, configStore)
+    const exec = { agent: { session: { header: { cwd: workspace } } } }
+    const events: WsServerEvent[] = []
+    const ws = new WebSocket(`${wsBaseUrl}${WS_PATH}?workspace=${encodeURIComponent(workspace)}`)
+    ws.on('message', data => events.push(JSON.parse(data.toString('utf-8'))))
+    try {
+      await once(ws, 'open')
+      ws.send(JSON.stringify({ type: 'subscribe', workspace }))
+      await vi.waitFor(() => expect(events.some(e => e.type === 'snapshot' && e.snapshot.rootFile === main)).toBe(true))
+      await vi.waitFor(() => expect(registered.has('latex_set_root')).toBe(true))
+      const select = registered.get('latex_set_root')!
+      const inspect = registered.get('latex_project_info')!
+
+      expect(await select({ root_file: 'paper/other.tex', paper_dir: 'paper' }, exec)).toMatchObject({
+        rootFile: alternative, rootLocked: true, paperDir,
+      })
+      await vi.waitFor(() => {
+        expect(events.some(e => e.type === 'snapshot' && e.snapshot.rootFile === alternative)).toBe(true)
+        expect(events.some(e => e.type === 'config-updated' && e.config['dsh.rootFile'] === 'paper/other.tex' && e.config['dsh.paperDir'] === 'paper')).toBe(true)
+      })
+      const configPath = path.join(workspace, '.dsh-latex.json')
+      const savedConfig = fs.readFileSync(configPath, 'utf-8')
+      expect(JSON.parse(savedConfig)).toMatchObject({ 'dsh.rootFile': 'paper/other.tex', 'dsh.rootLocked': true, 'dsh.paperDir': 'paper' })
+      await expect(select({ root_file: 'missing.tex', paper_dir: '' }, exec)).rejects.toThrow('existing .tex file')
+      await expect(select({ root_file: 'main.tex', paper_dir: 'missing' }, exec)).rejects.toThrow('existing directory')
+      expect(fs.readFileSync(configPath, 'utf-8')).toBe(savedConfig)
+
+      const freshStore = new LatexConfigStore(tmpHome)
+      const freshManager = new WorkspaceManager(w => freshStore.getConfig(w), () => {})
+      try {
+        expect(freshManager.getOrCreate(workspace).getSnapshot()).toMatchObject({ rootFile: alternative, rootLocked: true, paperDir })
+      } finally {
+        freshManager.disposeAll()
+      }
+
+      expect(await select({ paper_dir: '' }, exec)).toMatchObject({ rootFile: alternative, rootLocked: true })
+      const response = await fetch(`${baseUrl}${API_ROUTES.rootSet}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace, rootFile: main, locked: true }),
+      })
+      expect(response.status).toBe(200)
+      expect(await inspect({}, exec)).toMatchObject({ rootFile: main, rootLocked: true, paperDir: workspace })
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).toMatchObject({ 'dsh.rootFile': 'main.tex', 'dsh.rootLocked': true })
+      expect(await select({ root_file: null }, exec)).toMatchObject({ rootFile: main, rootLocked: false })
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).toMatchObject({ 'dsh.rootFile': '', 'dsh.rootLocked': false })
+
+      await select({ root_file: 'paper/other.tex' }, exec)
+      const project = wsManager.getOrCreate(workspace)
+      const renamed = project.renameProjectEntry(alternative, 'renamed.tex').newPath
+      expect(await inspect({}, exec)).toMatchObject({ rootFile: renamed, rootLocked: true })
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).toMatchObject({ 'dsh.rootFile': 'paper/renamed.tex' })
+      project.deleteProjectEntry(renamed)
+      expect(await inspect({}, exec)).toMatchObject({ rootFile: main, rootLocked: false })
+      expect(JSON.parse(fs.readFileSync(configPath, 'utf-8'))).toMatchObject({ 'dsh.rootFile': '', 'dsh.rootLocked': false })
+    } finally {
+      ws.close()
+      disposeTools()
+      await provide()
+    }
   })
 
   it('serves PDF.js viewer bridge with valid relative import and CSP for worker/wasm', async () => {

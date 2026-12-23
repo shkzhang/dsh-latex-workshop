@@ -1,7 +1,7 @@
 /**
  * Native DSH Design-System Stylesheet for `dsh-latex-workshop`.
  * Fully bound to official `--dsw-alias-*` & `--dsh-content-font-size` tokens so
- * Light, Dark (`[data-ds-dark-theme]`), DeepSeek, and Claude Style themes harmonize seamlessly.
+ * Light, Dark (`[data-ds-dark-theme]`), DeepSeek, and Style Plus themes harmonize seamlessly.
  */
 export const LATEX_WORKSHOP_CSS = `
 /* ============================================================================
@@ -15,7 +15,7 @@ export const LATEX_WORKSHOP_CSS = `
 }
 
 [data-slot="conversation.session"]:has([data-dsh-latex-full="true"]),
-[data-dsh-claude-part~="view-area"]:has([data-dsh-latex-full="true"]) {
+[data-dsh-style-plus-part~="view-area"]:has([data-dsh-latex-full="true"]) {
   flex: 1 1 0 !important;
   min-height: 0 !important;
   height: 100% !important;
@@ -28,7 +28,7 @@ export const LATEX_WORKSHOP_CSS = `
 
 /* Keep the DSH conversation header height identical across all tabs (对话 | 轨迹 | 话题 | 画廊 | LaTeX)
    so switching tabs never shifts header height or clips the tab pills.
-   When a skin (e.g. dsh-claude-style on macOS) lifts view tabs onto Row 1 while leaving
+   When a skin (e.g. dsh-style-plus on macOS) lifts view tabs onto Row 1 while leaving
    Row 2 empty, pull [data-conversation-content] upward over ONLY that measured dead space
    without mutating <header> height or [data-dsh-view-tabs-row] layout. */
 [data-conversation-content]:has([data-dsh-latex-full="true"]) {
@@ -38,7 +38,7 @@ export const LATEX_WORKSHOP_CSS = `
 [data-conversation-content]:has([data-dsh-latex-full="true"][data-dsh-latex-reclaimed="true"]) {
   z-index: 2 !important;
 }
-body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
+body[data-dsh-style-plus] [data-dsh-latex-reclaim-header="1"],
 [data-dsh-latex-reclaim-header="1"] {
   border-bottom-color: transparent !important;
 }
@@ -52,13 +52,13 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 
 /* Hide composer completely when collapsed */
 :is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-composer-seat],
-:is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-dsh-claude-part~="composer-seat"] {
+:is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="hidden"]) [data-dsh-style-plus-part~="composer-seat"] {
   display: none !important;
 }
 
 /* Float composer cleanly over the bottom when expanded (zero page scroll, zero layout shift) */
 :is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="visible"]) [data-composer-seat],
-:is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="visible"]) [data-dsh-claude-part~="composer-seat"] {
+:is([data-phase], [data-conversation-scroll]):has([data-dsh-latex-full="true"][data-dsh-latex-composer="visible"]) [data-dsh-style-plus-part~="composer-seat"] {
   position: absolute !important;
   left: 0 !important;
   right: 0 !important;
@@ -1416,7 +1416,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
 }
 
 /* ============================================================================
-   6. Claude-Style Settings Page (Matches dsh-claude-style/settings.css)
+   6. Style Plus Settings Page (Matches dsh-style-plus/settings.css)
    ============================================================================ */
 .dsh-lw-settings {
   --lw-accent: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #4c6ef5));
@@ -1452,7 +1452,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   gap: 5px;
 }
 
-/* Full-width pill tab strip matching dsh-claude-style screenshot */
+/* Full-width pill tab strip matching dsh-style-plus screenshot */
 .dsh-lw-settings-tabstrip {
   display: flex;
   align-items: center;
@@ -1544,7 +1544,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   flex-shrink: 0;
 }
 
-/* iOS-style toggle switch matching dsh-claude-style screenshot */
+/* iOS-style toggle switch matching dsh-style-plus screenshot */
 .dsh-lw-switch {
   position: relative;
   display: inline-flex;
@@ -1638,7 +1638,7 @@ body[data-dsh-claude-style] [data-dsh-latex-reclaim-header="1"],
   resize: vertical;
 }
 
-/* Visual Preset Cards (matching DeepSeek / Claude brand selection cards) */
+/* Visual Preset Cards (matching Style Plus appearance cards) */
 .dsh-lw-preset-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

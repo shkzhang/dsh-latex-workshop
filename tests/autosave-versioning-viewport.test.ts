@@ -146,7 +146,7 @@ function makeMockEl(
 describe('header dead-space reclaim with real DSH slot wrappers', () => {
   it('finds <header> inside [data-slot="conversation.header"] and ignores headers inside content', () => {
     const realHeader = makeMockEl('header', {
-      attrs: { 'data-dsh-claude-part': 'conversation-header' },
+      attrs: { 'data-dsh-style-plus-part': 'conversation-header' },
       rect: makeRect(0, 76),
     })
     const innerWorkbenchHeader = makeMockEl('header', { rect: makeRect(80, 120) })
@@ -169,7 +169,7 @@ describe('header dead-space reclaim with real DSH slot wrappers', () => {
   it('unwraps [data-slot="conversation.session.header"] so lifted tabs reclaim Row 2 dead space', () => {
     const titleCrumb = makeMockEl('button', { rect: makeRect(10, 40, 180), text: 'paper / ICML' })
     const titleRow = makeMockEl('div', { rect: makeRect(10, 40), children: [titleCrumb] })
-    const pillPlate = makeMockEl('div', { attrs: { 'data-dsh-claude-part': 'view-tabs-list' }, rect: makeRect(12, 38, 240) })
+    const pillPlate = makeMockEl('div', { attrs: { 'data-dsh-style-plus-part': 'view-tabs-list' }, rect: makeRect(12, 38, 240) })
     const tabsRow = makeMockEl('div', {
       attrs: { 'data-dsh-view-tabs': '', 'data-dsh-view-tabs-row': '' },
       rect: makeRect(50, 75),
@@ -181,7 +181,7 @@ describe('header dead-space reclaim with real DSH slot wrappers', () => {
       children: [titleRow, tabsRow],
     })
     const headerEl = makeMockEl('header', {
-      attrs: { 'data-dsh-claude-part': 'conversation-header' },
+      attrs: { 'data-dsh-style-plus-part': 'conversation-header' },
       rect: makeRect(0, 76),
       children: [sessionHeaderSlot],
     })

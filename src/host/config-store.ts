@@ -56,8 +56,8 @@ export class LatexConfigStore {
     const abs = path.resolve(workspace)
     const existing = this.loadWorkspaceOverride(abs)
     const mergedOverride = { ...existing, ...patch }
-    this.workspaceCache.set(abs, mergedOverride)
     this.persistJson(path.join(abs, '.dsh-latex.json'), mergedOverride)
+    this.workspaceCache.set(abs, mergedOverride)
     return this.getConfig(abs)
   }
 

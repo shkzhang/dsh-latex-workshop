@@ -254,6 +254,8 @@ export const DEFAULT_CONFIG: LatexWorkshopConfig = {
   'texcount.path': 'texcount',
 
   'dsh.paperDir': '',
+  'dsh.rootFile': '',
+  'dsh.rootLocked': false,
   'dsh.sidebar.openMode': 'native-tabs',
   'dsh.sidebar.defaultView': 'latex-pdf',
   'dsh.tab.defaultView': 'latex-pdf',

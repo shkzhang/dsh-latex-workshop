@@ -152,7 +152,7 @@ When `dsh.agentTools.enabled` is on (default), Agents inside DSH conversations c
 | | `latex_read_log` | Read recent build log tails for deep troubleshooting |
 | | `latex_clean` | Clean auxiliary build artifacts (`.aux`, `.bbl`, `.fls`, etc.) |
 | **Structure & Metrics** | `latex_project_info` | Discover root `.tex`, paper directory, file inventory, and build state |
-| | `latex_set_root` | Lock or switch the active root `.tex` entry file |
+| | `latex_set_root` | Persist and synchronize the workspace's main `.tex` file, root lock, and paper directory |
 | | `latex_outline` | Parse hierarchical sections, figures, tables, and labels |
 | | `latex_wordcount` | Run TeXcount for body, header, caption, and math word counts |
 | | `latex_checkcites` | Detect unused bibliography entries and undefined `\cite{}` keys |
@@ -165,6 +165,10 @@ When `dsh.agentTools.enabled` is on (default), Agents inside DSH conversations c
 | **Version History** | `latex_history` | List whole-paper snapshots and disk usage statistics |
 | | `latex_diff` | Compute line-level diffs between any two snapshots or current files |
 | | `latex_checkpoint` | Save a labeled whole-paper safety checkpoint before major edits |
+
+Ask the Agent to switch the main file (for example, `paper/ICML/main.tex`). `latex_set_root` and the workbench root selector share the workspace binding saved in `.dsh-latex.json`, and `latex_project_info` reads the current binding. Set `root_file` to `null` to resume automatic root detection, or `paper_dir` to an empty string to follow the root file's directory. Open workbenches receive binding updates immediately.
+
+All 18 tools return structured data and text content blocks to DSH. Results omit unset optional fields, such as the PDF modification time before the first build.
 
 ---
 

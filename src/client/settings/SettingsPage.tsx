@@ -1,5 +1,5 @@
 /**
- * Redesigned Visual Settings Center modeled directly on `plugins/dsh-claude-style`:
+ * Redesigned Visual Settings Center modeled directly on `plugins/dsh-style-plus`:
  * - Full-width pill tab strip with Lucide icons
  * - Flat horizontal setting rows separated by 0.5px hairlines (no heavy cards)
  * - Native iOS toggle switches, segmented pill controls, dark-adapted inputs,
@@ -367,7 +367,7 @@ export function SettingsPage({ lang, credentials }: SettingsPageProps) {
 
   return (
     <div className="dsh-lw-settings">
-      {/* Header matching dsh-claude-style */}
+      {/* Header matching dsh-style-plus */}
       <div className="dsh-lw-settings-header">
         <h2 className="dsh-lw-settings-title">{isZh ? 'LaTeX 工作坊' : 'LaTeX Workshop'}</h2>
         <span className="dsh-lw-settings-saved">

@@ -27,6 +27,32 @@ interface ToolsRegistryLike {
   register(tool: Record<string, unknown>): () => void
 }
 
+interface LatexTool {
+  name: string
+  description: string
+  parameters: object
+  execute(args: Record<string, unknown>, exec?: ToolExecLike): Promise<object>
+  output: {
+    schema: object
+    render(args: unknown, value: Record<string, unknown>): string
+    presentationMeta?(args: unknown, value: Record<string, unknown>): object
+  }
+}
+
+/** Omit unset fields in nested LaTeX records without changing the workbench snapshot.
+ * @param value - Tool result or nested field.
+ * @returns A copy with absent optional properties omitted; DSH validates all other values.
+ */
+function omitUnsetFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitUnsetFields)
+  if (value === null || typeof value !== 'object') return value
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return value
+  return Object.fromEntries(Object.entries(value)
+    .filter(([, field]) => field !== undefined)
+    .map(([key, field]) => [key, omitUnsetFields(field)]))
+}
+
 function resolveWorkspaceArg(args: Record<string, unknown>, exec?: ToolExecLike): string {
   const fromArg = typeof args.workspace === 'string' && args.workspace.trim() ? args.workspace.trim() : undefined
   const fromSession = exec?.agent?.session?.header?.cwd
@@ -48,8 +74,23 @@ export function registerLatexAgentTools(
     const tools = owner.get('tools') as ToolsRegistryLike | undefined
     if (!tools || typeof tools.register !== 'function') return
 
+    const register = (tool: LatexTool): void => {
+      disposers.push(tools.register({
+        ...tool,
+        async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
+          return omitUnsetFields(await tool.execute(args, exec))
+        },
+        output: {
+          ...tool.output,
+          render: (args: unknown, value: Record<string, unknown>) => [
+            { type: 'text', text: tool.output.render(args, value) },
+          ],
+        },
+      }))
+    }
+
     // 1. latex_build
-    disposers.push(tools.register({
+    register({
       name: 'latex_build',
       description: 'Compile a LaTeX project in the session workspace to PDF, HTML (via Pandoc/make4ht), or both in parallel. Returns structured build status, output paths, and parsed error/warning diagnostics.',
       parameters: {
@@ -58,7 +99,7 @@ export function registerLatexAgentTools(
         properties: {
           target: { type: 'string', enum: ['pdf', 'html', 'both'], description: 'Build target. Omit to follow workspace parallel-build configuration.' },
           recipe: { type: 'string', description: 'Optional PDF recipe name from latex.recipes (e.g. "latexmk (xelatex)").' },
-          root_file: { type: 'string', description: 'Optional path to root .tex file (relative to workspace or absolute).' },
+          root_file: { type: 'string', description: 'Optional path to switch the workspace root .tex file before building (relative to workspace or absolute).' },
           workspace: { type: 'string', description: 'Optional workspace directory override; defaults to current session cwd.' },
         },
       },
@@ -121,10 +162,10 @@ export function registerLatexAgentTools(
           diagnostics: res.diagnostics.slice(0, 40),
         }
       },
-    }))
+    })
 
     // 2. latex_diagnostics
-    disposers.push(tools.register({
+    register({
       name: 'latex_diagnostics',
       description: 'Return parsed LaTeX/BibTeX/Biber/ChkTeX/DuplicateLabel diagnostics for the current LaTeX workspace.',
       parameters: {
@@ -156,10 +197,10 @@ export function registerLatexAgentTools(
           diagnostics: diagnostics.slice(0, 80),
         }
       },
-    }))
+    })
 
     // 3. latex_outline
-    disposers.push(tools.register({
+    register({
       name: 'latex_outline',
       description: 'Inspect the multi-file section/figure/table structure outline and root/included files of the LaTeX project.',
       parameters: {
@@ -182,10 +223,10 @@ export function registerLatexAgentTools(
           outline: snap.outline,
         }
       },
-    }))
+    })
 
     // 4. latex_wordcount
-    disposers.push(tools.register({
+    register({
       name: 'latex_wordcount',
       description: 'Run TeXcount on the LaTeX project to count words in text, headers, captions, and equations.',
       parameters: {
@@ -209,10 +250,10 @@ export function registerLatexAgentTools(
         if (!root) throw new Error('No root LaTeX file found.')
         return runWordCount(root, configStore.getConfig(ws))
       },
-    }))
+    })
 
     // 5. latex_clean
-    disposers.push(tools.register({
+    register({
       name: 'latex_clean',
       description: 'Clean auxiliary LaTeX build files (.aux, .log, .bbl, .fdb_latexmk, etc.).',
       parameters: {
@@ -234,10 +275,10 @@ export function registerLatexAgentTools(
         if (!root) throw new Error('No root LaTeX file found.')
         return cleanAuxFiles(root, configStore.getConfig(ws), ws)
       },
-    }))
+    })
 
     // 6. latex_checkcites
-    disposers.push(tools.register({
+    register({
       name: 'latex_checkcites',
       description: 'Check for unused or undefined BibTeX citations in the LaTeX project.',
       parameters: {
@@ -258,12 +299,12 @@ export function registerLatexAgentTools(
         if (!root) throw new Error('No root LaTeX file found.')
         return runCheckCites(root, configStore.getConfig(ws), ws)
       },
-    }))
+    })
 
     // 7. latex_project_info
-    disposers.push(tools.register({
+    register({
       name: 'latex_project_info',
-      description: 'Inspect the current LaTeX project binding (rootFile, paperDir, activeFile, available root projects, build state, open review annotations count, and recent standalone history snapshots).',
+      description: 'Inspect the current LaTeX project binding shared with the user’s workbench (rootFile, paperDir, activeFile, available root projects, build state, open review annotations count, and recent standalone history snapshots). Read this after the user changes the main file in the UI.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -304,20 +345,19 @@ export function registerLatexAgentTools(
           })),
         }
       },
-    }))
+    })
 
     // 8. latex_set_root
-    disposers.push(tools.register({
+    register({
       name: 'latex_set_root',
-      description: 'Bind or switch the active LaTeX root .tex file (and optionally set paper_dir) for the workspace, immediately updating the DSH LaTeX Workbench UI.',
+      description: 'Persist LaTeX project settings for the workspace and immediately synchronize the DSH LaTeX Workbench UI. Use when the user asks to set, switch, unlock, or auto-detect the main .tex file or change the paper directory. Omitted settings are preserved.',
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['root_file'],
         properties: {
-          root_file: { type: 'string', description: 'Path to the root .tex file (relative to workspace or absolute).' },
-          paper_dir: { type: 'string', description: 'Optional paper directory to scope the built-in file tree (relative to workspace or absolute).' },
-          locked: { type: 'boolean', description: 'Lock the root file against automatic root switching (default true).' },
+          root_file: { type: ['string', 'null'], description: 'Existing root .tex file (relative to workspace or absolute). Set null to clear the binding and auto-detect the root.' },
+          paper_dir: { type: 'string', description: 'Existing paper directory to scope the file tree (relative to workspace or absolute). Set an empty string to follow the root file directory.' },
+          locked: { type: 'boolean', description: 'Lock the root against automatic switching. Defaults to true when specifying a root file; otherwise preserves the current lock.' },
           workspace: { type: 'string', description: 'Optional workspace directory override.' },
         },
       },
@@ -328,12 +368,15 @@ export function registerLatexAgentTools(
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
         const ws = resolveWorkspaceArg(args, exec)
-        if (typeof args.paper_dir === 'string') {
-          configStore.saveWorkspaceConfig(ws, { 'dsh.paperDir': args.paper_dir.trim() })
-          workspaceManager.onConfigUpdated(ws)
-        }
         const proj = workspaceManager.getOrCreate(ws)
-        const snap = proj.setRootFile(String(args.root_file), args.locked !== false)
+        if (args.root_file === undefined && args.locked === undefined && args.paper_dir === undefined) {
+          throw new Error('Specify root_file, paper_dir, or locked to update the workspace binding.')
+        }
+        const snap = proj.updateRootBinding({
+          rootFile: args.root_file === null || typeof args.root_file === 'string' ? args.root_file : undefined,
+          locked: typeof args.locked === 'boolean' ? args.locked : undefined,
+          paperDir: typeof args.paper_dir === 'string' ? args.paper_dir : undefined,
+        })
         return {
           rootFile: snap.rootFile,
           rootLocked: snap.rootLocked,
@@ -342,10 +385,10 @@ export function registerLatexAgentTools(
           filesCount: snap.files.length,
         }
       },
-    }))
+    })
 
     // 9. latex_navigate_highlight
-    disposers.push(tools.register({
+    register({
       name: 'latex_navigate_highlight',
       description: 'Open the LaTeX Workbench tab in DSH, navigate to a specific file and line range (optionally syncing PDF/HTML preview), and highlight that region with an attention callout for the user. When the user clicks the highlight, it flashes 3 times and automatically disappears.',
       parameters: {
@@ -379,10 +422,10 @@ export function registerLatexAgentTools(
           openTab: args.open_tab !== false,
         })
       },
-    }))
+    })
 
     // 10. latex_add_annotation
-    disposers.push(tools.register({
+    register({
       name: 'latex_add_annotation',
       description: 'Add a plugin-only review annotation/comment at a specific LaTeX file and line range. Annotations are visible only inside the DSH LaTeX plugin (never written to .tex or PDF), survive small edits and recompiles via anchor relocation, and can be deleted or resolved by the user or AI.',
       parameters: {
@@ -419,10 +462,10 @@ export function registerLatexAgentTools(
           category: (args.category as AnnotationCategory | undefined) ?? 'comment',
         })
       },
-    }))
+    })
 
     // 11. latex_list_annotations
-    disposers.push(tools.register({
+    register({
       name: 'latex_list_annotations',
       description: 'List review annotations placed on the LaTeX paper by the user or AI. Use this to read user feedback/todos anchored to LaTeX/PDF/HTML positions.',
       parameters: {
@@ -455,10 +498,10 @@ export function registerLatexAgentTools(
         })
         return { total: annotations.length, annotations }
       },
-    }))
+    })
 
     // 12. latex_resolve_annotation
-    disposers.push(tools.register({
+    register({
       name: 'latex_resolve_annotation',
       description: 'Mark a user or AI annotation as resolved (completed) or reopen it, with an optional resolution note.',
       parameters: {
@@ -486,10 +529,10 @@ export function registerLatexAgentTools(
           typeof args.resolution_note === 'string' ? args.resolution_note : undefined,
         )
       },
-    }))
+    })
 
     // 13. latex_delete_annotation
-    disposers.push(tools.register({
+    register({
       name: 'latex_delete_annotation',
       description: 'Delete a plugin review annotation by ID.',
       parameters: {
@@ -512,10 +555,10 @@ export function registerLatexAgentTools(
         const id = String(args.id)
         return { id, ok: proj.deleteAnnotation(id) }
       },
-    }))
+    })
 
     // 14. latex_history
-    disposers.push(tools.register({
+    register({
       name: 'latex_history',
       description: 'List standalone Git-independent LaTeX version history snapshots (editor saves, AI edits, builds, manual checkpoints) with timestamps and line deltas.',
       parameters: {
@@ -544,10 +587,10 @@ export function registerLatexAgentTools(
         const entries = proj.listHistory(typeof args.file === 'string' ? args.file : undefined).slice(0, limit)
         return { total: entries.length, entries }
       },
-    }))
+    })
 
     // 15. latex_diff
-    disposers.push(tools.register({
+    register({
       name: 'latex_diff',
       description: 'Compute a line-level diff between a historical LaTeX snapshot (base_id) and the current file on disk (or another snapshot target_id).',
       parameters: {
@@ -576,10 +619,10 @@ export function registerLatexAgentTools(
         const proj = workspaceManager.getOrCreate(ws)
         return proj.diffHistory(String(args.base_id), typeof args.target_id === 'string' ? args.target_id : 'current')
       },
-    }))
+    })
 
     // 16. latex_checkpoint
-    disposers.push(tools.register({
+    register({
       name: 'latex_checkpoint',
       description: 'Create a named standalone LaTeX version snapshot checkpoint (independent of Git) before or after major paper edits.',
       parameters: {
@@ -604,10 +647,10 @@ export function registerLatexAgentTools(
           typeof args.label === 'string' ? args.label : undefined,
         )
       },
-    }))
+    })
 
     // 17. latex_synctex
-    disposers.push(tools.register({
+    register({
       name: 'latex_synctex',
       description: 'Run SyncTeX forward (TeX file:line -> PDF page & coordinates) or backward (PDF page & coordinates -> TeX file:line) resolution.',
       parameters: {
@@ -647,10 +690,10 @@ export function registerLatexAgentTools(
         if (!res) throw new Error('SyncTeX backward lookup returned no match.')
         return res
       },
-    }))
+    })
 
     // 18. latex_read_log
-    disposers.push(tools.register({
+    register({
       name: 'latex_read_log',
       description: 'Read the recent raw compiler log lines from the latest LaTeX/HTML build.',
       parameters: {
@@ -672,7 +715,7 @@ export function registerLatexAgentTools(
         const lines = proj.getRecentLogs(Number(args.limit ?? 100))
         return { count: lines.length, lines }
       },
-    }))
+    })
   }
 
   ;(ctx.inject as unknown as (services: string[], cb: (owner: Context) => void) => void)(['tools'], mount)
