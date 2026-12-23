@@ -198,4 +198,3 @@ DSH LaTeX Workshop 是一个独立的开源 DeepSeek Harness 插件，基于 MIT
 - 🌍 **[English README](README.en.md)** · **[Full English Reference](docs/README.md)**
 - 🚀 **[发布与运维指南](docs/publishing.zh.md)** — 一键发版脚本、npm OIDC Trusted Publishing 与 GitHub Pages 配置
 - ⚖️ **[第三方开源许可声明](THIRD_PARTY_NOTICES.md)** · 基于 **[MIT License](LICENSE)** 开源
-  
