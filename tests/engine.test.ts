@@ -44,10 +44,14 @@ describe('shared config & address helpers', () => {
 
   it('round-trips DSH session file addresses cleanly', () => {
     const addr = buildSessionFileAddress('sess-1', '/tmp/paper', '/tmp/paper/sections/intro.tex')
-    expect(addr).toBe('dsh-resource://file/session/sess-1/sections/intro.tex')
+    expect(addr).toBe('dsh-resource://file/session/sess-1//tmp/paper/sections/intro.tex')
     const parsed = parseDshFileAddress(addr)
-    expect(parsed).toEqual({ scope: 'session', sessionId: 'sess-1', path: 'sections/intro.tex' })
+    expect(parsed).toEqual({ scope: 'session', sessionId: 'sess-1', path: '/tmp/paper/sections/intro.tex' })
     expect(resolveFileFromAddress(addr, '/tmp/paper')).toBe('/tmp/paper/sections/intro.tex')
+    // Legacy DSH 0.2/0.3 workspace-relative session addresses still resolve cleanly.
+    const legacyAddr = 'dsh-resource://file/session/sess-1/sections/intro.tex'
+    expect(parseDshFileAddress(legacyAddr)).toEqual({ scope: 'session', sessionId: 'sess-1', path: 'sections/intro.tex' })
+    expect(resolveFileFromAddress(legacyAddr, '/tmp/paper')).toBe('/tmp/paper/sections/intro.tex')
   })
 })
 

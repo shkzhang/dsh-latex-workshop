@@ -23,6 +23,10 @@ interface ToolExecLike {
   }
 }
 
+interface WorkingDirectoryServiceLike {
+  get?(session: unknown): string | undefined
+}
+
 interface ToolsRegistryLike {
   register(tool: Record<string, unknown>): () => void
 }
@@ -53,9 +57,20 @@ function omitUnsetFields(value: unknown): unknown {
     .map(([key, field]) => [key, omitUnsetFields(field)]))
 }
 
-function resolveWorkspaceArg(args: Record<string, unknown>, exec?: ToolExecLike): string {
+function resolveWorkspaceArg(args: Record<string, unknown>, exec?: ToolExecLike, ctx?: Context): string {
   const fromArg = typeof args.workspace === 'string' && args.workspace.trim() ? args.workspace.trim() : undefined
-  const fromSession = exec?.agent?.session?.header?.cwd
+  const wdService = ctx?.get('workingDirectory') as WorkingDirectoryServiceLike | undefined
+  const session = exec?.agent?.session
+  let fromWorkingDir: string | undefined
+  if (session && typeof wdService?.get === 'function') {
+    try {
+      const wd = wdService.get(session)
+      if (typeof wd === 'string' && wd.trim()) fromWorkingDir = wd.trim()
+    } catch {
+      // Fall back to session header cwd.
+    }
+  }
+  const fromSession = fromWorkingDir ?? session?.header?.cwd
   const resolved = fromArg ?? fromSession
   if (!resolved) {
     throw new Error('No workspace directory available for LaTeX tool execution.')
@@ -140,7 +155,7 @@ export function registerLatexAgentTools(
         presentationMeta: (_args: unknown, val: Record<string, unknown>) => ({ latexBuild: val }),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const res = await proj.build({
           target: args.target as BuildTarget | undefined,
@@ -186,7 +201,7 @@ export function registerLatexAgentTools(
         presentationMeta: (_args: unknown, val: Record<string, unknown>) => ({ latexDiagnostics: val }),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const diagnostics = args.run_lint ? proj.runLintNow() : proj.getAllDiagnostics()
         return {
@@ -215,7 +230,7 @@ export function registerLatexAgentTools(
         render: (_args: unknown, val: Record<string, unknown>) => JSON.stringify(val, null, 2),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const snap = workspaceManager.getOrCreate(ws).getSnapshot()
         return {
           rootFile: snap.rootFile,
@@ -244,7 +259,7 @@ export function registerLatexAgentTools(
         presentationMeta: (_args: unknown, val: Record<string, unknown>) => ({ latexWordcount: val }),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const root = typeof args.root_file === 'string' ? proj.assertInsideWorkspace(args.root_file) : proj.getRootFile()
         if (!root) throw new Error('No root LaTeX file found.')
@@ -269,7 +284,7 @@ export function registerLatexAgentTools(
           `Cleaned ${Array.isArray(val.removed) ? val.removed.length : 0} file(s) via ${val.method}.`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const root = proj.getRootFile()
         if (!root) throw new Error('No root LaTeX file found.')
@@ -293,7 +308,7 @@ export function registerLatexAgentTools(
         render: (_args: unknown, val: Record<string, unknown>) => String(val.rawOutput ?? ''),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const root = proj.getRootFile()
         if (!root) throw new Error('No root LaTeX file found.')
@@ -317,7 +332,7 @@ export function registerLatexAgentTools(
         render: (_args: unknown, val: Record<string, unknown>) => JSON.stringify(val, null, 2),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const snap = proj.getSnapshot()
         const openAnns = proj.listAnnotations({ status: 'open' })
@@ -367,7 +382,7 @@ export function registerLatexAgentTools(
           `Bound LaTeX root to ${val.rootFile} (paperDir: ${val.paperDirRelative ?? val.paperDir}, locked: ${val.rootLocked}).`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         if (args.root_file === undefined && args.locked === undefined && args.paper_dir === undefined) {
           throw new Error('Specify root_file, paper_dir, or locked to update the workspace binding.')
@@ -411,7 +426,7 @@ export function registerLatexAgentTools(
           `Navigated & highlighted ${path.basename(String(val.file ?? ''))}:L${val.line}${val.endLine && val.endLine !== val.line ? `-L${val.endLine}` : ''} (${val.view ?? 'latex'})${val.message ? ` — ${val.message}` : ''}`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         return proj.navigateHighlight({
           file: typeof args.file === 'string' ? args.file : undefined,
@@ -449,7 +464,7 @@ export function registerLatexAgentTools(
           `Added [${val.category}] annotation ${val.id} at ${val.relativePath}:L${val.line}: ${val.content}`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         return proj.addAnnotation({
           file: typeof args.file === 'string' ? args.file : undefined,
@@ -489,7 +504,7 @@ export function registerLatexAgentTools(
         },
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const annotations = proj.listAnnotations({
           file: typeof args.file === 'string' ? args.file : undefined,
@@ -521,7 +536,7 @@ export function registerLatexAgentTools(
           `Annotation ${val.id} marked as ${val.status}${val.resolutionNote ? `: ${val.resolutionNote}` : ''}.`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         return proj.resolveAnnotation(
           String(args.id),
@@ -550,7 +565,7 @@ export function registerLatexAgentTools(
           val.ok ? `Deleted annotation ${val.id}.` : `Annotation ${val.id} not found.`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const id = String(args.id)
         return { id, ok: proj.deleteAnnotation(id) }
@@ -581,7 +596,7 @@ export function registerLatexAgentTools(
         },
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const limit = Math.max(1, Math.min(100, Number(args.limit ?? 20)))
         const entries = proj.listHistory(typeof args.file === 'string' ? args.file : undefined).slice(0, limit)
@@ -615,7 +630,7 @@ export function registerLatexAgentTools(
         },
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         return proj.diffHistory(String(args.base_id), typeof args.target_id === 'string' ? args.target_id : 'current')
       },
@@ -640,7 +655,7 @@ export function registerLatexAgentTools(
           `Created checkpoint ${val.id} for ${val.relativePath} (${val.label ?? 'checkpoint'}).`,
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         return proj.createHistoryCheckpoint(
           typeof args.file === 'string' ? args.file : undefined,
@@ -673,7 +688,7 @@ export function registerLatexAgentTools(
         render: (_args: unknown, val: Record<string, unknown>) => JSON.stringify(val, null, 2),
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const root = proj.getRootFile()
         if (!root) throw new Error('No root LaTeX file found.')
@@ -710,7 +725,7 @@ export function registerLatexAgentTools(
           Array.isArray(val.lines) ? (val.lines as string[]).join('\n') : '',
       },
       async execute(args: Record<string, unknown>, exec?: ToolExecLike) {
-        const ws = resolveWorkspaceArg(args, exec)
+        const ws = resolveWorkspaceArg(args, exec, owner)
         const proj = workspaceManager.getOrCreate(ws)
         const lines = proj.getRecentLogs(Number(args.limit ?? 100))
         return { count: lines.length, lines }

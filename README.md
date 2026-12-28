@@ -138,7 +138,7 @@
 
 ## 极简上手
 
-要求 **DeepSeek Harness `0.2.0+`** 与 Node.js `>= 22.19`。详见[安装与环境配置文档](docs/README.zh.md#install)。
+要求 **DeepSeek Harness `0.2.0 – 0.4.x`** 与 Node.js `>= 22.19`。详见[安装与环境配置文档](docs/README.zh.md#install)。
 
 ### 第一步：安装插件
 

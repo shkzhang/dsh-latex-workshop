@@ -118,23 +118,48 @@ function encodeSegment(segment: string): string {
   return encodeURIComponent(segment).replace(/%3A/gi, ':')
 }
 
-export function buildSessionFileAddress(sessionId: string, cwd: string | undefined, filePath: string): string {
+function isAbsolutePath(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:[/\\]/.test(value) || value.startsWith('\\\\')
+}
+
+export function buildSessionFileAddress(
+  sessionId: string,
+  cwd: string | undefined,
+  filePath: string,
+  hostId?: string,
+): string {
   const normalized = filePath.replace(/\\/g, '/')
-  let target = normalized
-  if (cwd) {
-    const root = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
-    if (normalized.startsWith(`${root}/`)) {
-      target = normalized.slice(root.length + 1)
-    }
+  let target: string
+  if (isAbsolutePath(normalized)) {
+    target = normalized
+  } else if (cwd && cwd.trim()) {
+    const base = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+    const rel = normalized.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '')
+    target = rel ? `${base}/${rel}` : base
+  } else {
+    target = normalized.replace(/^(?:\.\/)+/, '')
   }
-  const clean = target.replace(/^(?:\.\/)+/, '')
-  return `${FILE_ADDRESS_PREFIX}session/${encodeSegment(sessionId)}/${clean.split('/').map(encodeSegment).join('/')}`
+  const query = hostId && hostId.length > 0 ? `?host=${encodeURIComponent(hostId)}` : ''
+  return `${FILE_ADDRESS_PREFIX}session/${encodeSegment(sessionId)}/${target.split('/').map(encodeSegment).join('/')}${query}`
 }
 
 export interface ParsedDshFileAddress {
   scope: 'session' | 'absolute'
   sessionId?: string
   path: string
+  hostId?: string
+}
+
+function parseHostQueryParam(address: string, suffixStart: number): string | undefined {
+  if (suffixStart === -1 || address[suffixStart] !== '?') return undefined
+  const hash = address.indexOf('#', suffixStart + 1)
+  const query = address.slice(suffixStart + 1, hash === -1 ? undefined : hash)
+  for (const part of query.split('&')) {
+    if (!part.startsWith('host=')) continue
+    const decoded = decodeURIComponent(part.slice(5))
+    return decoded.length > 0 ? decoded : undefined
+  }
+  return undefined
 }
 
 export function parseDshFileAddress(address: string): ParsedDshFileAddress | undefined {
@@ -146,15 +171,20 @@ export function parseDshFileAddress(address: string): ParsedDshFileAddress | und
     if (scope === 'session') {
       const [id, ...segments] = rest
       if (!id || segments.length === 0) return undefined
+      const hostId = parseHostQueryParam(address, end)
       return {
         scope: 'session',
         sessionId: decodeURIComponent(id),
         path: segments.map(decodeURIComponent).join('/'),
+        ...(hostId !== undefined ? { hostId } : {}),
       }
     }
     if (scope === 'absolute') {
-      if (rest.length === 0 || rest[0] === '') return undefined
-      const decoded = rest.map(decodeURIComponent).join('/')
+      const unc = rest[0] === '' && rest.length > 1
+      const segments = (unc ? rest.slice(1) : rest).map(decodeURIComponent)
+      if (segments.length === 0 || segments[0] === '') return undefined
+      if (unc) return { scope: 'absolute', path: `//${segments.join('/')}` }
+      const decoded = segments.join('/')
       return {
         scope: 'absolute',
         path: /^[A-Za-z]:\//.test(decoded) ? decoded : `/${decoded}`,
@@ -164,6 +194,16 @@ export function parseDshFileAddress(address: string): ParsedDshFileAddress | und
   } catch {
     return undefined
   }
+}
+
+/**
+ * Returns true when `address` is a local-host DSH Session file address.
+ * Remote execution host addresses (`?host=<hostId>` introduced in DSH 0.4) return false
+ * so `dsh-latex-workshop` does not hijack remote files onto local filesystem APIs.
+ */
+export function isLocalSessionFileAddress(address: string): boolean {
+  const parsed = parseDshFileAddress(address)
+  return Boolean(parsed && parsed.scope === 'session' && !parsed.hostId)
 }
 
 export function resolveFileFromAddress(address: string, cwd: string | undefined): string | undefined {

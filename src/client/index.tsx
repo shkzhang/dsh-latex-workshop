@@ -14,7 +14,7 @@ import {
   TEX_FAMILY_PATTERNS,
   basenameOfAddress,
   buildSessionFileAddress,
-  parseDshFileAddress,
+  isLocalSessionFileAddress,
 } from '../shared/routes.js'
 import type { SideChatProviderId } from '../shared/types.js'
 import {
@@ -69,8 +69,21 @@ interface SidebarRightTabsLike {
   }): () => void
 }
 
+interface SessionListStateLike {
+  byId: Record<string, { cwd?: string; projectionValues?: { workingDirectory?: unknown } } | undefined>
+}
+
 interface SessionHookLike {
-  (selector: (state: { byId: Record<string, { cwd?: string }> }) => string | undefined): string | undefined
+  (selector: (state: SessionListStateLike) => string | undefined): string | undefined
+}
+
+function selectSessionCwd(state: SessionListStateLike, sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined
+  const row = Object.prototype.hasOwnProperty.call(state.byId, sessionId) ? state.byId[sessionId] : undefined
+  if (!row) return undefined
+  return typeof row.projectionValues?.workingDirectory === 'string'
+    ? row.projectionValues.workingDirectory
+    : row.cwd
 }
 
 interface SessionBindingLike {
@@ -436,7 +449,7 @@ function LatexNavigateBridge(props: {
   getSidebarRight?: () => SidebarRightServiceLike | undefined
 }) {
   const cwd = props.useSessions && props.sessionId
-    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    ? props.useSessions(s => selectSessionCwd(s, props.sessionId))
     : undefined
 
   useEffect(() => {
@@ -514,7 +527,7 @@ function ConversationLatexTab(props: {
   const lang = usePluginLang(props.locale)
   const availableSideChats = useAvailableSideChats(props.sideChatStore)
   const cwd = props.useSessions && props.sessionId
-    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    ? props.useSessions(s => selectSessionCwd(s, props.sessionId))
     : undefined
   const aiStatus = useSessionAiStatus(props.sessions, props.sessionId)
 
@@ -592,7 +605,7 @@ function SidebarWorkbenchTab(props: {
   const lang = usePluginLang(props.locale)
   const availableSideChats = useAvailableSideChats(props.sideChatStore)
   const cwd = props.useSessions && props.sessionId
-    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    ? props.useSessions(s => selectSessionCwd(s, props.sessionId))
     : undefined
   const tabInfo = props.useTabInfo?.()
   const aiStatus = useSessionAiStatus(props.sessions, props.sessionId)
@@ -636,7 +649,7 @@ function SidebarTexFileTab(props: {
 }) {
   const lang = usePluginLang(props.locale)
   const cwd = props.useSessions && props.sessionId
-    ? props.useSessions(s => s.byId[props.sessionId!]?.cwd)
+    ? props.useSessions(s => selectSessionCwd(s, props.sessionId))
     : undefined
   const tabInfo = props.useTabInfo?.()
   const tab = tabInfo?.tab
@@ -821,7 +834,13 @@ function attachGlobalHostThemeSync(ctx: Context): {
 export function apply(ctx: Context): void {
   const locale = ctx.get('locale') as LocaleServiceLike | undefined
   const slots = ctx.get('slots') as SlotsApiLike | undefined
-  const credentials = ctx.get('remote.credentials') as CredentialsRemoteLike | undefined
+  // DSH 0.4 uses colon-separated associated service keys (`remote:credentials`);
+  // fall back to dotted `remote.credentials` and property access for DSH 0.2/0.3 compatibility.
+  const credentials = (
+    ctx.get('remote:credentials')
+    ?? ctx.get('remote.credentials')
+    ?? (ctx.get('remote') as { credentials?: CredentialsRemoteLike } | undefined)?.credentials
+  ) as CredentialsRemoteLike | undefined
   const getSessions = () => ctx.get('sessions') as SessionsServiceLike | undefined
   const getConversation = () => ctx.get('conversation') as ConversationServiceLike | undefined
   const getDshSideChat = () =>
@@ -978,7 +997,6 @@ export function apply(ctx: Context): void {
   ctx.effect(() => slots.inject('plugins.bundle.config', () => slots.register({
     name: 'plugins.bundle.config',
     key: 'dsh-latex-workshop',
-    locale,
     inject: () => ({ locale, credentials }),
   }, SettingsSectionWrapper)), 'dsh-latex-workshop: plugins.bundle.config')
 
@@ -1034,7 +1052,7 @@ export function apply(ctx: Context): void {
         priority: 'extension',
         keepMounted: true,
         patterns: TEX_FAMILY_PATTERNS,
-        canOpen: address => parseDshFileAddress(address)?.scope === 'session',
+        canOpen: isLocalSessionFileAddress,
         title: basenameOfAddress,
       }), 'dsh-latex-workshop: sidebar tex resource type')
 

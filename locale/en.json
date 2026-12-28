@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "LaTeX Workshop",
+    "description": "Full LaTeX-Workshop Plus workflow inside DSH: PDF/HTML/Pandoc compilation, split preview, 3-way SyncTeX, bilingual translation, multi-file editing, review annotations, history diff, and 18 Agent tools.",
+    "detail": "docs/README.md"
+  }
+}

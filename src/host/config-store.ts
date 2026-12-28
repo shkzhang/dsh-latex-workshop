@@ -123,6 +123,20 @@ export class LatexConfigStore {
     fs.mkdirSync(path.dirname(targetPath), { recursive: true })
     const tmp = `${targetPath}.tmp-${process.pid}`
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 })
-    fs.renameSync(tmp, targetPath)
+    let lastError: unknown
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        fs.renameSync(tmp, targetPath)
+        return
+      } catch (err) {
+        lastError = err
+        const code = (err as NodeJS.ErrnoException | undefined)?.code
+        if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') throw err
+        // Brief busy-wait retry for transient Windows file locks.
+        const until = Date.now() + 25 * (attempt + 1)
+        while (Date.now() < until) { /* spin */ }
+      }
+    }
+    throw lastError
   }
 }

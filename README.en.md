@@ -138,7 +138,7 @@ Skip hand-editing JSON: six organized tabs cover **General & Health Check, Compi
 
 ## Quick Start
 
-Requires **DeepSeek Harness `0.2.0+`** and Node.js `>= 22.19`. See [installation & environment setup](docs/README.md#install).
+Requires **DeepSeek Harness `0.2.0 – 0.4.x`** and Node.js `>= 22.19`. See [installation & environment setup](docs/README.md#install).
 
 ### 1. Install the Plugin
 

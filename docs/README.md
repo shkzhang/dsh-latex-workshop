@@ -23,7 +23,7 @@
 <a id="install"></a>
 ## 1. Installation & Upgrades
 
-Requires Node.js `>= 22` and DeepSeek Harness `0.2.0+` (`0.2.2-rc.5+` recommended for full integration).
+Requires Node.js `>= 22` and DeepSeek Harness `0.2.0 – 0.4.x` (`0.2.2-rc.5+` / `0.3.x` / `0.4.x` recommended for full integration).
 
 ### 1.1 Install via DSH CLI (Recommended)
 

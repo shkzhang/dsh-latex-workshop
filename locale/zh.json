@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "LaTeX 工作坊",
+    "description": "在 DSH 中集成完整 LaTeX-Workshop Plus 工作流：PDF/HTML/Pandoc 编译、分屏预览、三向 SyncTeX、双语翻译、多文件联动编辑、审阅批注、整篇历史对比与 18 个 Agent 工具。",
+    "detail": "docs/README.zh.md"
+  }
+}
